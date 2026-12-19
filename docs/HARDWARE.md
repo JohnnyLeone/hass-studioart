@@ -284,18 +284,20 @@ digital silence. The tool marks those rows instead of averaging them.
 
 ## LS9 to controller link
 
-These facts come from the decompiled `/system/bin/luci_service` in build 3957
-(SHA-256 `3894bc68…5ec04e`). Addresses are Ghidra addresses with image base
-`0x10000`. Nothing here was measured on the board.
+The table and frame layout come from the decompiled `/system/bin/luci_service`
+in build 3957 (SHA-256 `3894bc68…5ec04e`). Addresses are Ghidra addresses
+with image base `0x10000`. The traffic further down comes from the LS9's own
+log of the link. Nothing here was measured on the board's wires.
 
 | Item | Finding | Where |
 |---|---|---|
 | Devices | Opens both `/dev/ttyS0` and `/dev/ttyS1` and fails if either is missing | `0x2211c` |
-| Enable | NV `hostpresent` (uid `0x10`) must be `1` | `0x222ec` |
-| Baud rate | NV `HOST_BAUDRATE` (uid `0x61`) selects 9600, 19200, 38400, 57600 or 115200. Another value leaves the port setting unchanged. | `0x2211c` and table |
+| Enable | NV `hostpresent` (uid `0x10`) must be `1`. The A100 reads `1`. | `0x222ec` |
+| Baud rate | NV `HOST_BAUDRATE` (uid `0x61`) selects 9600, 19200, 38400, 57600 or 115200. Another value leaves the port setting unchanged. **The A100 reads 115200.** | `0x2211c` and table |
 | Writes | `write()` on the second descriptor | `0x21f60` |
 | Reads | `ioctl(fd, 0x1234, buf)` on the first descriptor, polled every millisecond, into a ring buffer | `0x21978` |
-| CRC | Checked when the received CRC field is non-zero, or always when NV `CRCenable` (uid `0xDC`) matches | `0x21978` |
+| CRC | Checked when the received CRC field is non-zero, or always when NV `CRCenable` (uid `0xDC`) matches. The A100 reads `false`. | `0x21978` |
+| Other NV | `UART_Mode` 0, `MCUVersion` 44, `MCULatency` 0, `xmodem_pkt_size` 128, `LSHOST` 0, `HostUiEnabled` 1 | read over LUCI `0xD0` |
 | Host update | XMODEM over `/dev/ttyS0` (`XmodemTransfer`, `library_fw_update.so`) | separate binaries |
 
 The UART frame is the same 10-byte LUCI header used on port 7777. The
@@ -319,6 +321,91 @@ mismatch with status 4. Port 50007 requests reach the controller as LUCI
 `Tunnel Data`. The controller's log line `tunnel: 023D 34 {...}` names
 group 2, command `0x3D` and a 34-byte JSON payload.
 
+### Root shell on the LS9
+
+Build 3957 offers two network shells, both root and without a password.
+
+- **Telnet** on port 23 is active when NV `telnet` is 1, which the speaker's
+  web page `select_telnet_adb.asp` sets. It was on for this A100.
+- **SSH** is Dropbear (`/usr/bin/sshd -G -r /etc/rsa_host_key -F` in
+  `init.rc`). The service is disabled. Run `start sshd` from the telnet shell
+  once per boot. It offers only an `ssh-rsa` host key and SHA-1 algorithms,
+  so current OpenSSH needs these options:
+
+```sh
+ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa \
+  -o KexAlgorithms=+diffie-hellman-group14-sha1 root@SPEAKER_IP
+```
+
+SSH gives clean command output and file copies, which suits scripted work.
+The host key ships in the firmware, so it is probably the same on every unit
+and does not authenticate a particular speaker. Both shells run as root on a
+device that holds the Wi-Fi credentials. Switch them off when not in use.
+
+### Traffic observed on the link
+
+`luci_service` logs each frame on this link under the Android tag `luciUART`.
+[`tools/host_link_log.py`](../tools/host_link_log.py) reads that log over
+telnet, or over SSH with `--ssh`. It is read-only and masks credentials and
+addresses. The log names the remote, message ID, type, status and length of
+each received frame, and the message ID and size of each sent frame. Most
+binary payloads are not printed.
+
+```sh
+python3 tools/host_link_log.py SPEAKER_IP --live 30
+```
+
+**Every frame is acknowledged.** After each controller frame, the LS9 sends
+an empty frame (10-byte header, length 0) with the same message ID. Only one
+port 50007 request is in flight at a time. The next one follows about
+100 ms after the controller's reply.
+
+**Port 50007 is a tunnel the controller opens.** At boot the controller
+sends `Tunnel Start` (`0x6F`) with the ASCII payload `50007`. Each port
+50007 request then reaches it as `Tunnel Data` (`0x70`) whose payload is the
+raw 5-byte binary frame (`[len][group][cmd]`). The reply is the complete
+binary frame wrapped the same way. The sizes match: 297 = 5 + the 292-byte
+device status, 128 = 5 + the 123-byte multi-room JSON, 24 = 5 + the 19-byte
+Bass Boost JSON.
+
+**Boot handshake.** One restart of the chief A100, in order. The LS9 had just
+restarted and its clock was not yet set.
+
+| Direction | Message | Payload |
+|---|---|---|
+| LS9 → ctrl | `RemoteUI` `0x2A` | 655-byte BrowseView JSON (the home menu) |
+| LS9 → ctrl | `UART_READY` `0xAAAA` | 5 bytes, binary |
+| LS9 → ctrl | `netstatus` `0x7C` | `0#1,0#2,0#3,0#4,0` (no network yet) |
+| ctrl → LS9 | `Host version info` `0x06` | `44`, the controller version |
+| ctrl → LS9 | `Device Name` `0x5A`, get | LS9 replies with the speaker name |
+| ctrl → LS9 | `NV Read` `0xD0` `READ_netif` | `netif:auto` |
+| ctrl → LS9 | `Version info` `0x05`, get | `3957` |
+| ctrl → LS9 | `Device Mac ID` `0x5B` | LS9 replies with the Ethernet and Wi-Fi MACs |
+| ctrl → LS9 | `volume control` `0x40` | the controller's stored volume, echoed by the LS9 |
+| LS9 → ctrl | `netstatus` `0x7C` | `1#1,1#2,0#3,0#4,0` once Wi-Fi is up |
+| LS9 → ctrl | `ddms ssid` `0x69`, `ddms status` `0x67` | DDMS name, `FREE,STEREO,…` |
+| ctrl → LS9 | `Tunnel Start` `0x6F` | `50007` |
+| ctrl → LS9 | `Device Mac ID` `0x5B` | `IPADDR`, answered with the zero-padded IP |
+| ctrl → LS9 | `NV Read` `READ_ssid`, `READ_passphrase` | **LS9 returns the Wi-Fi SSID and passphrase in clear** |
+| ctrl → LS9 | `DeviceBandwidth` `0xFD` | `5G:116`, the Wi-Fi band and channel |
+| LS9 → ctrl | `FirmUpg_reb_internet` `0xDF` | `NO_UPDATE` |
+
+The controller's USB log for the same restart shows `LS9 Reboot OK`, then the
+DSP initialisation, then the Kleernet radio choosing `Band Channel 6` and
+later `5`. A radio that learns the Wi-Fi channel first probably uses it to
+avoid interference. That is an inference. The controller holds the Wi-Fi
+passphrase, so a dump of its flash may contain it.
+
+**Steady state.** About every 20 s the controller sends `netstatus` and an
+`RSSI` get (`0x97`, type 1). The LS9 answers `1#1,1#2,0#3,0#4,0` and the Wi-Fi
+signal in dBm, such as `-71`. The device status reports `RSSI` 3 (bad)
+around `-71`. When the controller answers a group 3 `0x03` multi-room read,
+it also sends `SETSTEREO` on `speaker type` (`0x6A`). The LS9 replies with
+`ddms status` (`0x67`) and copies it to every port 7777 client. **This is why
+a `0x67` push follows every multi-room read.** A network volume change makes
+the controller push the new value to the LS9 with `volume control` (`0x40`).
+NV reads by network clients on `0xD0` are also copied to the controller.
+
 **Getting the controller image.** The LS9 does not contain it.
 `library_fw_update.so` downloads a host image and sends it with XMODEM. On
 2026-12-19 the configured `update.revox.de/Studioproducts/A100ATMEL/fw_update.xml`
@@ -327,12 +414,22 @@ capture of the XMODEM transfer during an official update, or reading the
 MCU directly once it is identified. Reading the MCU may be blocked by its
 lock bits.
 
-**For a replacement controller.** A minimal clone must answer LUCI on the
-UART at the LS9's configured rate. It must also forward Tunnel Data for port
-50007 and reproduce the startup DSP sequence above. It must keep the Kleernet
-radio and amplifier mute behaviour too. Start by logging the real UART with a
-logic analyser during the restart sequence and comparing it against this
-frame layout.
+**For a replacement controller.** The observed contract gives a first
+checklist.
+
+1. Speak LUCI at 115200 baud with remote ID `0xAAAA` and a zero CRC.
+2. After `UART_READY`, send `Host version info`, read the name, versions and
+   MACs, and push the stored volume.
+3. Send `Tunnel Start` `50007`, then answer every `Tunnel Data` frame with
+   one complete port 50007 reply. The [protocol tables](PROTOCOL.md) define
+   those replies.
+4. Poll `netstatus` and `RSSI` for the device status JSON. Send
+   `SETSTEREO` when answering multi-room reads.
+5. Reproduce the DSP startup sequence, amplifier mute and Kleernet radio
+   handling, which have no LUCI side.
+
+A logic-analyser capture of the real UART should confirm the byte layout,
+for example whether the controller sends zero CRCs.
 
 ## Inspect the app with Wireshark
 
@@ -376,9 +473,9 @@ investigate a new action.
 1. **Bass Boost below 125 Hz.** The in-room run found no change above
    125 Hz. Repeat with the microphone near-field at the woofer, or with a
    measurement microphone, to settle the 31–100 Hz region.
-2. **UART capture.** Find the LS9 host UART on the board, attach a logic
-   analyser and record a speaker restart and one Loudness change. Confirm
-   the `0xAAAA` frames, the baud rate and whether CRCs are non-zero.
+2. **UART capture.** The LS9's log already shows the message flow. Find the
+   host UART on the board and confirm the bytes with a logic analyser at
+   115200 baud, including whether CRCs are zero.
 3. **Controller identity.** Record the markings of the controller, DSP,
    amplifier and Kleernet module, and look for a programming header. Check
    whether the debug UART accepts input before writing anything to it.
