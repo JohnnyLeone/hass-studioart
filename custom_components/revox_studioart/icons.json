@@ -74,6 +74,12 @@
     }
   },
   "services": {
+    "start_standby_timer": {
+      "service": "mdi:timer-outline"
+    },
+    "cancel_standby_timer": {
+      "service": "mdi:timer-off-outline"
+    },
     "send_command": {
       "service": "mdi:console-line"
     }

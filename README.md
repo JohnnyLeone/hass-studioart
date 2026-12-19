@@ -25,10 +25,11 @@ picked up by the app just as fast.
 
 **Sound & behaviour controls**
 
-- Loudness, Bass boost, Max volume limit
+- Loudness (adaptive bass correction), Bass boost, Max volume limit
 - Aux-In trigger (auto-switch to Aux when a signal is present) and its high
   sensitivity option
 - Auto power on, Power-on source, Switch L/R channel
+- A100 standby timer with 15, 30, 45 and 60 minute presets and a countdown sensor
 
 **Multi-room**
 
@@ -44,7 +45,8 @@ picked up by the app just as fast.
 **Diagnostics**
 
 - Battery level and charging status (for the speaker and its paired partner)
-- Wi-Fi network and signal quality, IP address, firmware version
+- Wi-Fi network and signal quality, IP address, LS9 firmware version and
+  reported controller and Kleernet versions on the device card
 
 ## Installation
 
@@ -101,6 +103,31 @@ current source like any other stream — there is no automatic pause/resume.
 (Music Assistant users can alternatively route announcements through its
 AirPlay provider, which does handle resume.)
 
+## Standby timer
+
+In Home Assistant, choose **Revox STUDIOART → Start standby timer**, select
+your speaker and choose 15, 30, 45 or 60 minutes. The A100 runs the countdown.
+Starting another timer replaces it. For automations, use the speaker's config
+entry ID and the desired delay.
+
+```yaml
+action: revox_studioart.start_standby_timer
+data:
+  entry_id: "YOUR_CONFIG_ENTRY_ID"
+  minutes: 30
+```
+
+**Standby timer remaining** shows the whole minutes the speaker reports.
+A 60-minute timer starts at 59. Its `delay_minutes` attribute shows the
+selected preset, or zero when off. Use **Cancel standby timer** to clear
+the countdown and leave the speaker on.
+
+```yaml
+action: revox_studioart.cancel_standby_timer
+data:
+  entry_id: "YOUR_CONFIG_ENTRY_ID"
+```
+
 ## Good to know
 
 - **No power button.** The speaker reports no usable power state and has no
@@ -111,8 +138,12 @@ AirPlay provider, which does handle resume.)
   charging. The battery sensor then holds the last known level (marked with a
   charging icon and a `soc_is_last_known` attribute), and the separate
   *Battery charging* binary sensor carries the app's "Charging" status.
-- **Bass boost and Max volume limit** aren't reported back by the speaker, so
-  Home Assistant shows the last value it sent (kept across restarts).
+- **Loudness** adjusts bass at low volumes on the A100. **Bass boost** is a
+  separate switch. A paired A100 reported its setting even without a B100.
+  Its effect on the sound of two A100s remains unmeasured. See
+  [the A100 tests](docs/HARDWARE.md#a100-tone-and-bass-controls).
+- Home Assistant uses the last saved value for **Max volume limit** and
+  falls back to an assumed state if **Bass boost** readback is unavailable.
 - **Paired speaker settings.** A Kleernet-paired client speaker cannot be
   configured over the network while paired. To change its own settings: unpair
   (the **Unpair speaker** button, or the `revox_studioart.unpair_speaker`
@@ -162,6 +193,9 @@ Nothing is changed on the speaker itself.
 The integration is built on a reverse-engineered protocol; the full wire
 documentation — frame formats, command tables, event opcodes, and the list of
 still-unmapped commands — lives in **[docs/PROTOCOL.md](docs/PROTOCOL.md)**.
+
+For the A100 hardware findings, open firmware roadmap and a walkthrough of
+the [Wireshark decoder](tools/studioart.lua), see [Speaker research](docs/HARDWARE.md).
 
 [`tools/revox_cli.py`](tools/revox_cli.py) is a dependency-free CLI that
 speaks the same protocol, useful for testing a speaker without Home Assistant

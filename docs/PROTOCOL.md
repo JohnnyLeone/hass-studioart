@@ -47,19 +47,44 @@ UTF-8 JSON object.
 | 2 | `0x60`* | `0x61` | `0x62` | **Switch L/R channel** | `0/1`; state also in multi-room `LRreverse` |
 | 2 | `0x4B`* | `0x4E` | `0x4D` | **Power action** ✓ | value `2` = restart (ack `{"poweroff":1}`, speaker reboots); note: reply is `0x4E` = cmd+1 |
 | 2 | `0x56`* | `0x57` | `0x58` | **Power-on source** ✓ | ack `{"PowerOnSrc":n}`; `0` = Last played, `1-5` = Presets, `6` = Bluetooth, `7` = Analog IN — all confirmed by cycling the app menu |
-| 2 | `0x8D` | `0x8E` | `0x8F`* | **Standby timer** | JSON `{"timersty":n}` (minutes; read when the app opens the power menu). The set for Immediately/15/30/45/60 min is inferred, not yet captured |
+| 2 | — | `0x54` | — | Wi-Fi quality | Observed `{"RSSI":2}` and `{"RSSI":3}` without a corresponding request from the app |
+| 2 | `0x8D` | `0x8E` | `0x8F` | **Standby timer** | Two-byte delay in minutes, high byte first. `FF FF` cancels. |
 | 2 | `0x99`* | `0x9A` | `0x9B` | **Kleernet wireless band** ✓ | `0` = automatic, `1` = 2.4G, `2` = 5.2G, `3` = 5.8G (device-verified); state = `D83Fre` in the Kleernet JSON |
 | 2 | — | `0x9D` | `0x9E` | **Disable auto aux** ✓ | `1` = Aux-In trigger **off** (inverted!) — verified on a live speaker; state = `DisAutoAux` in the Kleernet JSON |
 | 3 | `0x01` | — | — | **Enter Kleernet pairing mode** (probable) | empty payload, never answers. Sent by the app after an unpair; the partner reappeared ~11 s later with no further network traffic |
 | 3 | `0x03` | `0x04` | `0x05` | **Multi-room state / UNPAIR a speaker** ✓ | get returns JSON `{"state":2,"LRreverse":0,"paired":[{"type":"A100","name":"…","ID":"…","volume":48,"channel":1,"battery":255}]}`. The **set `0x05` UNPAIRS** the partner whose **serial number** is given as bare ASCII (e.g. `SAAD11958`) — packet-capture verified, `paired[]` empties ~4 s later. It does *not* pair. A partner's `volume` follows the chief's volume (it lags by one poll during a ramp) |
-| 3 | `0x06` | `0x07` | `0x08` | unknown setting | `{"value":n,"ID":""}` — read `6` on an A100 with a partner bound. Discovered by scanning. **Not pairing-related**: unchanged across a full unpair/re-pair cycle |
-| 3 | `0x09` | `0x0A` | `0x0B` | unknown setting | `{"value":n,"ID":""}` — read `0` |
-| 3 | `0x0C` | `0x0D` | `0x0E` | unknown setting | `{"value":n,"ID":""}` — read `0` |
-| 3 | `0x10` | `0x11` | `0x12` | unknown setting | `{"value":n,"ID":""}` — read `1` |
+| 3 | `0x06` | `0x07` | `0x08`* | B100 gain | USB label `D83 B100 gain`, JSON value `6`. Units unknown |
+| 3 | `0x09` | `0x0A` | `0x0B`* | B100 cross | USB label `D83 B100 cross`, JSON value `0` |
+| 3 | `0x0C` | `0x0D` | `0x0E`* | B100 cross | Same USB label and value as `0x09`. Individual roles unknown |
+| 3 | `0x10` | `0x11` | ASCII | **Bass Boost** ✓ | `{"value":1,"ID":""}` when on, `value` is 0 when off. Use `cmd bassboost 0` or `cmd bassboost 1` |
 | 3 | `0x56` | `0x57` | — | **Kleernet config** | JSON: `{"D83Fre":0,"DisAutoAux":0}` — `D83Fre` = wireless band, `DisAutoAux` = inverted Aux-In trigger. NB: same cmd numbers as the *group 2* power-on-source triplet — the group disambiguates |
 | 3 | `0x0F` | — | — | **Check P100** ✓ | fire-and-forget probe for a *wired* P100 partner speaker (independent of Kleernet pairing); confirmed to send no reply |
 
 `*` = inferred from the triplet pattern, not yet observed on the wire.
+
+**A100 standby timer.** The app's four writes and the first matching replies
+in the standby capture were as follows. The speaker also mirrored each set
+on LUCI `0x70`.
+
+| Frames (set → reply) | Request in hex | `timersty` | `delay` | `remain` |
+|---|---|---|---|---|
+| 206 → 212 | `00 05 00 02 8F 00 0F` | 1 | 15 | 14 |
+| 303 → 309 | `00 05 00 02 8F 00 1E` | 1 | 30 | 29 |
+| 403 → 409 | `00 05 00 02 8F 00 2D` | 1 | 45 | 44 |
+| 505 → 511 | `00 05 00 02 8F 00 3C` | 1 | 60 | 59 |
+
+Off is `{"timersty":0}`. Active replies include both the configured delay
+and whole minutes remaining. With delay 60, `remain` decreased to 58 and
+then 57. The [USB monitor](HARDWARE.md#service-usb) also saw this countdown.
+The generic single-byte setter cannot encode these requests.
+
+**Cancel** appears beside the countdown in the app's power menu. In the
+separate cancellation capture, frame 260 sent `00 05 00 02 8F FF FF` while
+the 60-minute timer was active. Frame 265 returned `{"timersty":0}` and
+the subsequent menu read at frame 414 confirmed it. USB showed `ID:028f`
+followed by the same off state. Wireshark displays the cancel request with
+`studioart.timer == 0`. The two bytes on the wire are both `FF`.
+
 Beware: a first capture-only analysis mapped `0x36` to the Aux-In trigger and
 `0x9E` to loudness — live testing showed it is the other way round, with `0x9E`
 being the *inverted* "disable auto aux" flag. Don't trust UI-order heuristics.
@@ -80,12 +105,19 @@ Send `cmd <text>\r\n` to port 50007:
 cmd volume 0-100        cmd volup            cmd voldown
 cmd maxvolume 1-100     cmd play             cmd pause
 cmd source preset 0..4  cmd source BT        cmd source aux
-cmd url <URL>           cmd loudness         cmd basssboost 0,1
+cmd url <URL>           cmd loudness         cmd bassboost 0,1
 cmd timerstandby        cmd power
 ```
 
-(S100 also: `cmd source TV|hdmi1|hdmi2|hdmi3`. Note the documented
-bass-boost keyword really is spelled `basssboost`, three s.)
+S100 also supports `cmd source TV|hdmi1|hdmi2|hdmi3`.
+
+**Bass Boost on A100 V44** accepts `cmd bassboost 1\r\n` and
+`cmd bassboost 0\r\n`. The [Revox sheet](https://support-revox.de/download/240/studioart-tcp/1474/studioart-tcp-befehle-1-02.pdf)
+prints `basssboost` with three s characters. That spelling produced no
+change in our [USB and TCP test](HARDWARE.md#bass-boost-over-tcp).
+On success the speaker sends a group `0x00FF`, command `0xFF` console
+frame such as `{"cmd":"BASS_BOOST:1 OK\r\n"}`. Port 7777 also mirrors the
+ASCII request via `0x70`. Read group 3 `0x10` to confirm the current state.
 
 ## Port 7777 — event/push channel
 
@@ -93,12 +125,16 @@ Message-framed, asymmetric headers:
 
 ```
 client -> speaker:  [00 00 VV][OP][00 00 00 00][uint16 len LE][payload]
-speaker -> client:  [00 00 VV 00][OP][ST][uint16 crc][uint16 len BE][payload]
+speaker -> client:  [00 00 VV][uint16 OP BE][ST][uint16 crc][uint16 len BE][payload]
 ```
 
 `VV` is `0x02` for most ops (`0x01` for the legacy volume query `0x40`). The
 client sends the checksum bytes as zeros — the speaker accepts that; replies
 carry a 16-bit checksum which can be ignored.
+
+Read both bytes at offsets 3–4 in speaker frames. All captured client requests
+use a low ID at offset 3 and a zero at offset 4. The encoding of larger IDs in
+that direction remains unverified.
 
 The status byte `ST` (consistent across every capture): `0` = unsolicited
 push, `1` = reply to a request (e.g. the `0x03` handshake, the `0x40` volume
@@ -120,7 +156,7 @@ query, the empty ack of a `0x6A` send), `2` = error / not supported.
 | `0xD1` | s→c | Bluetooth event push, e.g. `btdisconnect` |
 | `0xDB` | c→s | `zone volume control` — the app sends it empty when opening the speaker settings; the speaker answers with status `2` (not supported in this setup) |
 | `0xE6` | s→c | sample rate push when a stream starts, e.g. `48000` |
-| `0xEE` | s→c | empty stream-start marker |
+| `0x01EE` | s→c | empty `CastSetupStartNotification` (firmware name), status 1, seen around playback start |
 
 The integration keeps a persistent subscription on this channel: when you flip
 a toggle in the StudioART app, the mirrored set frame updates the Home
@@ -137,7 +173,7 @@ it is `/system/bin/luci_service`, recovered from the LS9 firmware image
 
 `luci_service` carries a static **message table** (a `{name, id, …}` array in
 `.data`) that maps every LUCI message name to a numeric **message id — and the
-message id is exactly the `Op` byte above.** This was confirmed by eleven
+message id is the `Op` field above.** This was confirmed by eleven
 independent matches against ops already verified on the wire:
 
 | Op (verified) | LUCI name | Op (verified) | LUCI name |
@@ -153,10 +189,9 @@ Two names refine the existing table: `0x46` ("SPEAKER_ACTIVE,…") is LUCI
 **`host App control`**, and `0x70` is **`Tunnel Data`** — the "mirror" is the
 LUCI tunnel feature (paired with `Tunnel Start` `0x6F`).
 
-**Recovered ops (firmware-derived — the id is the wire `Op`, but each is not
-yet replayed on hardware unless noted).** Only ids ≤ 255 can be a single-byte
-`Op`; the table also contains internal ids > 255 (Cast/AVS/debug) that are not
-sent on this channel. Highlights that close open questions:
+**Recovered ops (firmware-derived, unverified on hardware unless noted).**
+The table includes IDs above 255. A name alone does not establish whether the
+speaker accepts that ID from a network client.
 
 | Op | LUCI name | Use |
 |---|---|---|
@@ -182,9 +217,11 @@ sent on this channel. Highlights that close open questions:
 | `0xE7` `0xE8` | `CAST_SERIAL_NUM`, `BatteryPower` | serial / battery push |
 | `0xEB` `0xEC` `0xEE` | `Localcheckupdate`, **`SPEAKER_FW_UPDATE`**, `FORCED_UPDATE` | **firmware-update trigger** (the app's "update now") |
 
-`0xEE`: the firmware table labels `0xEE` `FORCED_UPDATE`, but the integration
-has observed empty `0xEE` frames at stream start — treat `0xEE` as ambiguous
-until re-checked on hardware.
+**Two distinct IDs.** Frame 55 of `play.pcapng` and frame 4450 of
+`airplay-volume.pcapng` both contain `00 00 02 01 EE 01 30 91 00 00`.
+The 3957 LUCI table maps `0x01EE` to `CastSetupStartNotification` and
+`0x00EE` to `FORCED_UPDATE`. The latter was absent from all 11 captures.
+The timing alone does not establish what triggers the Cast notification.
 
 **Pair/unpair grammar** (decompiled from
 `LucicontrolServer::IncomingHouseKeeping`). The ASCII verbs are **split across
@@ -354,24 +391,20 @@ This is the single most useful thing to know before hunting for more commands.
 | Features | multi-room over Wi-Fi, NV items, LED, standby | **Kleernet radio**, battery, loudness, aux, volume knob, power |
 | Firmware | `LS9 V3957` (what we dumped) | `Controler V44` (device status `mcuType: 1`) |
 
-The two are joined by a **UART** (`/dev/ttyS0`, NV `HOST_BAUDRATE`, `UART_Mode`,
+The evidence points to a **UART** (the daemon references both `/dev/ttyS0`
+and `/dev/ttyS1`, NV `HOST_BAUDRATE`, `UART_Mode`,
 `hostpresent`, `xmodem_pkt_size`; LUCI messages `Host version info`,
 `HostImage_Ready`, `host App control`, `UART_READY`). The Linux side proxies
 port 50007 through to the MCU — LUCI is, by design, Libre's *host controller*
-interface.
+interface. The [hardware notes](HARDWARE.md) distinguish this working model
+from the wiring and serial framing that still need to be verified.
 
-The evidence is decisive: `Kleernet`, `timersty`, `PowerOnSrc`, `DisAutoAux`,
-`basssboost`, `maxvolume` and `timerstandby` appear in **zero** bytes of the
-Linux rootfs *and* zero bytes of the 125 MB `app` partition (which turned out to
-be `/system/chrome`, the Cast receiver — see the mount in
-`sbin/mount_partition.sh`). They are not there because they never were: that
-protocol is implemented on the other chip. This is also why the firmware update
-URL path is `A100**ATMEL**`.
-
-**Consequence:** no further analysis of the Linux firmware can expand the group
-2/3 command map, Kleernet included. The remaining routes are (a) empirical
-probing of a live speaker, or (b) obtaining the ATMEL image — which the dead
-`update.revox.de` endpoint was meant to serve.
+Previous searches for `Kleernet`, `timersty`, `PowerOnSrc`, `DisAutoAux`,
+`basssboost`, `maxvolume` and `timerstandby` found no matches in the Linux
+rootfs or the 125 MiB `app` partition (mounted at `/system/chrome` by
+`sbin/mount_partition.sh`). This supports the controller hypothesis alongside
+the `A100ATMEL` update path. App captures can establish what each command
+does even while the exact division of work between chips remains open.
 
 > Provenance & scope: everything in the LUCI sections above is decompiled from
 > the shared LS9/LibreSync network image and applies to port 7777 only.
@@ -401,10 +434,12 @@ followed automatically on rediscovery.
 | `switch` Loudness | binary get `0x34` / set `0x36` | **Verified on a live speaker** |
 | `switch` Switch L/R channel | binary set `0x62`, state = `LRreverse` | **Confirmed on the wire** |
 | `switch` Auto power on | binary set `0x5B` | **Confirmed on the wire** |
-| `switch` Bass boost | ASCII `cmd basssboost 0/1` | Documented (optimistic, not reported back) |
+| `switch` Bass boost | ASCII `cmd bassboost 0/1`, group 3 get `0x10` | **Verified on a live A100** |
 | `select` Multi-room speaker setting | `SETSTEREO/SETLEFT/SETRIGHT` via event channel | **Confirmed on the wire**, state pushed back |
 | `select` Power-on source | binary set `0x58`, state = `PowerOnSrc` | **Verified on a live speaker** (all indices) |
 | `select` Kleernet wireless band | binary set `0x9B`, state = Kleernet `D83Fre` | **Verified on a live speaker** |
+| `start_standby_timer` action and remaining time sensor | group 2 `0x8F` set and `0x8E` status | **App capture and USB readback on A100** |
+| `cancel_standby_timer` action | group 2 `0x8F` with `FF FF` | **App capture and USB readback on A100** |
 | `button` Restart | binary `0x4D` value `2` | **Confirmed on the wire** |
 | `button` Check P100 | binary group 3 / `0x0F` | **Confirmed on the wire** |
 | `sensor` Paired speaker (+ battery) | multi-room JSON `paired[]` | **Confirmed on the wire** |
@@ -449,7 +484,7 @@ mirror pushes, so flip things in the StudioART app and read off the
 ## Resolved from firmware (verify on hardware before relying on them)
 
 Decompiling `luci_service` (see *The port-7777 protocol is Libre "LUCI"*)
-identified the `Op` bytes for several previously-open items. These are
+identified the message IDs for several previously-open items. These are
 firmware-derived, not yet replayed on a live speaker:
 
 - **Pair/unpair flow** — two separate mechanisms, don't conflate them:
@@ -470,15 +505,13 @@ firmware-derived, not yet replayed on a live speaker:
 - **Reboot** — `RebootRequest` = `0x72` (a LUCI alternative to the binary
   `group 2 0x4D` = `2` path).
 - **Network standby** — `NET_STANDBY_START`/`END` = `0x16`/`0x17`,
-  `STANDBY_STATUS` = `0x18` (distinct from the group-2 *standby timer*, which is
-  still open below).
+  `STANDBY_STATUS` = `0x18` (distinct from the group-2 standby timer).
 - **Factory reset** — `FACTORY_DEFAULT` = `0x96` (destructive).
 
 ## Still unmapped — contributions welcome
 
-These live in the **port-50007 binary triplet protocol**, which runs on the
-**ATMEL host MCU** (see *The speaker is two computers*), so no amount of Linux
-firmware analysis will resolve them — they need a live capture or a probe:
+These use the **port-50007 binary triplet protocol**. Start with a
+[capture of the app](HARDWARE.md#inspect-the-app-with-wireshark).
 
 ### What unpair / re-pair actually looks like on the wire
 
@@ -519,11 +552,11 @@ a sparse namespace — everything above `0x58` is silent. The full map:
 | Cmds | Meaning |
 |---|---|
 | `0x03` / `0x04` / `0x05` | multi-room state, **unpair by serial** |
-| `0x06` / `0x07` / `0x08` | unidentified — read `6` |
-| `0x09` / `0x0A` / `0x0B` | unidentified — read `0` |
-| `0x0C` / `0x0D` / `0x0E` | unidentified — read `0` |
+| `0x06` / `0x07` / `0x08` | B100 gain, read `6` |
+| `0x09` / `0x0A` / `0x0B` | B100 cross, read `0` |
+| `0x0C` / `0x0D` / `0x0E` | B100 cross, read `0` |
 | `0x0F` | Check P100 (action, no reply) |
-| `0x10` / `0x11` / `0x12` | unidentified — read `1` |
+| `0x10` / `0x11` / `0x12` | Bass Boost, read `0` or `1`. The integration writes via ASCII |
 | `0x56` / `0x57` / `0x58` | Kleernet config (`D83Fre`, `DisAutoAux`) |
 
 `0x01` is also sent by the StudioART app (seen on the mirror) but never answers,
@@ -531,12 +564,9 @@ so it is probably an action rather than a get.
 
 So there is no hidden Kleernet RSSI/link-quality register to find — if that data
 is exposed at all, it is inside the `paired[]` array or on the ATMEL MCU only.
-**The remaining work is semantic, not discovery:** identify what the four
-`{"value":n,"ID":""}` triplets mean. `revox_cli.py <ip> kleernet` prints all of
-them, so the method is to diff that output between states. One such experiment
-is already done: **they do not change across a full unpair/re-pair cycle**, so
-they are not pairing or partner-presence indicators. Still untried: changing the
-Kleernet band, swapping L/R, and powering the partner off. Things that
+`revox_cli.py <ip> kleernet` prints the four group 3 audio values. They
+stayed constant across a full unpair/re-pair cycle. A B100 would help
+identify the two fields that share the same USB label. Things that
 plausibly exist but have never been looked for: Kleernet link quality/RSSI,
 radio TX power, the pair/unpair flow on the *Kleernet* side (distinct from the
 DDMS `SETFREE` on 7777), channel/slot assignment, and per-partner link stats.
@@ -571,9 +601,6 @@ was a response to something you asked.
   running `watch` (look for mirrored `group=2 cmd=0x03` sets) and report back.
 - `group 2, 0x30→0x31` (returns `[]`) and `0x47→0x48` (returns `0`) — read by
   the app on connect, meaning unknown (`0x30` is possibly the preset list).
-- Standby timer **set** (power menu: Immediately/15/30/45/60 min) — the read is
-  `group 2, 0x8D` (`{"timersty":n}`), the set is presumably `0x8F` but has not
-  been captured yet.
 - Other power-action values of `group 2, 0x4D` (value `2` = restart is
   confirmed; `Immediately` standby may be another value of the same command).
 

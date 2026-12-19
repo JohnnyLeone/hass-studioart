@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.typing import ConfigType
 
-from .api import RevoxStudioArtClient
+from .api import STANDBY_MINUTES, RevoxStudioArtClient
 from .const import DEFAULT_PORT, DOMAIN, UNPAIR_SETTLE_SECONDS
 from .coordinator import RevoxConfigEntry, RevoxCoordinator
 
@@ -27,6 +27,8 @@ PLATFORMS: list[Platform] = [
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 SERVICE_SEND_COMMAND = "send_command"
+SERVICE_START_STANDBY_TIMER = "start_standby_timer"
+SERVICE_CANCEL_STANDBY_TIMER = "cancel_standby_timer"
 SERVICE_UNPAIR_SPEAKER = "unpair_speaker"
 
 # all three bin_* fields or none
@@ -50,6 +52,15 @@ _SEND_SCHEMA = vol.All(
         }
     ),
     cv.has_at_least_one_key("ascii", "raw", "bin_group"),
+)
+
+_TIMER_SCHEMA = vol.Schema(
+    {
+        vol.Required("entry_id"): cv.string,
+        vol.Required("minutes"): vol.All(
+            vol.Any(int, str), vol.Coerce(int), vol.In(STANDBY_MINUTES)
+        ),
+    }
 )
 
 # Unpair a Kleernet partner. `serial` is optional: with a single partner bound
@@ -79,6 +90,16 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                     data["bin_group"], data["bin_cmd"], data["bin_value"]
                 )
             )
+
+    async def _handle_timer(call: ServiceCall) -> None:
+        coordinator = _resolve_coordinator(hass, call.data["entry_id"])
+        await coordinator.async_command(
+            coordinator.client.start_standby_timer(call.data["minutes"])
+        )
+
+    async def _handle_cancel_timer(call: ServiceCall) -> None:
+        coordinator = _resolve_coordinator(hass, call.data["entry_id"])
+        await coordinator.async_command(coordinator.client.cancel_standby_timer())
 
     async def _handle_unpair(call: ServiceCall) -> None:
         coordinator = _resolve_coordinator(hass, call.data["entry_id"])
@@ -114,6 +135,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     hass.services.async_register(
         DOMAIN, SERVICE_SEND_COMMAND, _handle_send, schema=_SEND_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_START_STANDBY_TIMER, _handle_timer, schema=_TIMER_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_CANCEL_STANDBY_TIMER,
+        _handle_cancel_timer,
+        schema=vol.Schema({vol.Required("entry_id"): cv.string}),
     )
     hass.services.async_register(
         DOMAIN, SERVICE_UNPAIR_SPEAKER, _handle_unpair, schema=_UNPAIR_SCHEMA

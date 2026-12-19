@@ -25,16 +25,15 @@ type RevoxConfigEntry = ConfigEntry[RevoxCoordinator]
 
 
 def firmware_version(state: RevoxState | None) -> str | None:
-    """One firmware string for the device card: "V3957 / Controller V44".
-
-    The parts are the LS9 main firmware and the controller version from the
-    device status.
-    """
+    """Include the controller and radio versions when reported by the LS9."""
     if state is None or not state.firmware_ls9:
         return None
+    parts = [state.firmware_ls9]
     if state.firmware_controller:
-        return f"{state.firmware_ls9} / Controller {state.firmware_controller}"
-    return state.firmware_ls9
+        parts.append(f"Controller {state.firmware_controller}")
+    if state.firmware_kleernet:
+        parts.append(f"Kleernet {state.firmware_kleernet}")
+    return " / ".join(parts)
 
 
 class RevoxCoordinator(DataUpdateCoordinator[RevoxState]):

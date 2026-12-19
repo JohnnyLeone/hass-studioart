@@ -1,0 +1,103 @@
+"""Exercise the Lua decoder with synthetic traffic when Wireshark is available."""
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "studioart.lua"
+
+
+def _tool(name):
+    binary = shutil.which(name) or f"/Applications/Wireshark.app/Contents/MacOS/{name}"
+    if not Path(binary).is_file():
+        pytest.skip(f"{name} is not installed")
+    return binary
+
+
+def decode(tmp_path, ports, *packets):
+    capture = tmp_path / "synthetic.pcapng"
+    subprocess.run(
+        [_tool("text2pcap"), "-q", "-T", ports, "-", str(capture)],
+        input="".join(f"0000 {p.hex(' ')}\n\n" for p in packets),
+        text=True,
+        check=True,
+    )
+    fields = ("group", "cmd", "value", "op", "status", "verb", "timer", "remaining")
+    result = subprocess.run(
+        [
+            _tool("tshark"),
+            "-n",
+            "-X",
+            f"lua_script:{SCRIPT}",
+            "-r",
+            str(capture),
+            "-Y",
+            "studioart || _ws.lua.error",
+            "-T",
+            "fields",
+            *(arg for field in fields for arg in ("-e", f"studioart.{field}")),
+            "-e",
+            "_ws.col.Info",
+            "-e",
+            "_ws.expert.message",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Lua Error" not in result.stdout + result.stderr
+    return result.stdout
+
+
+def test_control_reassembly_and_privacy(api, tmp_path):
+    volume = api._build_frame(2, 0x2A, b"\x25")
+    unpair = api._build_frame(3, 5, b"PRIVATE")
+    output = decode(
+        tmp_path,
+        "59422,50007",
+        volume[:1],
+        volume[1:] + unpair,
+        b"cmd url http://PRIVATE\r\n",
+    )
+    assert "2,3\t0x2a,0x05\t37" in output
+    assert "url" in output
+    assert "PRIVATE" not in output
+
+
+def test_bass_boost_command_mirror_and_readback(api, tmp_path):
+    command = b"cmd bassboost 1\r\n"
+    output = decode(tmp_path, "59422,50007", command + b"cmd basssboost 0 \r\n")
+    assert "cmd bassboost=1 | cmd basssboost=0" in output
+    header = bytes.fromhex("00000200 7000 1234 0011")
+    assert "Mirror cmd bassboost=1" in decode(tmp_path, "7777,59422", header + command)
+    reply = api._build_frame(3, 0x11, b'{"value":0,"ID":"PRIVATE"}')
+    ack = api._build_frame(0xFF, 0xFF, b'{"cmd":"BASS_BOOST:0 OK\\r\\n"}')
+    output = decode(tmp_path, "50007,59422", reply, ack)
+    assert "3\t0x11\t0" in output
+    assert "Bass Boost=0 OK" in output
+    assert "PRIVATE" not in output
+
+
+def test_standby_timer_readback(api, tmp_path):
+    reply = api._build_frame(2, 0x8E, b'{"timersty":1,"delay":60,"remain":59}')
+    assert "\t60\t59\t" in decode(tmp_path, "50007,59422", reply)
+    request = bytes.fromhex("000500028f003c")
+    assert "\t60\t" in decode(tmp_path, "59422,50007", request)
+    cancel = bytes.fromhex("000500028fffff")
+    output = decode(tmp_path, "59422,50007", cancel)
+    assert "Cancel standby timer" in output
+    assert "65535" not in output
+    assert "\t0\t" in output
+
+
+def test_luci_directions_and_mirror(api, tmp_path):
+    request = api._build_event_frame(0x6A, b"SETLEFT")
+    assert "SETLEFT" in decode(tmp_path, "59422,7777", request)
+    control = api._build_frame(2, 0x03, b"\x19")
+    header = bytes.fromhex("00000200 7000 1234 0006")
+    output = decode(tmp_path, "7777,59422", header, control)
+    assert "2\t0x03\t25\t0x0070\t0" in output
+    cast = bytes.fromhex("00000201ee0130910000")
+    assert "0x01ee\t1" in decode(tmp_path, "7777,59422", cast)

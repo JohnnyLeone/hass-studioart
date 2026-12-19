@@ -1,6 +1,6 @@
 """Switches for Revox STUDIOART (DSP / behaviour toggles).
 
-All toggles below are backed by binary set commands confirmed in the packet
+The following toggles use binary set commands confirmed in the packet
 capture of the StudioART app and partially verified on a live speaker (see
 docs/PROTOCOL.md for the triplet table):
 
@@ -11,7 +11,7 @@ docs/PROTOCOL.md for the triplet table):
   * Switch L/R channel        set 0x62 (state = multi-room "LRreverse")
   * Auto power on             set 0x5B (state = device "AutoPowerOn")
 
-Bass boost keeps the documented ASCII command and stays optimistic.
+Bass boost uses ASCII writes and group 3 readback.
 """
 
 from __future__ import annotations
@@ -126,15 +126,9 @@ class RevoxSwitch(RevoxEntity, SwitchEntity):
 
 
 class RevoxBassBoostSwitch(RevoxEntity, RestoreEntity, SwitchEntity):
-    """Bass boost via `cmd basssboost 0/1`.
-
-    The speaker does not report this setting, so the entity is optimistic
-    and restores its last known state across Home Assistant restarts.
-    """
+    """Prefer speaker readback, retaining the fallback for older firmware."""
 
     _attr_translation_key = "bass_boost"
-    # state is the last command sent, not read back: the UI shows both buttons
-    _attr_assumed_state = True
 
     def __init__(self, coordinator: RevoxCoordinator) -> None:
         super().__init__(coordinator, "bassboost")
@@ -146,7 +140,15 @@ class RevoxBassBoostSwitch(RevoxEntity, RestoreEntity, SwitchEntity):
             self._state = last.state == STATE_ON
 
     @property
+    def assumed_state(self) -> bool:
+        st = self.coordinator.data
+        return st is None or st.bass_boost is None
+
+    @property
     def is_on(self) -> bool:
+        st = self.coordinator.data
+        if st is not None and st.bass_boost is not None:
+            return st.bass_boost
         return self._state
 
     async def _set(self, on: bool) -> None:

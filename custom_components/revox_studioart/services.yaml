@@ -41,6 +41,27 @@ send_command:
           max: 255
           mode: box
 
+start_standby_timer:
+  fields:
+    entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: revox_studioart
+    minutes:
+      required: true
+      selector:
+        select:
+          options: ["15", "30", "45", "60"]
+
+cancel_standby_timer:
+  fields:
+    entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: revox_studioart
+
 unpair_speaker:
   fields:
     entry_id:
