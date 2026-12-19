@@ -1,13 +1,15 @@
 """Show the LS9's own log of its UART link to the controller (read-only).
 
 ``luci_service`` logs every frame it exchanges with the controller under the
-Android log tag ``luciUART``. This tool opens the speaker's telnet shell, runs
-``logcat`` for that tag and prints the frames in a compact form. It writes
-nothing on the speaker. Telnet must be on (NV ``telnet`` = 1, settable from the
-speaker's web page).
+Android log tag ``luciUART``. This tool opens a root shell on the speaker,
+runs ``logcat`` for that tag and prints the frames in a compact form. It
+writes nothing on the speaker. The default shell is telnet (NV ``telnet`` = 1,
+settable from the speaker's web page). ``--ssh`` uses Dropbear instead, which
+has to be started once per boot with ``start sshd`` from the telnet shell.
 
     python3 tools/host_link_log.py SPEAKER_IP            # buffered log
     python3 tools/host_link_log.py SPEAKER_IP --live 30  # follow for 30 s
+    python3 tools/host_link_log.py SPEAKER_IP --ssh      # over SSH
 
 The boot handshake only stays in the buffer for about a minute after a
 restart. Wi-Fi credentials, SSIDs, IP and MAC addresses are masked unless
@@ -19,6 +21,7 @@ from __future__ import annotations
 import argparse
 import re
 import socket
+import subprocess
 import sys
 import time
 
@@ -101,6 +104,33 @@ def telnet(host: str, command: str, idle: float, limit: float) -> str:
     return out.decode("utf-8", "replace").replace("\r", "")
 
 
+# Dropbear on build 3957 offers only an ssh-rsa host key and SHA-1 algorithms.
+SSH_OPTIONS = (
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=8",
+    "-o", "HostKeyAlgorithms=+ssh-rsa",
+    "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
+    "-o", "KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1",
+    "-o", "Ciphers=+aes128-cbc,3des-cbc",
+    "-o", "MACs=+hmac-sha1",
+    "-o", "StrictHostKeyChecking=accept-new",
+)  # fmt: skip
+
+
+def ssh(host: str, command: str, limit: float) -> str:
+    result = subprocess.run(
+        ["ssh", *SSH_OPTIONS, f"root@{host}", command],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=limit,
+        check=False,
+    )
+    if result.returncode not in (0, 143):
+        raise SystemExit(f"ssh failed: {result.stderr.strip()[-200:]}")
+    return result.stdout
+
+
 def describe(line: str) -> str | None:
     stamp = line[:18]
     if match := _READ.search(line):
@@ -125,13 +155,18 @@ def main() -> int:
     ap.add_argument("--live", type=int, metavar="SECONDS", help="follow the log")
     ap.add_argument("--raw", action="store_true", help="print logcat lines as-is")
     ap.add_argument("--show-secrets", action="store_true")
+    ap.add_argument("--ssh", action="store_true", help="use SSH instead of telnet")
     args = ap.parse_args()
 
     if args.live:
         cmd = f"{PATH}; logcat -v time -s luciUART:V & sleep {args.live}; kill $!"
-        text = telnet(args.host, cmd, idle=args.live + 5, limit=args.live + 30)
+        if args.ssh:
+            text = ssh(args.host, cmd, limit=args.live + 30)
+        else:
+            text = telnet(args.host, cmd, idle=args.live + 5, limit=args.live + 30)
     else:
-        text = telnet(args.host, f"{PATH}; logcat -d -v time -s luciUART:V", 8, 120)
+        cmd = f"{PATH}; logcat -d -v time -s luciUART:V"
+        text = ssh(args.host, cmd, 120) if args.ssh else telnet(args.host, cmd, 8, 120)
 
     for line in text.splitlines():
         if "luciUART" not in line:

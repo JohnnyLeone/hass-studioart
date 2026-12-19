@@ -321,11 +321,32 @@ mismatch with status 4. Port 50007 requests reach the controller as LUCI
 `Tunnel Data`. The controller's log line `tunnel: 023D 34 {...}` names
 group 2, command `0x3D` and a 34-byte JSON payload.
 
+### Root shell on the LS9
+
+Build 3957 offers two network shells, both root and without a password.
+
+- **Telnet** on port 23 is active when NV `telnet` is 1, which the speaker's
+  web page `select_telnet_adb.asp` sets. It was on for this A100.
+- **SSH** is Dropbear (`/usr/bin/sshd -G -r /etc/rsa_host_key -F` in
+  `init.rc`). The service is disabled. Run `start sshd` from the telnet shell
+  once per boot. It offers only an `ssh-rsa` host key and SHA-1 algorithms,
+  so current OpenSSH needs these options:
+
+```sh
+ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa \
+  -o KexAlgorithms=+diffie-hellman-group14-sha1 root@SPEAKER_IP
+```
+
+SSH gives clean command output and file copies, which suits scripted work.
+The host key ships in the firmware, so it is probably the same on every unit
+and does not authenticate a particular speaker. Both shells run as root on a
+device that holds the Wi-Fi credentials. Switch them off when not in use.
+
 ### Traffic observed on the link
 
 `luci_service` logs each frame on this link under the Android tag `luciUART`.
-With telnet enabled, [`tools/host_link_log.py`](../tools/host_link_log.py)
-reads that log over the network. It is read-only and masks credentials and
+[`tools/host_link_log.py`](../tools/host_link_log.py) reads that log over
+telnet, or over SSH with `--ssh`. It is read-only and masks credentials and
 addresses. The log names the remote, message ID, type, status and length of
 each received frame, and the message ID and size of each sent frame. Most
 binary payloads are not printed.
