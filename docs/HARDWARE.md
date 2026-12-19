@@ -666,6 +666,40 @@ It can also load a new DSP program to add a real equaliser, but that needs
 the DSP's program-RAM layout, which this firmware does not reveal. The stock
 program may also come from a boot EEPROM.
 
+**Pin map.** Recovered from the PORT register writes (`DIRSET`, `DIRCLR`,
+`OUTSET`, `OUTCLR`) in the image. The names come from the code paths that use
+each pin, so treat the roles as inferences until a continuity check confirms
+them.
+
+| Pin | Role | Evidence |
+|---|---|---|
+| PA20 / PB17 | DSP I²C SCL / SDA, bit-banged, open drain via the direction register | `FUN_0003779c` start, stop and ACK helpers |
+| PA12 / PB15 | Second bit-banged I²C bus to the Kleernet radio module (7-bit `0x40`) | `IIC write -> …` error logs, `FUN_0003d410` |
+| PB08, PA16 | Radio module reset and boot-mode strap | Toggled by `D83 normal` / `download` / `reset` and after role changes |
+| PB07 | Speaker enable (`EN_SPEAK`) | `test en_speaker` |
+| PA08 | Amplifier enable | `test amp` |
+| PB16 | Probably amplifier mute (`DSPD amp mute`) | Switched at the end of DSP init and around the beep mute sequence |
+| PB09, PA04 | Analog IN path selection | Set by the line-channel function (`DSP aux`, source 25) |
+| PB14 | Battery charge / output switch | `set bat charge`, `set bat output` |
+| PA01, PA03, PA11, PA17, PA18, PA19, PB30 | Unassigned in this pass. Driven by helpers reached only through tables, possibly LEDs, power or LS9 reset. | |
+
+**Kleernet radio control.** The radio module ("D83", firmware V3) is a
+register-style I²C slave at 7-bit address `0x40`. Each write is
+`[register][data …]`.
+
+| Register | Data | Use |
+|---|---|---|
+| `0xCE` | power level 0–5 | RF power (`rf power %d`) |
+| `0xCA` | `1` or `0`, then `0x1E` | Probably the master/slave role. Followed by a radio reset. |
+| `0xC1` | `1`, `4` | Enter pairing |
+| `0xC2` | none | Probably stop pairing or unpair |
+| `0x10` | `[length] 0x0F [type] [payload …]` | Application message to the partner. Type 1 carries the settings sync, for example B100 gain and cross after a group 3 set. Type 2 carries an A100 info block (`D83 A100 default tx`). |
+
+The radio carries the audio and these small messages between the chief A100,
+a partner A100 and a B100. Messages are resent up to ten times while the
+write fails. A replacement controller has to keep this protocol to stay
+compatible with stock partners.
+
 **Service shell.** A command table at `0x1EBB8` maps `help`, `?`, `libre`,
 `getvalue`, `setvalue`, `D83`, `led`, `reboot`, `test`, `standby`, `DSP` and
 `cmd` to handlers. The help texts include:
