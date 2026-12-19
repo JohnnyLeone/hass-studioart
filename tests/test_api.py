@@ -69,7 +69,7 @@ def test_read_event_frame_roundtrip(api):
 
 
 def test_luci_two_byte_ids(api, cli):
-    """The empty Cast notification seen in play.pcapng is distinct from 0xEE."""
+    """The empty Cast notification seen in playback captures is distinct from 0xEE."""
     frames = bytes.fromhex("00000201ee0130910000 00000200ee0100000000")
     expected = [(0x01EE, 1, b""), (0xEE, 1, b"")]
 

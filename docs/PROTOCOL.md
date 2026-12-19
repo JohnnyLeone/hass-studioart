@@ -34,7 +34,7 @@ UTF-8 JSON object.
 
 | Group | Get | Reply | Set | Meaning | Payload / notes |
 |---|---|---|---|---|---|
-| 2 | — | — | `0x03` | **Select source** ✓ | numeric id, device-verified: `19` = Bluetooth, `25` = Analog IN. Display-only ids: `1` = an active **AirPlay** session, `4` = an active **Spotify Connect** session — both activate themselves when a client connects and cannot be selected. Not to be confused with the *group 3* `0x03` multi-room get |
+| 2 | — | — | `0x03` | **Select source** ✓ | numeric id, device-verified: `19` = Bluetooth, `25` = Analog IN. Display-only ids: `1` = an active **AirPlay** session, `4` = an active **Spotify Connect** session, `31` = a URL started with `cmd url` (A100 V44, plays MP3 over HTTP after a `HEAD` and `GET`) — both activate themselves when a client connects and cannot be selected. Not to be confused with the *group 3* `0x03` multi-room get |
 | 2 | `0x28`* | `0x29` | `0x2A` | **Volume** ✓ | 0-100; `0x29` is pushed on every change, and the speaker echoes a console frame (`group 0x00FF`, cmd `0xFF`) with `{"cmd":"set volume:NN OK"}` |
 | 2 | `0x30` | `0x31` | — | Preset list(?) | returned `[]` (all presets empty on the test device) |
 | 2 | `0x34` | `0x35` | `0x36` | **Loudness** ✓ | `0/1` — verified on a live speaker |
@@ -136,6 +136,20 @@ Read both bytes at offsets 3–4 in speaker frames. All captured client requests
 use a low ID at offset 3 and a zero at offset 4. The encoding of larger IDs in
 that direction remains unverified.
 
+**Speaker frame fields, from the LS9 serializer.** The decompiled
+`luci_service` builds every outgoing frame the same way. Bytes 0–1 are a
+16-bit **remote ID**: `0x0000` on port 7777 and `0xAAAA` on the internal
+UART to the controller. Byte 2 (`VV`) is the LUCI **command type**. Libre's
+convention of 1 = get and 2 = set fits the `0x01` volume query, but the
+firmware does not name the values. The checksum is **CRC-16/XMODEM**
+(polynomial `0x1021`, initial value 0) over the frame with the two CRC bytes
+removed. The captured Cast notification `00 00 02 01 EE 01 30 91 00 00`
+carries `0x3091`, which this algorithm reproduces. The LS9's UART reader
+skips the check when the CRC field is zero unless NV `CRCenable` is set.
+This probably explains why zero checksums from network clients are accepted,
+though the TCP parser has not been decompiled. See the
+[hardware notes](HARDWARE.md#ls9-to-controller-link) for the UART side.
+
 The status byte `ST` (consistent across every capture): `0` = unsolicited
 push, `1` = reply to a request (e.g. the `0x03` handshake, the `0x40` volume
 query, the empty ack of a `0x6A` send), `2` = error / not supported.
@@ -217,8 +231,8 @@ speaker accepts that ID from a network client.
 | `0xE7` `0xE8` | `CAST_SERIAL_NUM`, `BatteryPower` | serial / battery push |
 | `0xEB` `0xEC` `0xEE` | `Localcheckupdate`, **`SPEAKER_FW_UPDATE`**, `FORCED_UPDATE` | **firmware-update trigger** (the app's "update now") |
 
-**Two distinct IDs.** Frame 55 of `play.pcapng` and frame 4450 of
-`airplay-volume.pcapng` both contain `00 00 02 01 EE 01 30 91 00 00`.
+**Two distinct IDs.** Two separate playback captures both contain
+`00 00 02 01 EE 01 30 91 00 00`.
 The 3957 LUCI table maps `0x01EE` to `CastSetupStartNotification` and
 `0x00EE` to `FORCED_UPDATE`. The latter was absent from all 11 captures.
 The timing alone does not establish what triggers the Cast notification.
@@ -396,8 +410,12 @@ and `/dev/ttyS1`, NV `HOST_BAUDRATE`, `UART_Mode`,
 `hostpresent`, `xmodem_pkt_size`; LUCI messages `Host version info`,
 `HostImage_Ready`, `host App control`, `UART_READY`). The Linux side proxies
 port 50007 through to the MCU — LUCI is, by design, Libre's *host controller*
-interface. The [hardware notes](HARDWARE.md) distinguish this working model
-from the wiring and serial framing that still need to be verified.
+interface. The decompiled UART code confirms the framing on the LS9 side. LUCI frames
+with remote ID `0xAAAA`, a CRC-16/XMODEM checksum and an NV-selected baud
+rate between 9600 and 115200. The controller's service log names port 50007
+requests as `tunnel: 02xx`, i.e. they reach it as LUCI `Tunnel Data`. The
+[hardware notes](HARDWARE.md#ls9-to-controller-link) separate these firmware
+facts from the board wiring, which is still unmeasured.
 
 Previous searches for `Kleernet`, `timersty`, `PowerOnSrc`, `DisAutoAux`,
 `basssboost`, `maxvolume` and `timerstandby` found no matches in the Linux
@@ -408,6 +426,29 @@ does even while the exact division of work between chips remains open.
 
 > Provenance & scope: everything in the LUCI sections above is decompiled from
 > the shared LS9/LibreSync network image and applies to port 7777 only.
+
+## Replies the Studioart app recognises
+
+Studioart 1.6.0 for iOS dispatches port 50007 replies in one Dart function
+(`App.framework` address `0x166508`). It compares the group and the reply
+command against these 49 pairs, in this order. **Bold** pairs are not in
+the tables above.
+
+| Group | Reply commands |
+|---|---|
+| 2 | `0x38` `0x9A` `0x42` `0x35` **`0x7D` `0x80` `0x97`** `0x9D` **`0x7A` `0x91` `0x71` `0x74`** `0x48` **`0x94` `0x83` `0x88`** `0x54` **`0x8B`** `0x5A` `0x57` `0x61` `0x2A` `0x29` `0x3D` `0x31` `0x8E` |
+| 3 | `0x57` **`0x51` `0x54` `0x41` `0x44` `0x47` `0x4A` `0x4D` `0x5A` `0x5D` `0x61` `0x64`** `0x04` `0x11` `0x07` `0x0D` **`0x3E` `0x2F` `0x32` `0x3B` `0x38` `0x35` `0x02`** |
+
+On the chief A100 (controller V44), reading the 11 new group 2 settings
+(`0x70` … `0x96`) returned nothing. The controller logged
+`tunnel: default` for each. The earlier group 3 sweep also found the new
+group 3 replies silent on the A100. They probably belong to the S100 and
+B100. The app's method names (`sendBass`, `sendTreble`, `sendCenterGain`,
+`sendTvBoost`, `sendHDMI1Boost`, `sendWidenEffect`, `sendXStereo`,
+`sendAllGainA100`, `sendAllDistA100`, `sendAllSubGain`, `sendD83Phase`, …)
+suggest what they are. Matching names to numbers needs an S100 or B100
+capture, or a Dart snapshot decompiler. The app does not handle group 3
+`0x0A`, although the A100 answers get `0x09`.
 
 ## Discovery
 
