@@ -523,13 +523,189 @@ a `0x67` push follows every multi-room read.** A network volume change makes
 the controller push the new value to the LS9 with `volume control` (`0x40`).
 NV reads by network clients on `0xD0` are also copied to the controller.
 
-**Getting the controller image.** The LS9 does not contain it.
-`library_fw_update.so` downloads a host image and sends it with XMODEM. On
-2026-12-19 the configured `update.revox.de/Studioproducts/A100ATMEL/fw_update.xml`
-returned HTTP 200 with an empty body. Options are an old update package, a
-capture of the XMODEM transfer during an official update, or reading the
-MCU directly once it is identified. Reading the MCU may be blocked by its
-lock bits.
+### Controller firmware update
+
+Decompiled from `library_fw_update.so` (build 3957). This is the path the
+user guide calls "Network (HOST ONLY)", and the same code serves a host
+region inside a combined update image. It has not been exercised on an A100.
+
+1. **Image source.** The host image is a byte range in the update file:
+   `checkHostUpgrade` seeks to a start offset, reads a size and logs both as
+   `check_HostStart` / `val_HostSize`. In the official images these come from
+   the `SPLT` trailer described under
+   [Controller firmware image](#controller-firmware-image). The "HOST ONLY"
+   path takes a separate file from an SMB share instead.
+2. **Notify the controller.** `NotifyHostUpgradeStarting` sends LUCI
+   **`0x44` `HostImage_Ready`** with a printf-formatted payload that includes
+   the image size. This is presumably the controller's cue to enter its
+   XMODEM bootloader.
+3. **Take over the UART.** `init_uart` sets an Android property (presumably to
+   keep `luci_service` off the port), reopens `/dev/ttyS0` raw 8N1 at
+   `HOST_BAUDRATE` (115200 on the A100) and flushes it.
+4. **Optional watchdog.** If NV `CustomerId` (uid `0xB8`) does not equal a
+   built-in 17-byte string, a 960-second timer is armed. The string was not
+   recovered.
+5. **XMODEM.** `xmodemTransmit` is the common open-source XMODEM sender. It
+   waits up to 16 bytes for `C` (CRC-16 mode) or `NAK` (checksum mode), aborts
+   on `CAN CAN` and otherwise sends three `CAN`. Blocks are 128 bytes with
+   `SOH` when `xmodem_pkt_size` is 128, as on the A100, otherwise 1024 bytes
+   with `STX`. The last block is padded with `0x1A`, then `EOT`.
+6. **Report.** Progress goes back over LUCI `0x42` (`Firmeware_progress`):
+   `100` when done, `255` on failure.
+
+The controller's log once printed `_LBCMD_FW_UP_NET switch`, which looks like
+its handler for a network update command. Two things stay unknown. Does the
+bootloader survive a failed transfer and come back in receive mode? And does
+the controller check the image (CRC, signature, model) before running it?
+Answer both before using this path for open controller firmware. Sending
+`HostImage_Ready` to a working controller would stop normal operation until
+the update completes or times out.
+
+### Controller firmware image
+
+**The controller firmware ships inside the official update files.** The
+Studioart app (iOS 1.6.0) reads per-model manifests that the LS9 itself no
+longer uses:
+
+| Manifest | `fw_version` / `mcu_version` | Image | CRC32 |
+|---|---|---|---|
+| `Updates/A100_ATMEL_NEW/fw_update.xml` | p3957 / 44 | `83_IMAGE_NETWORK`, 34 358 106 bytes | `7CD15D3F` |
+| `Updates/A100_ST32_NEW/fw_update.xml` | p3957 / 44 | `83_IMAGE_NETWORK`, 34 326 622 bytes | `1196FAAC` |
+| `Updates/S100/fw_update.xml` | p3957 / 63 | `83_IMAGE_NETWORK`, 36 936 656 bytes | `F3985801` |
+
+All under `http://update.revox.de/Studioproducts/`. These are the three images
+already in the private `fw/` folder. The old
+`Studioproducts/A100ATMEL/fw_update.xml` the LS9 reads is empty. The two A100
+manifests show that **the A100 was built with two controller variants**, an
+Atmel and an STM32 part. This speaker's `fwdownload_xml` points at the Atmel
+path.
+
+Behind the two container regions, each file carries a tail:
+
+- a ZIP of `app_rwdata` defaults (Wi-Fi configs, factory certificates, the
+  Bluetooth database, `process.json`),
+- the controller image,
+- `FENV.bin`,
+- a ZIP of the web pages,
+- a **`SPLT` trailer** that indexes them as pairs of offset and size: host
+  image, `FENV`, an unused slot, web ZIP.
+
+| Model | Controller image | Load address | Initial SP | Reset |
+|---|---|---|---|---|
+| A100 Atmel | 243 028 bytes, CRC32 `8D5C3F4D` | **`0x2800`** | `0x20007FF0` | `0x3B0ED` |
+| A100 STM32 | 211 544 bytes, CRC32 `F9C5D662` | probably `0x08005000` | `0x20006180` | `0x080050CD` |
+| S100 | 2 821 584 bytes, header `mcuV3200` | unknown | | |
+
+Findings for the Atmel image:
+
+- **Memory layout.** The image is linked at `0x2800`, confirmed by string
+  references resolving there, so **a 10 KB bootloader occupies
+  `0x0000`–`0x27FF`**. That is probably the XMODEM receiver from the update
+  path. The vector table has no MemManage, BusFault or UsageFault entries,
+  so the core is a Cortex-M0/M0+ (ARMv6-M).
+- **Settings page.** User settings live in a 512-byte page at flash
+  `0x3E800`: magic `'Z'`, volume at offset `0x10` (default 20), name
+  "A100 Speaker" and the stored flags.
+- **Likely part.** A 32 KB RAM top, flash starting at `0x0` and a settings
+  page near 256 KB fit a SAM D21-class part with 256 KB flash and 32 KB RAM.
+  That is an inference. Read the chip marking to confirm.
+- **Bass Boost is storage only.** `bassboost` calls a setter that saves the
+  flag to the settings page and logs `FlashA bass_boost`. The flag's RAM byte
+  `0x20001749` is read in only three places: the ASCII reply, the group 3
+  `0x11` JSON and the multi-room JSON for the app. The boot loader also resets
+  an invalid stored value to 1. **No code path sends it to the DSP or over
+  the Kleernet radio.** An A100 pair without a B100 therefore cannot change
+  sound with Bass Boost, which matches the in-room measurement. A pointer
+  access through the settings structure could still escape this search.
+- **Multi-room JSON.** The builder for group 3 `0x03` also sends `SETSTEREO`
+  to the LS9, which confirms the traffic finding in code.
+- **Several hardware options.** Log prefixes `DSP20E`, `DSP21E`, `DSPA`,
+  `DSPD` and `DSPTE` suggest the firmware supports more than one DSP or
+  amplifier.
+
+**MCU family.** Besides the vector table and the memory layout, the image
+references the SAM D2x peripheral map: PORT (40 times), NVMCTRL, ADC, RTC,
+WDT, EIC, PM, SYSCTRL, GCLK, **TCC0** and TC5, plus SERCOM4 and SERCOM5
+directly. TCC0 exists on the SAM D21 but not the SAM D20, so the controller
+is very probably an **ATSAMD21x18** (256 KB flash, 32 KB RAM). That remains an
+inference until the marking is read.
+
+**DSP control interface.** `FUN_0003ae10` writes DSP parameters through
+`FUN_0003779c`, a **bit-banged I²C** master:
+
+1. start condition
+2. address byte `0x70` (7-bit `0x38`), checked for ACK
+3. a 16-bit register address, high byte first
+4. the data bytes
+5. stop
+
+Parameters are 4-byte words in 5.23 fixed point (`0x00800000` = 1.0). That is
+SigmaDSP-style parameter RAM. The 7-bit address `0x38` fits the Analog Devices
+ADAU144x range better than the ADAU1701 (`0x34`–`0x37`). Treat the part
+number as unconfirmed.
+
+Every setter exists twice, for two DSP program variants that a type byte
+selects. The A100's log lines `DSP20E …` come from one of them.
+
+| Function (log text) | Parameter addresses, variant A / B |
+|---|---|
+| Volume (`Volume dB`) | `0x08`, `0x88`, `0x8B`–`0x8E` / `0x08`, `0x83`, `0x86`–`0x89` |
+| Tone generator (`tone`) | `0x09` |
+| Gain trim in dB (`GainAdjust:%sdB`: 20.5, 10, else) | `0x3C`–`0x3E` |
+| Gain trim per source (`GainAdjust:%s`: BT, LINE, else) | `0x33`, `0x34` |
+| L/R swap (`LR` / `RL`) | `0x41`, `0x42` |
+| Stereo / Mono | `0x43`, `0x44` |
+| Loudness | `0x89`, `0x8A` / `0x84`, `0x85` |
+| Channel (`ch`) | `0x29`, `0x2A`, plus `0x0B`, `0x0C` |
+| Delay (`delay`) | `0x3F`, plus `0x16` |
+| Mute | `0x182` / `0x125` |
+| Volume-cap path | `0x17`, `0x18` |
+
+A replacement controller can drive the same DSP program with these writes.
+It can also load a new DSP program to add a real equaliser, but that needs
+the DSP's program-RAM layout, which this firmware does not reveal. The stock
+program may also come from a boot EEPROM.
+
+**Service shell.** A command table at `0x1EBB8` maps `help`, `?`, `libre`,
+`getvalue`, `setvalue`, `D83`, `led`, `reboot`, `test`, `standby`, `DSP` and
+`cmd` to handlers. The help texts include:
+
+- `DSP delay value(1-3841)`, `DSP stereo value(0-1)`, `DSP LR value(0-1)`,
+  `DSP 2_1` / `DSP 2_0`, `DSP Tone:%d`
+- `D83 set-sub volume(0-63) crossover(0-63) phase(0-63)`, `D83 fre (0:5258;…)`,
+  `position`, `download`, `reset`
+- `test amp`, `test en_speaker`, `test watchdog`, `test clearpara`
+- `setvalue SN`, `setvalue name`, `setvalue batfull (float:8.0-14.0)`
+- `libre set/get <box>`, e.g. `libre set 208 WRITE_netif,wlan0`
+
+**The shell runs on the service USB port** (FTDI, 115200 8N1, lines ending
+in CR LF). It was confirmed on 2026-12-20 after replugging the cable. `help`
+lists the eleven commands. `getvalue` prints battery voltage (12.126 V on the
+chief A100, which suggests a three-cell lithium pack), serial number, name,
+LS9/MCU/D83 versions (V3957 / V44 / V3), error counters, `powerflag`,
+`playstat` and source flags, plus SSID, IP and MAC addresses. Both commands
+only print. `DSP` without arguments prints its usage. Commands such as
+`test clearpara`, `D83 download`, `setvalue` or `reboot` change state.
+
+**DSP "tone" is the beep generator, not an equaliser.** `DSP tone <n>` stores
+the value and, depending on a DSP type byte, writes DSP parameter address
+**9**: `00 80 00 00` (`0x00800000`, 1.0 in 5.23 fixed point) when on and zero
+when off. **Switching it on plays a continuous single tone.** On 2026-12-20 the
+listener identified it as the same tone the A100 repeats in Kleernet pairing
+mode and other status modes. So parameter 9 gates the DSP's built-in tone
+source. The 4-byte 5.23 format is typical of Analog Devices SigmaDSP parameter
+RAM, an inference about the DSP20E part. The other caller enables the tone
+only after capping the volume at 20, consistent with status beeps. The DSP
+initialisation (`FUN_00037098`) sets tone 0, applies the stored L/R and stereo
+settings and volume. It then sets the **912-sample delay for network
+sources**, 0 for source 30, and switches the line channel for Analog IN
+(source 25). The A100 has no bass or treble stage in its stock control path.
+The network protocol exposes no tone
+command. The shell is the only stock way to change it.
+
+**Getting the controller image** is now solved for the application. The
+10 KB bootloader at `0x0` is not in any update file. Reading it needs the MCU's
+debug port (SWD), and the chip may be locked.
 
 **For a replacement controller.** The observed contract gives a first
 checklist.
@@ -727,6 +903,82 @@ LS9's userland (`luci_service`, AirPlay, Cast) is closed. For an open speaker,
 replacing the controller while keeping the LS9 firmware stays the shorter
 route.
 
+## Open firmware options
+
+### Encore: open firmware for the Invoke's LS9
+
+[ScottNorton/Encore](https://github.com/ScottNorton/Encore) (GPL-3.0) replaces
+the Invoke's LS9 software with one statically linked Rust binary. It provides
+Spotify Connect via librespot, Bluetooth A2DP (aptX HD, aptX, SBC), multi-room
+groups, MQTT for Home Assistant, a WebAssembly dashboard, OTA updates and a USB
+RNDIS recovery link. Its documentation records three facts that apply to the
+A100's identical LS9 platform.
+
+- **Only `rootfs` is replaced.** Encore keeps the stock bootloader, the
+  AES-encrypted and RSA-checked kernel and Android-style init. The squashfs
+  root filesystem is not signature-checked. The A100 boots the same way
+  (`root=/dev/mtdblock9 rootfstype=squashfs`, no verity), and its rootfs
+  already has `flash_image` and `usb_update`. A custom A100 root filesystem on
+  the stock kernel is therefore feasible without a signing key.
+- **A newer kernel through kexec.** The stock kernel loads unsigned modules.
+  Encore loads a `kexec` module (amonakov/kexec-module, `vermagic` must match)
+  and starts its Linux 6.1 port from the running stock kernel. The A100 also
+  loads modules at runtime (`tzdd`, `mlan`, `sd8xxx`), so the same route should
+  work with a module built for `3.8.13-mrvl`.
+- **Shared parts work as on the A100.** ALSA output at 48 kHz `S32_LE`, the stock
+  `wpa_supplicant` and `servicemanager`, the 88W8887 single-radio limits and
+  `/lsync` persistence all match what we measured on the A100.
+
+The hardware layer does not transfer. Encore's `mcu/` subsystem talks I²C to
+the Invoke's MCU (`0x36`), IO expander (`0x20`) and DAC (`0x4C`) and uploads code
+to an ADSP-21489 SHARC over SPI. On the A100, volume, DSP, Kleernet, keys, LEDs
+and battery all sit behind the controller on the LUCI UART. An A100 port would
+replace `mcu/` with a host-link backend. That backend would:
+
+- read `ttyS0` normally instead of using the `ioctl 0x1234` hack,
+- acknowledge each controller frame,
+- answer the boot handshake and `Tunnel Start`,
+- send the controller the port 50007 commands in our protocol tables.
+
+### Trade-offs for the A100
+
+| Route | Keeps | Loses or needs |
+|---|---|---|
+| **Stock LS9, new controller firmware** | AirPlay 2, Google Cast and the **official** Spotify Connect. The LS9 ships Libre's `spotify` / `spotifySingleSpk`, and Libre is an approved Spotify integrator. | A controller image, recovery for the controller, and the full controller contract from this page |
+| **Stock LS9 plus added services** | Everything stock, plus whatever runs alongside `luci_service` | 40 MiB rootfs (the Invoke has 90 MiB), glibc 2.27 userland |
+| **Encore-style LS9 rootfs** | An open, auditable network stack | AirPlay, Cast and DLNA, which Encore lists as wanted but missing. Needs the host-link backend above. |
+
+Whichever route is chosen, **do not flash anything until USB recovery works
+on an A100**: the module's boot button, a USB wire past the Exar hub, and
+`1286:8174` enumerating.
+
+### Spotify: librespot or Soloist
+
+Encore uses [librespot](https://github.com/librespot-org/librespot) 0.8, a
+reverse-engineered client it can build in and redistribute. Spotify now also
+offers [Soloist](https://developer.spotify.com/documentation/soloist), an
+official headless Spotify Connect player for personal and DIY use. Per the
+[getting-started guide](https://developer.spotify.com/personal/documentation/soloist/tutorials/getting-started):
+
+- There is an **ARM32 (`armv7l`) Linux build**, so the LS9's Cortex-A7 can run it.
+- Linux audio goes through **PipeWire or PulseAudio**. ALSA or a pipe output is
+  not documented.
+- Builds **expire after 90 days** (exit code 10).
+- An API key from a **Premium** account is required. The key belongs to that
+  user.
+- Spotify forbids redistributing the binaries.
+- The minimum glibc is not stated. The 64-bit build is tested on glibc 2.41.
+
+On the stock LS9 this does not fit yet. Its userland is glibc 2.27 with no
+PulseAudio or PipeWire, and modern PipeWire expects syscalls newer than kernel
+3.8 provides. A firmware also cannot bundle Soloist. A workable design is
+librespot as the built-in, redistributable default, with Soloist as an
+optional backend the user installs. The device would download the official
+build with the user's own key, refresh it within 90 days, and run it with a
+small PulseAudio or PipeWire sink feeding the firmware's mixer. That
+realistically needs the kexec kernel and a newer glibc sysroot. Keeping the
+stock LS9 keeps official Spotify Connect without either.
+
 ## Next experiments
 
 1. **Bass Boost below 125 Hz.** The in-room run found no change above
@@ -738,8 +990,10 @@ route.
 3. **Controller identity.** Record the markings of the controller, DSP,
    amplifier and Kleernet module, and look for a programming header. Check
    whether the debug UART accepts input before writing anything to it.
-4. **Controller image.** Look for an archived A100ATMEL update package, or
-   capture the XMODEM stream during an official update.
+4. **Controller image.** The application image is recovered from the
+   official update file. Next: replug the service USB, try `help` on the
+   service shell, and identify the MCU from its marking. The 10 KB bootloader
+   needs SWD.
 5. **DSP20E channel test.** Compare a left-only and a right-only test signal
    at low volume before and after the L/R switch. Keep the Wi-Fi multi-room
    setting constant during this test.

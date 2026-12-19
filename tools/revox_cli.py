@@ -158,11 +158,21 @@ def request(host: str, group: int, req_cmd: int, reply_cmd: int):
 # performs something (0x4D value 0 = unknown power action). Never probe these.
 SCAN_BLOCKLIST = {
     2: {
+        0x01,  # clears a controller status byte (firmware V44)
         0x03,  # select source
+        0x05,  # sets an internal byte (firmware V44)
+        0x07,  # sets an internal byte (firmware V44)
+        0x0D,  # set unnamed settings flag (firmware V44)
         0x2A,  # set volume
+        0x33,  # wakes the controller (firmware V44)
         0x36,  # set loudness
+        0x3E,  # steps the preset index (firmware V44)
+        0x40,  # set device name (firmware V44)
         0x43,  # set aux high-sens
+        0x46,  # set OTA_Auto_flag (firmware V44)
+        0x49,  # set multi-room mode (firmware V44)
         0x4D,  # POWER ACTION (2 = restart) — never poke
+        0x52,  # firmware update check/trigger (firmware V44) — never poke
         0x58,  # set power-on source
         0x5B,  # set auto-power-on
         0x62,  # set L/R swap
@@ -171,7 +181,13 @@ SCAN_BLOCKLIST = {
         0x9E,  # set "disable auto aux"
     },
     3: {
+        0x01,  # enter Kleernet pairing mode
+        0x05,  # UNPAIR by serial
+        0x08,  # set B100 gain
+        0x0B,  # set B100 cross
+        0x0E,  # set second B100 cross
         0x0F,  # Check P100 — fire-and-forget action
+        0x12,  # set Bass Boost
     },
 }
 

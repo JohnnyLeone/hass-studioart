@@ -42,7 +42,7 @@ UTF-8 JSON object.
 | 2 | `0x33` | — | — | **Play state read** | sent by the app on connect; no reply on port 50007 (the state is pushed as event op `0x33`) |
 | 2 | `0x3C` | `0x3D` | — | **Playback** | JSON: `{"source":4,"state":1,"volume":22,"url":"","title":"…","albumUrl":"https://…"}` — `state`: `0` = stopped, `1` = playing (paused also reports `0`; "paused" only exists in the event pushes). `title`/`albumUrl` are present while a track is loaded |
 | 2 | `0x41` | `0x42` | `0x43` | **Aux-In high sensitivity** ✓ | `0/1` — verified on a live speaker |
-| 2 | `0x47` | `0x48` | — | unknown flag | value `0` in capture |
+| 2 | `0x47` | `0x48` | `0x49` | **Multi-room mode** | `0` in captures. The controller firmware logs it as `Mutiroom_Mode` and stores it in flash. The set is firmware-derived |
 | 2 | `0x59`* | `0x5A` | `0x5B` | **Auto power on** | ack is JSON `{"AutoPowerOn":n}`; state also in device status |
 | 2 | `0x60`* | `0x61` | `0x62` | **Switch L/R channel** | `0/1`; state also in multi-room `LRreverse` |
 | 2 | `0x4B`* | `0x4E` | `0x4D` | **Power action** ✓ | value `2` = restart (ack `{"poweroff":1}`, speaker reboots); note: reply is `0x4E` = cmd+1 |
@@ -61,6 +61,32 @@ UTF-8 JSON object.
 | 3 | `0x0F` | — | — | **Check P100** ✓ | fire-and-forget probe for a *wired* P100 partner speaker (independent of Kleernet pairing); confirmed to send no reply |
 
 `*` = inferred from the triplet pattern, not yet observed on the wire.
+
+**What controller firmware V44 implements.** The tunnel dispatcher in the
+recovered controller image (`FUN_0002262c`, see the
+[hardware notes](HARDWARE.md#controller-firmware-image)) compares
+`group << 8 | cmd` against a fixed set and logs anything else as
+`tunnel: default`. Beyond the rows above, it handles the following. All are
+firmware-derived and untested on the wire.
+
+| ID | What the firmware does |
+|---|---|
+| `0x0201` | Clears a status byte |
+| `0x0205`, `0x0207` | Set an internal byte to `0xFF` |
+| `0x020B` / `0x020C` / `0x020D` | Get / reply / set an unnamed flag at user-settings offset `0x11`, saved to flash, factory default 1 |
+| `0x022D`, `0x022F`, `0x0230`, `0x0232` | Preset handling, logged around the radio presets |
+| `0x0233` | Wake the controller (`Wakeup from …`) and set a `touch ext` flag. This is the `0x33` the app sends on connect. |
+| `0x023E` | Wake, then step the preset index back (cycles 0–4) |
+| `0x0240` | **Set the device name**: the string payload is stored and passed to the LS9 as `WRITE_BT_DeviceName,<name>` |
+| `0x0244` / `0x0245` / `0x0246` | Get / reply / set **`OTA_Auto_flag`**, automatic firmware updates, saved to flash |
+| `0x024D` | Power action: `0` standby routine, `1` a separate power function, `2` restart |
+| `0x0252` / `0x0251` | Update check. `0x52` can enter the same update path as `cmd update`, and `0x51` reports two update-state flags. **Do not send.** |
+| `0x0305` | Unpair by serial, as documented above |
+| `0x0308`, `0x030B`, `0x030E` | Set B100 gain (0–12), cross (0–100) and the second cross field (0–100). Each answers with the matching group 3 reply. |
+| `0x0312` | Set Bass Boost (the binary twin of `cmd bassboost`) |
+
+The firmware has no handler for group 2 `0x70`–`0x96`, matching the
+`tunnel: default` responses in the live test.
 
 **A100 standby timer.** The app's four writes and the first matching replies
 in the standby capture were as follows. The speaker also mirrored each set
@@ -110,6 +136,22 @@ cmd timerstandby        cmd power
 ```
 
 S100 also supports `cmd source TV|hdmi1|hdmi2|hdmi3`.
+
+**Full ASCII vocabulary of A100 controller firmware V44.** Decompiled from the
+controller image in the official update file (see
+[hardware notes](HARDWARE.md#controller-firmware-image)). The parser accepts
+these words after `cmd `. Most are undocumented and untested.
+
+| Group | Words |
+|---|---|
+| Playback and source | `source aux` / `source BT` / `source preset N`, `play`, `pause`, `playstate`, `volume`, `volup`, `voldown`, `volumedb`, `maxvolume`, `preset`, `getpreset`, `url`, `spotifysave`, `spotifyplay` |
+| Sound | `loudness`, `bassboost`, `auxhs`, `dsp2plus1`, `dsp2plus0` |
+| Power and timers | `timerstandby`, `testtimerstby` |
+| Network and LS9 | `Libre_WAC`, `Libre_WIFI`, `Libre_LAN`, `setwlan`, `telnet`, `opentelnet`, `closetelnet`, `RSSI`, `multiroom` |
+| Kleernet and hardware | `D83`, `D83master`, `D83slave`, `dect_speaker`, `batpin`, `keyvalue`, `disableAutoSwitchAux` |
+| **Destructive** | `factoryreset`, `update` (replies `cmd update start` and enters the update path), `OTAmode`, `usetesturl` (switches to a test update URL) |
+
+Do not send the destructive words to a speaker you want to keep working.
 
 **Bass Boost on A100 V44** accepts `cmd bassboost 1\r\n` and
 `cmd bassboost 0\r\n`. The [Revox sheet](https://support-revox.de/download/240/studioart-tcp/1474/studioart-tcp-befehle-1-02.pdf)
