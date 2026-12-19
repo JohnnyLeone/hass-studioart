@@ -163,7 +163,7 @@ query, the empty ack of a `0x6A` send), `2` = error / not supported.
 | `0x33` | s→c | play-state push — **ASCII `0` = playing/active, `2` = paused** (NB: a *different* enum than the playback JSON's `state`!). Fires for AirPlay/Spotify too, enabling instant state in HA. `1` appears once at the start of an AirPlay session (together with the source-`0` push, ~4 s before `0`) — a transitional "starting" value, not a state |
 | `0x40` | c→s (`VV=0x01`) | volume query — reply payload is the ASCII volume; also pushed on volume changes. Volume changed on an **AirPlay sender** arrives *only* as these pushes (no mirrored `0x2A` set), in steps of ~6 during a ramp; the playback JSON trails by ~0.2–0.5 s |
 | `0x46` | s→c | `SPEAKER_ACTIVE,<source id>` push |
-| `0x67` | s→c | DDMS / channel status: `FREE,STEREO,<concurrent-SSID>` (DDMS state, channel). **Not a change event**: the speaker sends it ~0.1 s after *every* group 3 / `0x03` get from any client (161 of 161 times across the captures) and in answer to `SETSTEREO`/`SETLEFT`/`SETRIGHT`. Only a changed value carries information |
+| `0x67` | s→c | DDMS / channel status: `FREE,STEREO,<concurrent-SSID>` (DDMS state, channel). **Not a change event**: the speaker sends it ~0.1 s after *every* group 3 / `0x03` get from any client (161 of 161 times across the captures) and in answer to `SETSTEREO`/`SETLEFT`/`SETRIGHT`. Only a changed value carries information. Cause: while answering a multi-room read, the controller sends `SETSTEREO` to the LS9 over the UART, and the LS9 copies its `0x67` reply to all clients ([host link](HARDWARE.md#traffic-observed-on-the-link)) |
 | `0x6A` | c→s | send a bare ASCII command — **this is how the app sends `SETSTEREO` / `SETLEFT` / `SETRIGHT`** |
 | `0x70` | s→c | **mirror push**: wraps every binary frame the speaker *receives* on port 50007, from any client — sets carry the new value, so subscribers learn about every change instantly. Gets are mirrored too, **including the subscriber's own polls** — a client that treats every mirror frame as "something changed, re-poll" polls itself in a loop |
 | `0xD0` | c→s | ASCII query, e.g. `READ_fwdownload_xml` → `fwdownload_xml:http://update.revox.de/Studioproducts/A100ATMEL/fw_update.xml` |
@@ -410,7 +410,10 @@ and `/dev/ttyS1`, NV `HOST_BAUDRATE`, `UART_Mode`,
 `hostpresent`, `xmodem_pkt_size`; LUCI messages `Host version info`,
 `HostImage_Ready`, `host App control`, `UART_READY`). The Linux side proxies
 port 50007 through to the MCU — LUCI is, by design, Libre's *host controller*
-interface. The decompiled UART code confirms the framing on the LS9 side. LUCI frames
+interface. The controller opens port 50007 itself: at boot it sends LUCI `Tunnel Start`
+(`0x6F`) with the payload `50007`, and every binary request then reaches it
+wrapped in `Tunnel Data` (`0x70`). The LS9's `luciUART` log shows this
+directly. The decompiled UART code confirms the framing on the LS9 side. LUCI frames
 with remote ID `0xAAAA`, a CRC-16/XMODEM checksum and an NV-selected baud
 rate between 9600 and 115200. The controller's service log names port 50007
 requests as `tunnel: 02xx`, i.e. they reach it as LUCI `Tunnel Data`. The
