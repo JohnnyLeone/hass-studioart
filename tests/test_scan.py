@@ -75,9 +75,15 @@ def test_scan_never_writes_to_undocumented_triplets(cli, capsys):
 
     assert writes == [], f"scan wrote to the device: {writes}"
     assert state == DEVICE_TRIPLETS, "scan changed device state"
-    # the sets that the real incident hit must be explicitly skipped
+    # The sets that the real incident hit must be skipped. Firmware V44 analysis
+    # put them on the explicit blocklist, so either skip reason is acceptable.
     for set_cmd, get_cmd in ((0x08, 0x06), (0x12, 0x10)):
-        assert f"{set_cmd:#04x}  (skipped: inferred SET of the {get_cmd:#04x}" in out
+        assert (
+            f"{set_cmd:#04x}  (skipped: inferred SET of the {get_cmd:#04x}" in out
+            or f"{set_cmd:#04x}  (skipped: known set/action)" in out
+        )
+    # Sets that only the triplet inference knows about are still skipped.
+    assert "sets inferred and skipped" in out
 
 
 def test_scan_filters_other_clients_traffic(cli, capsys):

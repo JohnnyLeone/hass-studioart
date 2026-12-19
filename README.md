@@ -140,9 +140,9 @@ data:
   *Battery charging* binary sensor carries the app's "Charging" status.
 - **Loudness** adjusts bass at low volumes on the A100. **Bass boost** is a
   separate switch. A paired A100 reported its setting even without a B100,
-  but the controller logged no DSP change. An in-room test on two A100s
-  found no change above 125 Hz. The bass region is still unmeasured. The
-  A100 has no bass or treble command.
+  but the controller firmware only stores and reports it: no code path
+  sends it to the DSP. An in-room test on two A100s matched that. The A100
+  has no bass or treble command.
   The Studioart app's tone controls belong to the S100. See
   [the A100 tests](docs/HARDWARE.md#a100-tone-and-bass-controls).
 - Home Assistant uses the last saved value for **Max volume limit** and
