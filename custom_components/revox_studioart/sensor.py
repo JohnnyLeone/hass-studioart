@@ -13,7 +13,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import PERCENTAGE, EntityCategory
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.icon import icon_for_battery_level
@@ -87,6 +87,7 @@ async def async_setup_entry(
     entities.extend(
         [
             RevoxBatterySensor(coordinator),
+            RevoxStandbyRemainingSensor(coordinator),
             RevoxPairedSpeakerSensor(coordinator),
             RevoxPairedBatterySensor(coordinator),
         ]
@@ -107,6 +108,27 @@ class RevoxSensor(RevoxEntity, SensorEntity):
     def native_value(self) -> StateType:
         st = self.coordinator.data
         return None if st is None else self.entity_description.value(st)
+
+
+class RevoxStandbyRemainingSensor(RevoxEntity, SensorEntity):
+    """Whole minutes reported by the speaker, including zero in the last minute."""
+
+    _attr_translation_key = "standby_remaining"
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
+
+    def __init__(self, coordinator: RevoxCoordinator) -> None:
+        super().__init__(coordinator, "standby_remaining")
+
+    @property
+    def native_value(self) -> int | None:
+        state = self.coordinator.data
+        return state.standby_remaining if state else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        state = self.coordinator.data
+        return {"delay_minutes": state.standby_timer if state else None}
 
 
 class RevoxBatteryBase(RevoxEntity, RestoreSensor):

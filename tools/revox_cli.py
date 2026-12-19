@@ -166,7 +166,7 @@ SCAN_BLOCKLIST = {
         0x58,  # set power-on source
         0x5B,  # set auto-power-on
         0x62,  # set L/R swap
-        0x8F,  # presumed standby-timer set
+        0x8F,  # standby-timer set (two-byte delay)
         0x9B,  # set Kleernet band
         0x9E,  # set "disable auto aux"
     },
@@ -276,11 +276,13 @@ def scan(
     )
 
 
-# Group 3 has been swept end-to-end (0x00-0xFF). These four triplets answer but
-# their meaning is unknown; they are read-only here (get cmd -> reply cmd).
-# Diffing them between states — partner paired vs unpaired, band changed, L/R
-# swapped — is the way to pin down what they are.
-GROUP3_UNKNOWN = {0x06: 0x07, 0x09: 0x0A, 0x0C: 0x0D, 0x10: 0x11}
+# USB labels both 0x09 and 0x0C as "cross". Their individual roles are unknown.
+GROUP3_AUDIO = {
+    0x06: "B100 gain",
+    0x09: "B100 cross",
+    0x0C: "B100 cross",
+    0x10: "Bass Boost",
+}
 
 
 def kleernet_report(host: str) -> None:
@@ -302,13 +304,13 @@ def kleernet_report(host: str) -> None:
         print(f"   band (D83Fre) = {band.get(kleer.get('D83Fre'), '?')}")
         print(f"   Aux-In trigger = {'off' if kleer.get('DisAutoAux') else 'on'}")
 
-    print("== group 3  unidentified triplets (read-only; diff between states)")
-    for get_cmd, reply_cmd in sorted(GROUP3_UNKNOWN.items()):
-        val = request(host, 3, get_cmd, reply_cmd)
+    print("== group 3  audio settings (read-only)")
+    for get_cmd, label in GROUP3_AUDIO.items():
+        val = request(host, 3, get_cmd, get_cmd + 1)
         shown = val.get("value") if isinstance(val, dict) else val
         ident = val.get("ID") if isinstance(val, dict) else None
         extra = f"  ID={ident!r}" if ident else ""
-        print(f"   get {get_cmd:#04x} -> value={shown!r}{extra}")
+        print(f"   {label} get {get_cmd:#04x} -> value={shown!r}{extra}")
 
     print("== group 2 / 0x37  device status (Kleernet radio firmware)")
     dev = request(host, 2, 0x37, 0x38)
@@ -423,11 +425,11 @@ def build_event_frame(op: int, payload: bytes = b"", version: int = 0x02) -> byt
 
 
 def read_event_frame(sock: socket.socket):
-    # speaker -> client: [00 00 VV 00][OP][ST][crc16][len16 BE][payload]
+    # speaker -> client: [00 00 VV][op16 BE][ST][crc16][len16 BE][payload]
     hdr = _recvn(sock, 10)
     if len(hdr) < 10:
         return None
-    op, status = hdr[4], hdr[5]
+    op, status = int.from_bytes(hdr[3:5], "big"), hdr[5]
     length = struct.unpack(">H", hdr[8:10])[0]
     payload = _recvn(sock, length) if length else b""
     return op, status, payload
@@ -1137,6 +1139,7 @@ def _fmt_event(op: int, status: int, payload: bytes) -> str:
         0xD0: "query-reply",
         0xE8: "battery-power",
         0xEC: "speaker-fw-update",
+        0x01EE: "cast-setup-start",
     }.get(op, f"op 0x{op:02x}")
     if op == 0x70 and len(payload) >= 5:
         length = struct.unpack(">H", payload[0:2])[0]
@@ -1194,7 +1197,7 @@ def main() -> int:
         group, cmd = TOGGLES[verb]
         send_bin(host, group, cmd, int(rest[0], 0))
     elif verb == "bassboost":
-        send_cmd(host, f"basssboost {int(rest[0])}")
+        send_cmd(host, f"bassboost {int(rest[0])}")
     elif verb == "url":
         send_cmd(host, f"url {rest[0]}")
     elif verb == "maxvolume":

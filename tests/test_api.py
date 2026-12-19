@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
+from unittest.mock import AsyncMock
+
+import pytest
 
 
 def _client(api):
@@ -51,7 +55,7 @@ def test_read_frame_roundtrip(api):
 def test_read_event_frame_roundtrip(api):
     async def run():
         reader = asyncio.StreamReader()
-        # speaker -> client: [00 00 VV 00][OP][ST][crc16][len16 BE][payload]
+        # speaker -> client: [00 00 VV][op16 BE][ST][crc16][len16 BE][payload]
         payload = b"19"
         reader.feed_data(
             bytes([0x00, 0x00, 0x02, 0x00, 0x0A, 0x01, 0xBE, 0xEF])
@@ -62,6 +66,31 @@ def test_read_event_frame_roundtrip(api):
 
     op, status, payload = asyncio.run(run())
     assert (op, status, payload) == (0x0A, 0x01, b"19")
+
+
+def test_luci_two_byte_ids(api, cli):
+    """The empty Cast notification seen in play.pcapng is distinct from 0xEE."""
+    frames = bytes.fromhex("00000201ee0130910000 00000200ee0100000000")
+    expected = [(0x01EE, 1, b""), (0xEE, 1, b"")]
+
+    async def read_both():
+        reader = asyncio.StreamReader()
+        reader.feed_data(frames)
+        reader.feed_eof()
+        return [
+            await api.RevoxStudioArtClient._read_event_frame(reader) for _ in range(2)
+        ]
+
+    assert asyncio.run(read_both()) == expected
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        sender.sendall(frames)
+        sender.shutdown(socket.SHUT_WR)
+        assert [cli.read_event_frame(receiver) for _ in range(2)] == expected
+    client = _client(api)
+    assert client._parse_event(0x01EE, b"") == {"_activity": True}
+    assert client._parse_event(0xEE, b"") == {}
+    assert client._parse_event(0x0140, b"99") == {}
 
 
 # -- battery encoding --------------------------------------------------------
@@ -200,6 +229,45 @@ def test_dispatch_event_syncs_toggle_cache(api):
     assert client._toggle_cache["loudness"] is True
 
 
+def test_bass_boost_round_trip(api):
+    client = _client(api)
+    client._oneshot = AsyncMock()
+    client._optional_byte = AsyncMock(return_value=0)
+    client._optional_json = AsyncMock(
+        side_effect=[{"value": n, "ID": ""} for n in (0, 1, 0, 1)]
+    )
+
+    async def poll():
+        await client._maybe_poll_toggles(None, None)
+        client._optional_json.assert_awaited_with(None, None, (3, 0x10, 0x11))
+        return client._state_from_polls({}, {}, {}, {}, {}).bass_boost
+
+    async def exercise():
+        assert await poll() is False
+        assert await poll() is False
+        assert client._optional_json.await_count == 1
+        for on in (True, False):
+            await client.set_bass_boost(on)
+            client._oneshot.assert_awaited_with(
+                f"cmd bassboost {int(on)}\r\n".encode(), read_ascii_reply=False
+            )
+            assert await poll() is on
+        client._dispatch_event(0x70, 0, b"cmd bassboost 1\r\n")
+        assert await poll() is True
+        assert client._optional_byte.await_count == 2
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("reply", [{}, {"value": 2}, {"value": "0"}])
+def test_unknown_bass_boost_readback(api, reply):
+    client = _client(api)
+    client._optional_byte = AsyncMock(return_value=0)
+    client._optional_json = AsyncMock(return_value=reply)
+    asyncio.run(client._maybe_poll_toggles(None, None))
+    assert client._state_from_polls({}, {}, {}, {}, {}).bass_boost is None
+
+
 # -- poll parsing and push overlay ------------------------------------------
 
 DEV = {
@@ -226,7 +294,7 @@ MULTI = {
     "paired": [{"type": "A100", "name": "Partner", "battery": 255}],
 }
 KLEER = {"D83Fre": 0, "DisAutoAux": 1}
-TIMER = {"timersty": 15}
+TIMER = {"timersty": 1, "delay": 15, "remain": 14}
 
 
 def test_state_from_polls(api):
@@ -246,7 +314,45 @@ def test_state_from_polls(api):
     assert st.dis_auto_aux is True
     assert st.aux_trigger is False  # inverse of DisAutoAux
     assert st.standby_timer == 15
+    assert st.standby_remaining == 14
     assert st.available
+
+
+def test_standby_timer_off_unknown_and_last_minute(api):
+    client = _client(api)
+    for timer, expected in (
+        ({"timersty": 0}, (0, 0)),
+        ({}, (None, None)),
+        ({"timersty": 1}, (None, None)),
+        ({"timersty": 1, "delay": 60, "remain": 0}, (60, 0)),
+    ):
+        state = client._state_from_polls(DEV, PLAY, MULTI, KLEER, timer)
+        assert (state.standby_timer, state.standby_remaining) == expected
+
+
+def test_standby_timer_matches_app_frames(api):
+    client = _client(api)
+    client._oneshot = AsyncMock()
+    for minutes, frame in (
+        (15, "000500028f000f"),
+        (30, "000500028f001e"),
+        (45, "000500028f002d"),
+        (60, "000500028f003c"),
+    ):
+        asyncio.run(client.start_standby_timer(minutes))
+        client._oneshot.assert_awaited_with(bytes.fromhex(frame), read_ack_frame=True)
+    with pytest.raises(ValueError):
+        asyncio.run(client.start_standby_timer(0))
+    assert client._oneshot.await_count == 4
+
+
+def test_cancel_standby_timer_matches_app_frame(api):
+    client = _client(api)
+    client._oneshot = AsyncMock()
+    asyncio.run(client.cancel_standby_timer())
+    client._oneshot.assert_awaited_once_with(
+        bytes.fromhex("000500028fffff"), read_ack_frame=True
+    )
 
 
 def test_overlay_fresh_volume_push_wins(api):

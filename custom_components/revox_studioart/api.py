@@ -40,7 +40,7 @@ Port 50007 — control. Carries two protocols simultaneously:
                                      6 = Bluetooth, 7 = Analog IN)
      group 2,        0x5A, set 0x5B  Auto power on (ack is JSON {"AutoPowerOn":n})
      group 2,        0x61, set 0x62  Switch L/R channel (0/1; state = LRreverse)
-     group 2, 0x8D -> 0x8E          standby timer (JSON {"timersty":n})
+     group 2, 0x8D -> 0x8E, set 0x8F  Standby timer (minutes BE, 0xFFFF cancels)
      group 2,        0x9A, set 0x9B  Kleernet wireless band (0 = automatic,
                                      1 = 2.4G, 2 = 5.2G, 3 = 5.8G;
                                      state = "D83Fre" in the Kleernet JSON)
@@ -53,6 +53,7 @@ Port 50007 — control. Carries two protocols simultaneously:
                                      the set UNPAIRS the partner whose serial
                                      is given as bare ASCII, e.g. b"SAAD11958"
      group 3, 0x0F                  sent by the app for "Check P100" (no reply seen)
+     group 3, 0x10 -> 0x11          Bass Boost (JSON value 0/1, set via ASCII)
      group 3, 0x56 -> 0x57          Kleernet config (JSON: D83Fre/DisAutoAux)
 
 2. ASCII "telnet" control (valid from A100 firmware V41+)::
@@ -64,7 +65,7 @@ Port 50007 — control. Carries two protocols simultaneously:
 Port 7777 — event/push channel, message-framed:
 
    client -> speaker: [00 00 VV][OP][00 00 00 00][uint16 length LE][payload]
-   speaker -> client: [00 00 VV 00][OP][ST][uint16 crc][uint16 length BE][payload]
+   speaker -> client: [00 00 VV][OP16 BE][ST][crc16][uint16 length BE][payload]
 
    ``VV`` is 0x02 for most ops (0x01 for the legacy volume query 0x40). The
    client sends the 4 crc bytes as zeros; the speaker fills a 16-bit checksum
@@ -109,6 +110,7 @@ _CMD_DEVICE_STATUS = (2, 0x37, 0x38)
 _CMD_PLAYBACK = (2, 0x3C, 0x3D)
 _CMD_MULTIROOM = (3, 0x03, 0x04)
 _CMD_LOUDNESS = (2, 0x34, 0x35)
+_CMD_BASS_BOOST = (3, 0x10, 0x11)
 _CMD_AUX_HIGH_SENS = (2, 0x41, 0x42)
 # Aux-In trigger state is NOT polled directly: it is the inverse of the
 # "DisAutoAux" field in the Kleernet JSON below.
@@ -128,6 +130,8 @@ SET_AUX_HIGH_SENS = (2, 0x43)
 SET_POWER_ON_SOURCE = (2, 0x58)
 SET_AUTO_POWER_ON = (2, 0x5B)
 SET_LR_SWAP = (2, 0x62)
+SET_STANDBY_TIMER = (2, 0x8F)
+STANDBY_MINUTES = (15, 30, 45, 60)
 SET_KLEERNET_BAND = (2, 0x9B)  # 0=auto, 1=2.4G, 2=5.2G, 3=5.8G
 SET_DIS_AUTO_AUX = (2, 0x9E)  # 1 = Aux-In trigger OFF (inverted)
 # power action command (request/reply, not a settings triplet)
@@ -149,7 +153,7 @@ CMD_KLEERNET_PAIR_MODE = (3, 0x01)
 
 # Event channel opcodes.
 #
-# Port 7777 is Libre's "LUCI" protocol; the Op byte is the LUCI message id.
+# Port 7777 is Libre's "LUCI" protocol. Incoming message IDs are 16 bits.
 # Names in comments below are the message names recovered from the LS9 firmware
 # daemon (/system/bin/luci_service) — see docs/PROTOCOL.md. The message id ==
 # Op mapping was confirmed against every op already verified on the wire.
@@ -170,7 +174,7 @@ _EV_MIRROR = 0x70  # "Tunnel Data": mirrors every control-port frame the speaker
 _EV_QUERY = 0xD0  # "NV Read": READ_<nvitem> -> "<nvitem>:<value>"
 _EV_BT_EVENT = 0xD1  # "BT": push, e.g. "btdisconnect"
 _EV_SAMPLE_RATE = 0xE6  # "AUDIO_OUTPUT_FS": ASCII sample rate on stream start ("48000")
-_EV_STREAM_START = 0xEE  # observed empty stream-start marker (firmware: FORCED_UPDATE?)
+_EV_CAST_SETUP_START = 0x01EE  # CastSetupStartNotification, distinct from 0x00EE
 
 # Recovered from firmware, not yet replayed on hardware (see docs/PROTOCOL.md).
 # The pairing verbs are ASCII payloads for _EV_ASCII_CMD (0x6A); the rest are
@@ -271,6 +275,7 @@ class RevoxState:
     aux_trigger: bool | None = None
     aux_high_sensitivity: bool | None = None
     loudness: bool | None = None
+    bass_boost: bool | None = None
     # multi-room (cmd 0x04 / event 0x67)
     lr_reverse: bool | None = None
     multiroom_state: int | None = None
@@ -284,8 +289,9 @@ class RevoxState:
     # Kleernet config (group 3, 0x57)
     kleernet_band: int | None = None  # "D83Fre": 0=auto, 1=2.4G, 2=5.2G, 3=5.8G
     dis_auto_aux: bool | None = None
-    # standby timer (group 2, 0x8E: {"timersty":n}, minutes; 0 = none)
+    # Configured delay and reported whole minutes left. Zero delay means off.
     standby_timer: int | None = None
+    standby_remaining: int | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -518,12 +524,14 @@ class RevoxStudioArtClient:
         async with self._lock:
             reader, writer = await self._open()
             try:
+                # Read changed toggles before the app's concurrent status
+                # replies can make two requests arrive back-to-back.
+                await self._maybe_poll_toggles(reader, writer)
                 dev = await self._request_json(reader, writer, *_CMD_DEVICE_STATUS)
                 play = await self._request_json(reader, writer, *_CMD_PLAYBACK)
                 multi = await self._optional_json(reader, writer, _CMD_MULTIROOM)
                 kleer = await self._optional_json(reader, writer, _CMD_KLEERNET)
                 timer = await self._optional_json(reader, writer, _CMD_STANDBY_TIMER)
-                await self._maybe_poll_toggles(reader, writer)
             finally:
                 await self._close(writer)
 
@@ -534,24 +542,26 @@ class RevoxStudioArtClient:
     async def _maybe_poll_toggles(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        """Refresh the loudness/high-sensitivity cache, at most once a minute.
-
-        See _TOGGLE_POLL_INTERVAL for why these two reads are throttled.
-        """
+        """Poll toggles once a minute and recheck Bass Boost after a write."""
         now = asyncio.get_running_loop().time()
-        if (
-            self._toggle_cache
-            and None not in self._toggle_cache.values()
-            and now - self._last_toggle_poll < _TOGGLE_POLL_INTERVAL
+        due = (
+            not self._last_toggle_poll
+            or now - self._last_toggle_poll >= _TOGGLE_POLL_INTERVAL
+        )
+        if due or "bass_boost" not in self._toggle_cache:
+            reply = await self._optional_json(reader, writer, _CMD_BASS_BOOST)
+            value = reply.get("value")
+            self._toggle_cache["bass_boost"] = bool(value) if value in (0, 1) else None
+        for key, command in (
+            ("loudness", _CMD_LOUDNESS),
+            ("aux_high_sensitivity", _CMD_AUX_HIGH_SENS),
         ):
-            return
-        loud = await self._optional_byte(reader, writer, _CMD_LOUDNESS)
-        aux_hs = await self._optional_byte(reader, writer, _CMD_AUX_HIGH_SENS)
-        self._toggle_cache = {
-            "loudness": _as_bool(loud),
-            "aux_high_sensitivity": _as_bool(aux_hs),
-        }
-        self._last_toggle_poll = now
+            if due or self._toggle_cache.get(key) is None:
+                self._toggle_cache[key] = _as_bool(
+                    await self._optional_byte(reader, writer, command)
+                )
+        if due:
+            self._last_toggle_poll = now
 
     def _state_from_polls(
         self,
@@ -591,13 +601,18 @@ class RevoxStudioArtClient:
         st.media_title = play.get("title") or None
         st.media_image_url = play.get("albumUrl") or None
         st.loudness = self._toggle_cache.get("loudness")
+        st.bass_boost = self._toggle_cache.get("bass_boost")
         st.aux_high_sensitivity = self._toggle_cache.get("aux_high_sensitivity")
         st.lr_reverse = _as_bool(multi.get("LRreverse"))
         st.multiroom_state = multi.get("state")
         st.paired = multi.get("paired", []) or []
         st.kleernet_band = kleer.get("D83Fre")
         st.dis_auto_aux = _as_bool(kleer.get("DisAutoAux"))
-        st.standby_timer = timer.get("timersty")
+        if timer.get("timersty") == 0:
+            st.standby_timer = st.standby_remaining = 0
+        elif timer.get("timersty") == 1:
+            st.standby_timer = timer.get("delay")
+            st.standby_remaining = timer.get("remain")
         # Aux-In trigger is the inverse of "DisAutoAux" (verified on device)
         if st.dis_auto_aux is not None:
             st.aux_trigger = not st.dis_auto_aux
@@ -746,12 +761,25 @@ class RevoxStudioArtClient:
     async def standby(self) -> None:
         await self.async_send_cmd("timerstandby")
 
+    async def start_standby_timer(self, minutes: int) -> None:
+        """Start or replace the speaker's own timer using an app preset."""
+        if minutes not in STANDBY_MINUTES:
+            raise ValueError(f"Unsupported standby delay: {minutes}")
+        frame = _build_frame(*SET_STANDBY_TIMER, minutes.to_bytes(2, "big"))
+        await self._oneshot(frame, read_ack_frame=True)
+
+    async def cancel_standby_timer(self) -> None:
+        """Cancel the countdown with the app's two-byte sentinel."""
+        frame = _build_frame(*SET_STANDBY_TIMER, b"\xff\xff")
+        await self._oneshot(frame, read_ack_frame=True)
+
     async def power_off(self) -> None:
         await self.async_send_cmd("power")
 
     async def set_bass_boost(self, on: bool) -> None:
-        # NB: the documented keyword is misspelled "basssboost" (three s).
-        await self.async_send_cmd(f"basssboost {1 if on else 0}")
+        # A100 V44 accepts two s characters. The TCP sheet prints three.
+        await self.async_send_cmd(f"bassboost {1 if on else 0}")
+        self._toggle_cache.pop("bass_boost", None)
 
     async def set_loudness(self, on: bool) -> None:
         await self.async_set_bin(*SET_LOUDNESS, 1 if on else 0)
@@ -920,8 +948,8 @@ class RevoxStudioArtClient:
             header = await asyncio.wait_for(reader.readexactly(10), timeout=30.0)
         except TimeoutError as err:
             raise _EventIdle from err
-        # [00 00 VV 00][OP][ST][crc16][len16 BE]
-        op = header[4]
+        # [00 00 VV][op16 BE][ST][crc16][len16 BE]
+        op = int.from_bytes(header[3:5], "big")
         status = header[5]
         length = struct.unpack(">H", header[8:10])[0]
         payload = b""
@@ -965,6 +993,10 @@ class RevoxStudioArtClient:
             await asyncio.sleep(backoff)
 
     def _dispatch_event(self, op: int, status: int, payload: bytes) -> None:
+        if op == _EV_MIRROR and payload.startswith(b"cmd bassboost "):
+            # Mirrored requests alone do not prove the speaker applied them.
+            self._toggle_cache.pop("bass_boost", None)
+            return
         partial = self._parse_event(op, payload)
         if not partial:
             return
@@ -1022,7 +1054,7 @@ class RevoxStudioArtClient:
             if previous is None or previous[0] != 1:
                 return {"play_state": 1, "_activity": True}
             return {}
-        if op in (_EV_SAMPLE_RATE, _EV_STREAM_START):
+        if op in (_EV_SAMPLE_RATE, _EV_CAST_SETUP_START):
             return {"_activity": True}
         if op == _EV_SPEAKER_ACTIVE and "," in text:
             # "SPEAKER_ACTIVE,25"

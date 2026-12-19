@@ -5,6 +5,7 @@ from __future__ import annotations
 from ipaddress import ip_address
 
 import pytest
+import voluptuous as vol
 from homeassistant.config_entries import SOURCE_USER, SOURCE_ZEROCONF, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PORT, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
@@ -39,6 +40,7 @@ EXPECTED_UNIQUE_IDS = {
         "wifi_rssi",
         "ip",
         "brightness",
+        "standby_remaining",
         "battery",
         "paired_speaker",
         "paired_battery",
@@ -129,6 +131,17 @@ async def test_unconfirmed_settings_are_assumed_state(hass, client, entry):
     assert "assumed_state" not in loudness.attributes
 
 
+async def test_bass_boost_uses_device_readback(hass, client, entry):
+    client.async_get_state.return_value = make_state(bass_boost=True)
+    await _setup(hass, entry)
+    switch = _entity_id(hass, "switch", "bassboost")
+    assert hass.states.get(switch).state == "on"
+    assert "assumed_state" not in hass.states.get(switch).attributes
+    client.async_get_state.return_value = make_state(bass_boost=False)
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(switch).state == "off"
+
+
 async def test_device_registry_follows_firmware_and_name(hass, client, entry):
     await _setup(hass, entry)
     registry = dr.async_get(hass)
@@ -144,11 +157,19 @@ async def test_device_registry_follows_firmware_and_name(hass, client, entry):
     assert device.sw_version == "V4001 / Controller V44"
     assert device.name == "Kitchen"
 
+    # A change in the radio firmware alone should refresh the device card.
+    client.async_get_state.return_value = make_state(
+        firmware_ls9="V4001", name="Kitchen", firmware_kleernet="V3"
+    )
+    await entry.runtime_data.async_refresh()
+    device = registry.async_get_device(identifiers={(DOMAIN, SERIAL)})
+    assert device.sw_version == "V4001 / Controller V44 / Kleernet V3"
+
     # a poll without firmware (e.g. mid-update) leaves the card alone
     client.async_get_state.return_value = make_state(firmware_ls9=None)
     await entry.runtime_data.async_refresh()
     device = registry.async_get_device(identifiers={(DOMAIN, SERIAL)})
-    assert device.sw_version == "V4001 / Controller V44"
+    assert device.sw_version == "V4001 / Controller V44 / Kleernet V3"
 
 
 async def test_battery_holds_last_soc_while_charging(hass, client, entry):
@@ -264,6 +285,60 @@ async def test_play_pause_is_optimistic(hass, client, entry):
 
 
 # -- services ----------------------------------------------------------------
+
+
+async def test_standby_timer(hass, client, entry):
+    client.async_get_state.return_value = make_state(
+        standby_timer=0, standby_remaining=0
+    )
+    await _setup(hass, entry)
+    sensor = _entity_id(hass, "sensor", "standby_remaining")
+    assert hass.states.get(sensor).state == "0"
+    client.async_get_state.return_value = make_state(
+        standby_timer=60, standby_remaining=59
+    )
+    await hass.services.async_call(
+        DOMAIN,
+        "start_standby_timer",
+        {"entry_id": entry.entry_id, "minutes": "60"},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    client.start_standby_timer.assert_awaited_once_with(60)
+    state = hass.states.get(sensor)
+    assert state.state == "59"
+    assert state.attributes["delay_minutes"] == 60
+    for minutes in (0, 15.5, 90, 65535):
+        with pytest.raises(vol.Invalid):
+            await hass.services.async_call(
+                DOMAIN,
+                "start_standby_timer",
+                {"entry_id": entry.entry_id, "minutes": minutes},
+                blocking=True,
+            )
+    client.start_standby_timer.assert_awaited_once()
+
+
+async def test_cancel_standby_timer(hass, client, entry):
+    client.async_get_state.return_value = make_state(
+        standby_timer=60, standby_remaining=59
+    )
+    await _setup(hass, entry)
+    sensor = _entity_id(hass, "sensor", "standby_remaining")
+    assert hass.states.get(sensor).state == "59"
+    client.async_get_state.return_value = make_state(
+        standby_timer=0, standby_remaining=0
+    )
+    await hass.services.async_call(
+        DOMAIN, "cancel_standby_timer", {"entry_id": entry.entry_id}, blocking=True
+    )
+    await hass.async_block_till_done()
+    client.cancel_standby_timer.assert_awaited_once_with()
+    client.start_standby_timer.assert_not_awaited()
+    client.standby.assert_not_awaited()
+    state = hass.states.get(sensor)
+    assert state.state == "0"
+    assert state.attributes["delay_minutes"] == 0
 
 
 async def test_unpair_service_uses_the_bound_partner(hass, client, entry):

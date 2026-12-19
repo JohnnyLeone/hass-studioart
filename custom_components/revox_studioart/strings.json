@@ -66,6 +66,9 @@
       }
     },
     "sensor": {
+      "standby_remaining": {
+        "name": "Standby timer remaining"
+      },
       "battery": {
         "name": "Battery"
       },
@@ -120,6 +123,30 @@
     }
   },
   "services": {
+    "start_standby_timer": {
+      "name": "Start standby timer",
+      "description": "Start or replace the speaker's standby countdown.",
+      "fields": {
+        "entry_id": {
+          "name": "Device",
+          "description": "The speaker to put into standby."
+        },
+        "minutes": {
+          "name": "Minutes",
+          "description": "Delay before the speaker enters standby."
+        }
+      }
+    },
+    "cancel_standby_timer": {
+      "name": "Cancel standby timer",
+      "description": "Stop the countdown and leave the speaker on.",
+      "fields": {
+        "entry_id": {
+          "name": "Device",
+          "description": "The speaker whose timer to cancel."
+        }
+      }
+    },
     "send_command": {
       "name": "Send raw command",
       "description": "Sends a raw command to a STUDIOART speaker. Use this to experiment with controls that do not yet have a dedicated entity. Give an ASCII command, a raw line, or all three binary fields.",
