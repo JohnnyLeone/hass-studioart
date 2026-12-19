@@ -14,13 +14,14 @@ gives us a way to test an implementation against Home Assistant now.
 | `system/bin/startup.sh`, `sbin/unmute_audio.sh` | Separate LUCI, device and streaming services. The audio script uses ALSA mixer controls and playback. | The scripts do not identify the speaker's DAC or amplifier. |
 | A100 `/proc/mtd` snapshot | 256 MiB whole NAND device (`mv_nand`), 40 MiB rootfs, 125 MiB app, paired boot image partitions and device-specific storage | The whole device overlaps the partitions. Two boot partitions do not prove rollback works. |
 | Controller status, update path and LUCI host messages | Separate Atmel controller is the working model for the port 50007 controls. | Exact MCU, board revision and audio wiring are unconfirmed. |
-| Decompiled `luci_service` UART code | LS9 and controller exchange LUCI frames with remote ID `0xAAAA` and CRC-16/XMODEM. See [the link section](#ls9-to-controller-link). | Physical pins and the configured baud rate are unmeasured. |
+| Decompiled `luci_service` UART code | LS9 and controller exchange LUCI frames with remote ID `0xAAAA` and CRC-16/XMODEM. See [the link section](#ls9-to-controller-link). | Physical pins are unmeasured. |
+| LS9 root shell, `/proc` and `/sys` | Controller link is UART0 (`/dev/ttyS0`, 16550A, 115200 baud). WM8904 codec, PMIC and crypto chip on I²C. Playback is 48 kHz, 32-bit stereo. See [the LS9 inventory](#ls9-module-inventory). | Says nothing about the controller board. |
 | Service USB log during unknown group 2 reads | The controller logs each forwarded request as `ID:02xx` and unhandled ones as `tunnel: default`. | The log is diagnostic text, not the link itself. |
 
 The [Libre LS9-AC11DBT datasheet, pp. 13–15](https://usermanual.wiki/Libre-Wireless-Technologies/LS9-AC11DBT.User-manual-3586750.pdf#page=13)
 lists digital audio over I²S or S/PDIF. It places host UART TX/RX on J1 pins
-43/45 for revision 1.1 and 49/51 for revision 1.2. The Linux service contains
-both `/dev/ttyS0` and `/dev/ttyS1`. Identify the actual module and board revision
+43/45 for revision 1.1 and 49/51 for revision 1.2. On the A100 the link is
+the SoC's UART0 (`/dev/ttyS0`). Identify the actual module and board revision
 before using any pin assignments. Wireshark records the network side only.
 
 ### Working block diagram
@@ -32,10 +33,11 @@ Labels in quotes are service-log prefixes. They are not chip part numbers.
               │
    ┌──────────▼───────────┐   UART, LUCI frames    ┌──────────────────────┐
    │ Libre LS9 module     │◄──────────────────────►│ Controller "ATMEL"   │
-   │ Marvell, Linux 3.8   │  remote ID 0xAAAA      │ Controller V44       │
-   │ ports 7777 and 50007 │  XMODEM host updates   │ mcuType 1            │
+   │ Marvell Berlin 2×A7  │  ttyS0, 115200 baud    │ Controller V44       │
+   │ WM8904 codec, Linux  │  remote ID 0xAAAA      │ mcuType 1            │
+   │ ports 7777 and 50007 │  XMODEM host updates   │                      │
    └──────────┬───────────┘                        └─┬───┬───┬───┬───┬────┘
-              │ I²S or S/PDIF (datasheet)            │   │   │   │   │
+              │ 48 kHz 32-bit stereo (I²S or analog) │   │   │   │   │
               ▼                                      │   │   │   │   └ debug UART → FTDI
    ┌──────────────────────┐   gain, loudness,        │   │   │   │      "REVOXA100" USB
    │ DSP "DSP20E"         │◄─ mute, delay, mono ─────┘   │   │   └ "FlashA" settings store
@@ -46,9 +48,9 @@ Labels in quotes are service-log prefixes. They are not chip part numbers.
                                      Kleernet radio "D83" V3 ↔ partner A100 / B100
 ```
 
-The diagram combines firmware facts with log observations. The audio path
-from the LS9 to the DSP comes from the module datasheet. The A100 wiring
-itself is unverified.
+The diagram combines firmware facts, LS9 observations and controller log
+labels. Whether the DSP takes the LS9's digital stream or the WM8904's
+analog output is unverified, as is the rest of the A100 wiring.
 
 ## Service USB
 
@@ -282,6 +284,121 @@ digital silence. The tool marks those rows instead of averaging them.
 `HEAD`, then `GET`, and the playback read reports source `31` with
 `state` 1 while it plays.
 
+## LS9 module inventory
+
+Read-only over the [root shell](#root-shell-on-the-ls9) on the chief A100,
+build 3957.
+
+| Part | Finding | Source |
+|---|---|---|
+| Module | **LS9AC11DBT**, model number `LS1.5` | NV `HardwarePlatform`, `Model_num`, `ro.board.platform` |
+| SoC | Dual ARMv7 Cortex-A7 (part `0xc07`) with NEON and VFPv4, about 200 MB RAM | `/proc/cpuinfo`, `/proc/meminfo` |
+| SoC family | **Marvell 88DE3006** (Berlin family, audio driver `snd_berlin`) | LS9 datasheet block diagram, saved `/lsync/dmesg.txt` |
+| UART0 | 16550A at MMIO `0xF7FC9000`, IRQ 200, 115200 baud. Its byte counters grow with every port 50007 poll. **This is the controller link.** | `/proc/tty/driver/serial`, `busybox stty` |
+| UART1 | Registered at MMIO `0xF7FCA000` with no hardware detected. `luci_service` opens it and reads the controller's data through the custom `ioctl 0x1234` on it. Writes go to `ttyS0`. | `/proc/tty/driver/serial`, open descriptors |
+| Console | The kernel console is also on `ttyS0`, at console log level 0, so routine kernel messages stay off the link | `/proc/cmdline`, `/proc/consoles`, `/proc/sys/kernel/printk` |
+| I²C `0x1A` | Wolfson **WM8904** codec, driver bound. It has a DAC, an ADC, line and headphone outputs and a 5-band EQ (currently off). The module datasheet shows no codec, so this chip is probably on the A100 mainboard. | `/sys/bus/i2c/devices`, datasheet |
+| I²C `0x19` | `pg86x`, the module's Marvell **88PG868** PMIC | `/sys/bus/i2c/devices`, datasheet |
+| I²C `0x64` | Registered as `crypto`, no driver bound. The datasheet places a "Libre Crypto IC" on I2C0. An Apple MFi chip would not show here: the kernel registers none, but NV `ACPpresent` is 1, so userspace may use one through `/dev/i2c-0`. | `/sys/bus/i2c/devices`, datasheet |
+| Wi-Fi and Bluetooth | Marvell **88W8887** over SDIO (`sd8xxx` / `bt8xxx` drivers) | `/proc/modules`, datasheet |
+| Audio output | ALSA card `marvell-wm8904`. During AirPlay, `airplay_v2` writes 48 kHz, `S32_LE`, two channels, interleaved, with 1024-frame periods. The Berlin audio-out block (`berlin_module_aout`) and an I²S controller at `0xF7E81500` serve it. | `/proc/asound`, `/proc/interrupts`, `/sys/devices/soc.0` |
+| Audio clocks | NV `MCLK` = 12 000 000 Hz, i.e. 250 × fs at 48 kHz. NV `spdif` is empty, so the module uses its default I²S output. `RoonOutputType` = `digital`. | LUCI `0xD0` |
+| USB host | Exar **XR22800** hub (`04e2:0800`), drawn outside the module in the datasheet and so probably on the A100 mainboard, with USB Ethernet (`cdc_ether`, `eth0`, down, no cable), a USB I²C master and a USB GPIO expander. The last two enumerate as HID devices with no firmware user. | `/sys/bus/usb/devices`, string search |
+| Other | DesignWare SPI at `0xF7E81C00` (no interrupts), four 32-line GPIO controllers, watchdog, temperature sensor, NAND controller, two SDHCI hosts. Nodes `amp.7`, `gpio.3` and `gpio.4` exist with no driver bound. In the Marvell kernel source, "AMP" is Marvell's media-platform shared memory (`shm_amp`) and `pe` its presentation engine. Neither is an audio amplifier. | `/sys/devices/soc.0` |
+| Kernel image | The boot partition holds a gzip initrd and a second high-entropy image with no compression signature, probably an encrypted kernel. No device tree blob is readable, and this kernel has no `/proc/device-tree` or `debugfs`. | REA byte entropy of `mtd7`, header check |
+
+### LS9 user guide
+
+The module's user guide (Rev 3.3.1, 2016, FCC exhibit 2974256) documents the
+platform features the A100 builds on.
+
+**Four update paths.**
+
+| Method | How | A100 relevance |
+|---|---|---|
+| PC / laptop | Hold the module's **USB device boot button** while powering up, run Marvell's `usb_boot` package (`usb_boot_bin_a0_m1_ACast_042715`), then `l2nand -m 83_IMAGE` at the bootloader shell | The mask-ROM recovery path. The button sits **on the LS9 module** (figure 2-2), so the controller is not involved. |
+| USB stick | `83_IMAGE` in the root of a USB stick, then `usb_update` or the web page | Needs a working LS9 and a USB storage port behind the hub |
+| Network | Web page "Network" method, image fetched from an SMB share | The `network_update_xmodem.sh` / `mount -t cifs` path in the firmware |
+| **Host only** | Web page "Network (HOST ONLY)", host binary fetched from an SMB share and sent to the controller by XMODEM | **Controller firmware update through the LS9**, see below |
+
+**Controller updates.** The guide says the host MCU "must be in an X-Modem
+receive mode", with packets of 128 or 1024 bytes (NV `xmodem_pkt_size`). The
+A100 sets 128, not the documented default of 1024. The firmware script stops
+`process_manager` and runs `XmodemTransfer` on `/dev/ttyS0`, the same UART as
+the LUCI link. So the controller has an XMODEM-receiving bootloader reachable
+from the LS9. A future open controller firmware could be installed without
+opening the speaker. A bad image could leave the controller without a working
+application, though, so test the controller's recovery first.
+
+**TCP/IP tunnelling.** The guide describes tunnelling as the way a host MCU
+"can build their own proprietary protocol using LUCI tunneling". That is the
+Revox port 50007 protocol. The full LUCI specification is a separate Libre
+tech note, "LS_Light_Weight_Universal_Control_Interface", which we do not have.
+
+**Configured values on the A100**, read with `getenv` over SSH:
+
+| NV item | Default in the guide | A100 |
+|---|---|---|
+| `LRCK` | 44 100 | **48000** |
+| `MCLK` | 12 000 000 | 12000000 |
+| `spdif` | 0 (I²S) | 0 |
+| `HOST_BAUDRATE` | 57600 | **115200** |
+| `hostpresent` | 1 to enable the host UART | 1 |
+| `xmodem_pkt_size` | 1024 | **128** |
+| `ACPpresent` | 1 | 1 |
+| `BT_CONTROLLER` | 1 | 3 |
+
+The internal photos of the 2017 filing show the two Marvell chips, a Toshiba
+TC58NVG1S3HTA00 NAND and the small boot button between the shield sections.
+The user guide's module also carries a printed "Module version number". Check
+the A100's module for that marking. It would confirm the revision 1.2
+inference below.
+
+### LS9-AC11DBT connector J1
+
+From the module datasheet ("Network Media Module", Ver. 2.3, FCC exhibit
+3586795). The module runs on 3.3 V ±5 %, is I²S master only, and cannot use
+I²S and S/PDIF at the same time. The A100's 12 MHz MCLK and default I²S output
+match it. A replacement DSP stage has to accept a 12 MHz master clock with
+48 kHz frames, unless the replacement also changes the LS9 setting.
+
+| J1 pin | Signal | Use on the A100 |
+|---:|---|---|
+| 1, 2, 3 | 3V3 | Module supply |
+| 7 / 9 | I2C0 SCL / SDA | WM8904, PMIC and crypto chip as seen from Linux |
+| 8 | MCLK | I²S master clock out, 12 MHz per NV `MCLK` |
+| 10 / 12 | BCLK / LRCLK | I²S bit and frame clock out, 48 kHz frames |
+| 11 | `RESET#` | Active-low power-on reset. Probably driven by the controller's "POWER" sequence. |
+| 14 | `I2S_TXD1` / S/PDIF | Audio data out |
+| 20, 34 | `I2S_RXD1` | Audio data in, a possible Aux-In path |
+| 17 / 21 / 23 / 67 | USB VBUS / DP / DM / USB_ID | The module's only USB port (OTG) |
+| 43 / 45 | UART1 TXD / RXD | Host link on module revision 1.1, debug otherwise |
+| 49 / 51 | UART0 TXD / RXD | **Host link on module revision 1.2** |
+| 53, 55, 59, 65 | SPI or GPIO 8, 9, 10, 5 | Unused by the A100 firmware so far |
+
+The A100 runs its controller link on UART0 and the second UART has no
+hardware behind it. That points to a **revision 1.2 module with the link on
+J1 pins 49 (TX) and 51 (RX)**, which a continuity check can confirm. The
+datasheet's reference design puts the host MCU on that UART next to an FT232RL
+USB-serial bridge and a reset supervisor on `RESET#`. The A100's FTDI service
+port follows the same pattern.
+
+**Volume is not applied on the LS9.** The LS9's ALSA `Master Volume` and
+the WM8904 `Digital Playback Volume` both read 42, but they stayed at 42 when
+the speaker volume went from 42 to 40. The controller applies the speaker
+volume in DSP20E. Whether `Master` sits in the playback path remains open.
+The WM8904 line and headphone outputs are on at level 57. If the DSP used the
+WM8904's analog output, its DAC would sit at a fixed -40.5 dB (42 on a scale
+of -72 dB in 0.75 dB steps). That favours a digital I²S feed to the DSP, but
+the board has to confirm it.
+
+No controller image is stored on the LS9. Its writable areas
+(`/factory_setting`, `/system/chrome`, `/lsync`) contain none. A downloaded
+update would land in the RAM-backed `/fw`, which does not survive a restart.
+
+The Wi-Fi driver logged 26–56 % frame-check errors during this session,
+which fits the "bad" RSSI rating in the device status.
+
 ## LS9 to controller link
 
 The table and frame layout come from the decompiled `/system/bin/luci_service`
@@ -291,11 +408,11 @@ log of the link. Nothing here was measured on the board's wires.
 
 | Item | Finding | Where |
 |---|---|---|
-| Devices | Opens both `/dev/ttyS0` and `/dev/ttyS1` and fails if either is missing | `0x2211c` |
+| Devices | Opens `/dev/ttyS1` (descriptor 10) and `/dev/ttyS0` (descriptor 11) and fails if either is missing | `0x2211c`, `/proc/1040/fd` |
 | Enable | NV `hostpresent` (uid `0x10`) must be `1`. The A100 reads `1`. | `0x222ec` |
 | Baud rate | NV `HOST_BAUDRATE` (uid `0x61`) selects 9600, 19200, 38400, 57600 or 115200. Another value leaves the port setting unchanged. **The A100 reads 115200.** | `0x2211c` and table |
-| Writes | `write()` on the second descriptor | `0x21f60` |
-| Reads | `ioctl(fd, 0x1234, buf)` on the first descriptor, polled every millisecond, into a ring buffer | `0x21978` |
+| Writes | `write()` on `ttyS0` | `0x21f60` |
+| Reads | `ioctl(fd, 0x1234, buf)` on `ttyS1`, polled every millisecond, into a ring buffer | `0x21978` |
 | CRC | Checked when the received CRC field is non-zero, or always when NV `CRCenable` (uid `0xDC`) matches. The A100 reads `false`. | `0x21978` |
 | Other NV | `UART_Mode` 0, `MCUVersion` 44, `MCULatency` 0, `xmodem_pkt_size` 128, `LSHOST` 0, `HostUiEnabled` 1 | read over LUCI `0xD0` |
 | Host update | XMODEM over `/dev/ttyS0` (`XmodemTransfer`, `library_fw_update.so`) | separate binaries |
@@ -468,6 +585,148 @@ investigate a new action.
   -T fields -e frame.number -e frame.time_relative -e _ws.col.Info
 ```
 
+## Related platform: Harman Kardon Invoke
+
+The Harman Kardon Invoke ("Podium", 2017) uses the same platform. Like the
+A100, it pairs an amplifier board with a Libre compute daughterboard, here an
+LS9ADAC11DBT. Three community projects document it:
+[coggy9/HKHacking](https://github.com/coggy9/HKHacking) (hardware, flashing
+mode, GPL and kernel source releases),
+[CaramelKat/PodiumFlashing](https://github.com/CaramelKat/PodiumFlashing)
+(image tools and the Marvell flash kit) and
+[jryruegas92/hk-invoke-arm-flasher](https://github.com/jryruegas92/hk-invoke-arm-flasher)
+(the USB boot protocol). The comparison below used their published files and
+read-only dumps of the chief A100. Nothing was flashed or booted.
+
+### Shared firmware container
+
+The Invoke's `83_IMAGE` and the A100's `83_IMAGE_NETWORK` share the magic
+`f1 a3 ad d2` and the region table that PodiumFlashing parses.
+
+```text
+header   64 bytes; region count at byte 28; A100 build number (3957) as u32 at byte 8
+region   64 bytes each: name[16], size u32 @16, CRC32 @24,
+         start block u16 @40, block count u16 @44 (128 KiB NAND blocks)
+payload  back to back; on the A100 directly after the table (byte 192),
+         on the Invoke image from byte 640
+```
+
+With that layout, both A100 regions pass their CRC32, and the image's
+`bootimgs` matches the live `mtd7` byte for byte. The A100 image writes only
+two regions.
+
+| Region | NAND block | Offset | Size |
+|---|---:|---:|---:|
+| `bootimgs` | 129 | `0x01020000` | 10 MiB |
+| `rootfs` | 289 | `0x02420000` | 40 MiB |
+
+These offsets match the A100's `/proc/mtd`. The Invoke image carries nine
+regions, including `block0`, both bootloaders, `tz_en`, `bsl` and `app`, at a
+different layout. Its 90 MiB `rootfs` starts at block 329. **Never write an
+Invoke image to an A100.**
+
+### Shared boot signing
+
+Marvell boot objects start with `01000000 37c2xx13`, a size word and a 32-byte
+field. That field stays fixed while the code after it changes between builds,
+so it is probably a key identifier.
+
+| A100 location | Same 44-byte header as | 32-byte field starts |
+|---|---|---|
+| `block0` (`mtd0`) | the Invoke's `block0`, **byte-identical** | (no signed object) |
+| pre-bootloader (`mtd1`) objects | Invoke USB `bcm_erom.bin.usb` | `6eafe7a1…` |
+| pre-bootloader (`mtd1`) objects | Invoke USB `sysinit.img` and `bootloader.img` | `9d8cfdf8…` |
+| pre-bootloader (`mtd1`) objects | Invoke USB `drm_erom.img` | `1abbb0b9…` |
+| post-bootloader (`mtd2`), kernel image (`mtd7`) | Invoke post-bootloader and kernel image | `683db813…` |
+
+The bodies differ, so none of the Invoke files appears verbatim on the A100.
+Every boot stage carries the same key identifier on both products, so the
+A100's SoC very probably accepts boot objects signed for the Invoke and the
+reverse. That is an inference. Neither device verified it.
+
+### What this means for recovery
+
+The Invoke recovers from a bad flash through the SoC's mask-ROM USB boot,
+which cannot be overwritten.
+
+1. In service mode the SoC enumerates as USB `1286:8174`, interface subclass
+   `0xFF`. The host sends `bcm_erom.bin.usb` raw on bulk OUT `0x01`.
+2. The device re-enumerates and requests files with `i*m*g*r*q*` plus a type
+   byte on interrupt IN `0x82`: `0x02` `sysinit.img`, `0x03`
+   `bootloader.img`, `0x05` `drm_erom.img`, otherwise `<hex>_IMAGE`. Each file
+   goes out with an 8-byte header (u32 size, four zero bytes) in 1 MiB chunks.
+3. U-Boot's console runs over interrupt endpoints `0x82`/`0x02` with the
+   prompt `MV88DE3100|>`. `l2nand 83` writes `83_IMAGE` to NAND. The kit's
+   `79_IMAGE` script instead loads a kernel (`0x81`) and ramdisk (`0x82`) into
+   RAM and boots `init=/bin/sh` without touching NAND.
+
+The same route looks feasible for the A100, but two board-level questions
+are open.
+
+- **USB access.** The A100's service USB belongs to the controller's FTDI
+  chip. The LS9's own USB is J1 pins 17 (VBUS), 21 (D+), 23 (D−) and 67
+  (`USB_ID`). In normal operation it runs as host to the Exar hub, which is
+  probably on the A100 mainboard. USB boot makes the SoC a USB device, so the
+  recovery host has to reach D+/D− without the hub in the way, for example
+  through a wire at the module connector.
+- **Entering USB boot.** The LS9 user guide puts a "USB device boot button"
+  on the module itself. Holding it while power comes up starts the mask-ROM
+  USB boot, so no controller cooperation is needed. The Invoke reaches the
+  same state through its reset pinhole and a mic-mute sequence.
+
+For an A100 recovery set, prefer the A100's own boot objects from its
+`mtd1`, not the Invoke files. The Invoke kit's `99_IMAGE` is documented as
+permanently bricking the device. Never use it.
+
+**Backup status.** Read-only copies of `block0`, both bootloaders, both
+`tz_en` copies, `bootimgs`, `bsl` and `FENV.bin` from the chief A100 are kept
+with SHA-256 sums in the private `fw/` folder. Earlier dumps cover
+`factory_setting`, `fenv`, `cenv` and `senv`. Still missing are
+`bootimgs_B`, `rootfs`, `app`, `fw_stat` and `localstorage`, and nothing yet
+covers the controller.
+
+### Factory settings file
+
+`/lsync/FENV.bin` on the A100 uses the format PodiumFlashing documents.
+
+```text
+"FENV", u16 body length, 2 bytes, u32 CRC32 of the body,
+body = repeated [item id][value bytes]\0
+```
+
+Its CRC verifies. It holds factory values for 254 `LibreEnv` items, with the
+same IDs as the live store (`0x10` `hostpresent`, `0x61` `HOST_BAUDRATE` and
+so on). The raw `fenv` partition on this unit is erased.
+
+### GPL and kernel source
+
+HKHacking links two Internet Archive items. The partial GPL release
+(`HK-Invoke-source-disclosure`, MD5 `c04d58d5…`) holds only stock upstream
+userland: glibc 2.23, BusyBox, ALSA, GStreamer 1.10, PulseAudio and similar.
+It has no U-Boot, kernel or Libre-specific code.
+
+The kernel source (`invoke-kernel`, `Invoke-kernel.tar`, MD5 `688a23bd…`) is
+the Marvell Berlin Linux **3.8.13** tree, the same version as the A100's
+`3.8.13-mrvl`. The A100 kernel reports build `#933 SMP PREEMPT`, compiled by
+Libre on 26 January 2022, and exposes no `/proc/config.gz`.
+
+| Part of the tree | Finding | A100 relevance |
+|---|---|---|
+| `arch/arm/boot/dts/berlin2cdp-a0-acast.dts` | "Marvell ACast board based on BERLIN2CDP-A0". Shared memory at `0x0EE00000`, PG868 PMIC at I²C `0x19` | Same as the A100's live devices. BG2CDP A0 is the 88DE3006, and "ACast" matches the A100's `usb_host_port_num=acast-default` and Libre's USB-boot package name. The A100's WM8904 and crypto chip are not in this file, so Libre's LS9 board file is not published. |
+| `arch/arm/configs/berlin2cdp_a0_amp_acast_defconfig` | Matching kernel configuration | Starting point for a rebuilt LS9 kernel |
+| `drivers/tty/serial/8250/8250.c`, `drivers/tty/tty_io.c` | `serial8250_rx_chars()` copies **every received byte of any 8250 UART** into a global 1300-byte buffer `readLuciData`, in interrupt context, without a bounds check or locking. `ioctl(0x1234)` on **any** TTY returns a 2-byte little-endian count followed by those bytes, then resets the count. | Explains why `luci_service` polls `ttyS1`, which has no hardware, every millisecond. If polling stalls while more than 1300 bytes arrive, kernel memory is overwritten. A replacement stack should read `ttyS0` normally. |
+| `sound/soc/berlin/marvell-wm8904.c` | Machine driver for `marvell,wm8904-audio`: I²S, normal polarity, codec as bit/frame-clock slave (`CBS_CFS`, the SoC drives BCLK/LRCLK). The only route is a "Speaker" widget fed from the WM8904's **headphone outputs** HP_L/HP_R. `hw_params` does nothing. | The A100's "Libresnd wm8904" messages come from a later variant of this driver. It suggests the analog headphone outputs, not the line outputs, feed the downstream stage. |
+| `sound/soc/berlin/{pcm,playback,capture,aio,avpll}.c`, `marvell-i2s.c` | `snd_berlin` PCM on the Berlin audio-out data hub. The I²S CPU DAI is a renamed Ralink `mt7620-i2s` stub. 8–192 kHz. | Source for the audio path a replacement LS9 image would need |
+| `arch/arm/mach-berlin/modules/` | Wi-Fi/Bluetooth drivers for the 88W8887 (`wlan_sd8887`, `bt_sd8887`), I²C, GPIO, shared memory, GPU and fast-logo modules | Most of what an open LS9 image needs, apart from binary firmware blobs |
+
+Two limits remain. The kernel in the A100's `bootimgs` carries the same
+signed-object header as the post-bootloader, so the boot chain probably checks
+it. A self-built kernel would then only run if U-Boot boots unsigned images
+from RAM, as the Invoke kit's `79_IMAGE` script does with `bootm`. And the
+LS9's userland (`luci_service`, AirPlay, Cast) is closed. For an open speaker,
+replacing the controller while keeping the LS9 firmware stays the shorter
+route.
+
 ## Next experiments
 
 1. **Bass Boost below 125 Hz.** The in-room run found no change above
@@ -489,7 +748,11 @@ investigate a new action.
 7. **Open implementation.** Make a local speaker simulator from synthetic
    status, playback and volume fixtures. A first milestone is volume sync in
    both directions with the physical speaker disconnected.
-8. **Recovery first.** Before any on-device firmware trial, establish a
+8. **USB recovery.** Open the speaker, read the module's version marking,
+   find the boot button on the LS9 and tap J1 pins 17/21/23 (VBUS, D+, D−)
+   past the Exar hub. Hold the button at power-up and check, without
+   flashing, whether a PC sees `1286:8174`.
+9. **Recovery first.** Before any on-device firmware trial, establish a
    documented recovery path and a restorable backup for that exact board. The
    network image alone cannot restore the complete speaker, and the
    controller image is not yet in hand.
