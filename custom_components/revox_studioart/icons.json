@@ -15,6 +15,9 @@
       },
       "kleernet_unpair": {
         "default": "mdi:link-variant-off"
+      },
+      "b100_unpair": {
+        "default": "mdi:link-variant-off"
       }
     },
     "number": {
@@ -48,6 +51,9 @@
       },
       "paired_speaker": {
         "default": "mdi:speaker-multiple"
+      },
+      "paired_b100": {
+        "default": "mdi:speaker"
       }
     },
     "switch": {

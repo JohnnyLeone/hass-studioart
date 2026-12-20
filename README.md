@@ -44,7 +44,8 @@ picked up by the app just as fast.
 - Paired speaker info: name, volume, channel and battery of the partner speaker
 - *Partner speaker paired* sensor, plus **Pair speaker** and **Unpair speaker**
   buttons — the partner's serial is read from the speaker, so there is nothing
-  to look up or type
+  to look up or type. A paired B100 doesn't block **Unpair speaker**
+- *Paired B100* sensor and **Unpair B100** button once a subwoofer is paired
 - "Check P100" button for a wired P100 partner speaker
 
 **Diagnostics**
@@ -209,7 +210,8 @@ the speaker passes the skip on to the playing app.
   minute and after changes. If the speaker doesn't report the limit or
   **Bass boost** setting, Home Assistant marks the saved value as assumed.
 - **Paired B100.** Gain and Phase appear under Configuration when the
-  main speaker reports a single B100. The existing Bass boost switch
+  main speaker reports a single B100. The *Paired B100* sensor (serial,
+  version) and the **Unpair B100** button appear alongside them. The existing Bass boost switch
   changes its crossover. All three controls work through the main speaker
   while the subwoofer stays paired. [B100 test results](docs/HARDWARE.md#paired-b100-controls)
 - **B100 crossover** is disabled by default. On A100 V44, enable this

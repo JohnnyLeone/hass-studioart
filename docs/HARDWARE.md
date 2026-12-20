@@ -477,8 +477,9 @@ A100 side passes the code through unchanged:
 
 - **A100 controller.** The radio builders at `0x31E68` (crossover),
   `0x31E8C` (phase) and `0x31EB2` (gain) copy the stored byte unchanged into
-  payload offset 14. Nothing is scaled. The B100 receives the 0–100 code
-  itself.
+  payload offset 14. Crossover and phase are stored as received, so the
+  B100 receives the 0–100 code itself. Gain is converted to signed decibels
+  when it is stored (see the B100 gain paragraph below).
 - **Kleernet module firmware.** The A100 image embeds the radio's own
   firmware at `0x2A6C` (100 272 bytes, header
   `DARR83_CU-MU_BOOTLOADER_7674_01.00.22`, `library 0.48`, 8051 code). The
@@ -599,10 +600,12 @@ so it never inverts. Code 100 there uses the all-pass, about 170°.
 **Gain.** The routine at `0x08008D88` reads the byte as sign and
 magnitude: bit 7 is the sign and the low 7 bits are decibels. A magnitude
 above 12 resets the stored value to 0. The routine writes
-10^(dB/20) × 0.17 to `0x59` and logs `D83 Gain:%f`. The A100 forwards
-Studioart's 0–12 unchanged. So the app's −6 to +6 dB is relative: raw 6
-(app 0 dB) is +6 dB on the B100's own scale. The firmware accepts negative
-values (`0x81`–`0x8C`), but no A100 path sends them.
+10^(dB/20) × 0.17 to `0x59` and logs `D83 Gain:%f`. The A100 converts
+Studioart's 0–12 before storing it. Its group 3 `0x0308` handler
+(`0x22CEC`) stores 6–12 as +0…+6 and 0–5 as `0x80` | (6 − value), i.e.
+−6…−1 dB in sign and magnitude. So the app's −6 to +6 dB is what the B100
+applies, on top of the fixed ×0.17. An earlier version of this section
+said the A100 forwarded 0–12 unchanged. That was wrong.
 
 **Volume.** Both volume handlers use a 101-entry table at `0x0800EBB0`
 holding 50·log10(v). The applied level is 50·log10(v/100) dB, which is an

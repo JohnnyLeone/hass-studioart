@@ -121,12 +121,14 @@ class RevoxKleernetPairedSensor(RevoxEntity, BinarySensorEntity):
         st = self.coordinator.data
         if st is None:
             return {}
-        partner = st.kleernet_partner or {}
+        partner = st.paired_speaker or {}
+        sub = st.b100 or {}
         return {
             "partner_name": partner.get("name"),
             "partner_serial": partner.get("ID"),
             "partner_type": partner.get("type"),
             "partner_channel": partner.get("channel"),
+            "b100_serial": sub.get("ID"),
             # channel 0 while a bind is still settling
             "pairing_in_progress": st.kleernet_pairing,
         }

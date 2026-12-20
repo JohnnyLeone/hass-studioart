@@ -383,6 +383,21 @@ class RevoxState:
         return self.paired[0] if self.paired else None
 
     @property
+    def paired_speaker(self) -> dict[str, Any] | None:
+        """The first paired speaker that is not a B100, for display.
+
+        A B100 can sit anywhere in paired[], so the speaker partner is looked
+        up by type rather than by position.
+        """
+        return next((p for p in self.paired if p.get("type") != "B100"), None)
+
+    @property
+    def unpair_speaker_target(self) -> dict[str, Any] | None:
+        """The single unpairable speaker partner (not the B100), if unambiguous."""
+        speakers = [p for p in self.kleernet_partners if p.get("type") != "B100"]
+        return speakers[0] if len(speakers) == 1 else None
+
+    @property
     def kleernet_partners(self) -> list[dict[str, Any]]:
         """Bound partners that carry a serial — the payload unpairing needs.
 
