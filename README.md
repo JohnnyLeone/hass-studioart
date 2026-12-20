@@ -17,6 +17,8 @@ picked up by the app just as fast.
 **Media player**
 
 - Volume, mute, play/pause
+- Next / previous track while AirPlay or Spotify is playing (the same as a
+  sideways swipe across the speaker's Play/Pause key)
 - Source selection: Presets 1–5, Bluetooth, Analog IN (AirPlay and Spotify
   show up automatically when a device connects)
 - Now-playing info: track, artist, album, cover art and progress bar

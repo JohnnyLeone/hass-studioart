@@ -12,6 +12,7 @@ Examples
     python3 revox_cli.py 192.168.42.163 srcid 19          # numeric source id
     python3 revox_cli.py 192.168.42.163 binvolume 30      # binary volume 0x2A
     python3 revox_cli.py 192.168.42.163 play | pause | standby | power
+    python3 revox_cli.py 192.168.42.163 next | prev       # cmd keyvalue 31 / 30
     python3 revox_cli.py 192.168.42.163 loudness 1        # binary set 0x36
     python3 revox_cli.py 192.168.42.163 aux-trigger 0     # set 0x9E inverted
     python3 revox_cli.py 192.168.42.163 aux-sens 1        # binary set 0x43
@@ -1194,6 +1195,9 @@ def main() -> int:
         print(json.dumps(get_status(host), indent=2, ensure_ascii=False))
     elif verb == "volume":
         send_cmd(host, f"volume {int(rest[0])}")
+    elif verb in ("next", "prev"):
+        # touch-panel swipe codes: 31 = next, 30 = previous track
+        send_cmd(host, f"keyvalue {31 if verb == 'next' else 30}")
     elif verb in ("volup", "voldown", "play", "pause", "standby", "power"):
         send_cmd(host, verb if verb != "standby" else "timerstandby")
     elif verb == "source":

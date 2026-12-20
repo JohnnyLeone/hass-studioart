@@ -22,7 +22,13 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .api import RevoxState
-from .const import DOMAIN, SOURCE_COMMANDS, SOURCE_ID_TO_NAME, SOURCE_IDS
+from .const import (
+    DOMAIN,
+    SKIP_SOURCE_IDS,
+    SOURCE_COMMANDS,
+    SOURCE_ID_TO_NAME,
+    SOURCE_IDS,
+)
 from .coordinator import RevoxConfigEntry, RevoxCoordinator
 from .entity import RevoxEntity
 
@@ -56,6 +62,11 @@ SUPPORT = (
     | MediaPlayerEntityFeature.BROWSE_MEDIA
 )
 
+# Offered only while a source that honours them is active (see SKIP_SOURCE_IDS).
+SKIP_SUPPORT = (
+    MediaPlayerEntityFeature.NEXT_TRACK | MediaPlayerEntityFeature.PREVIOUS_TRACK
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -70,7 +81,6 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
 
     _attr_name = None  # use the device name
     _attr_device_class = MediaPlayerDeviceClass.SPEAKER
-    _attr_supported_features = SUPPORT
     _attr_source_list = SOURCE_LIST
 
     def __init__(self, coordinator: RevoxCoordinator) -> None:
@@ -120,6 +130,13 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
         if st is None or st.volume is None:
             return None
         return st.volume == 0
+
+    @property
+    def supported_features(self) -> MediaPlayerEntityFeature:
+        st = self.coordinator.data
+        if st is not None and st.source in SKIP_SOURCE_IDS:
+            return SUPPORT | SKIP_SUPPORT
+        return SUPPORT
 
     @property
     def source(self) -> str | None:
@@ -264,6 +281,16 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
 
     async def async_media_pause(self) -> None:
         await self._play_pause(False)
+
+    async def async_media_next_track(self) -> None:
+        await self.coordinator.async_command(
+            self.coordinator.client.next_track(), settle=2.0
+        )
+
+    async def async_media_previous_track(self) -> None:
+        await self.coordinator.async_command(
+            self.coordinator.client.previous_track(), settle=2.0
+        )
 
     async def async_play_media(
         self, media_type: MediaType | str, media_id: str, **kwargs: Any

@@ -578,3 +578,35 @@ async def test_zeroconf_cannot_connect(hass, client):
         DOMAIN, context={"source": SOURCE_ZEROCONF}, data=_discovery()
     )
     assert result["reason"] == "cannot_connect"
+
+
+async def test_skip_buttons_follow_the_source(hass, client, entry):
+    from homeassistant.components.media_player import MediaPlayerEntityFeature
+
+    skip = MediaPlayerEntityFeature.NEXT_TRACK | MediaPlayerEntityFeature.PREVIOUS_TRACK
+    client.async_get_state.return_value = make_state(source=19, play_state=1)
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    assert not hass.states.get(player).attributes["supported_features"] & skip
+
+    client.async_get_state.return_value = make_state(source=4, play_state=1)
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(player).attributes["supported_features"] & skip == skip
+
+    await hass.services.async_call(
+        "media_player", "media_next_track", {"entity_id": player}, blocking=True
+    )
+    client.next_track.assert_awaited_once()
+    await hass.services.async_call(
+        "media_player", "media_previous_track", {"entity_id": player}, blocking=True
+    )
+    client.previous_track.assert_awaited_once()
+
+
+async def test_dlna_source_is_display_only(hass, client, entry):
+    client.async_get_state.return_value = make_state(source=2, play_state=1)
+    await _setup(hass, entry)
+    player = hass.states.get(_entity_id(hass, "media_player", "media_player"))
+    assert player.attributes["source"] == "DLNA"
+    assert "DLNA" not in player.attributes["source_list"]
