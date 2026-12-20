@@ -888,6 +888,7 @@ them.
 |---|---|---|
 | PA20 / PB17 | DSP I²C SCL / SDA, bit-banged, open drain via the direction register | `FUN_0003779c` start, stop and ACK helpers |
 | PA12 / PB15 | Second bit-banged I²C bus to the Kleernet radio module (7-bit `0x40`) | `IIC write -> …` error logs, `FUN_0003d410` |
+| PA27 / PA28 | Panel I²C bus, bit-banged: SCL / SDA shared by the touch controller (7-bit `0x37`) and the LED driver (`0x54`) | Pin and address table copied to RAM `0x20003A2C` from `0x281C8` (`1B 00 1B 00 1C 00 1C 00 6E A8`); helpers `0x388EC`, `0x351F4`, `0x38424`, `0x3993C` |
 | PB08, PA16 | Radio module reset and boot-mode strap | Toggled by `D83 normal` / `download` / `reset` and after role changes |
 | PB07 | Speaker enable (`EN_SPEAK`) | `test en_speaker` |
 | PA08 | Amplifier enable | `test amp` |
@@ -896,7 +897,21 @@ them.
 | PB14 | Battery charger control: driven low stops charging (`set bat output`), released (input, floating) allows charging (`set bat charge`) | `FUN_0003c9e0`, battery manager |
 | PB23 | Power adapter plugged in (`plug`), input | Battery manager at `0x2D570` |
 | PB22 | Adapter voltage present (`plug vol`), input. This one decides charging | Battery manager at `0x2D570` |
-| PA01, PA03, PA11, PA17, PA18, PA19, PB30 | Unassigned in this pass. Driven by helpers reached only through tables, possibly LEDs, power or LS9 reset. | |
+| PB12 / PB13 | **LS9 link UART** (SERCOM4, TX on PAD0 / RX on PAD1, 115 200 baud, 4 KB receive ring) | Board init `0x34A34` sets port B `PMUX[6]` = `0x22` (function C); `0x3A10C` sets `CTRLA` `0x40100104` and `BAUD` `0xF62B`; the LUCI byte writer `0x3D4B8` writes SERCOM4 `DATA` |
+| PA24 / PA25 | **Service console UART** (SERCOM5, TX on PAD2 / RX on PAD3, 115 200 baud, 512-byte receive ring). These are also the MCU's native USB pins | Port A `PMUX[12]` = `0x33` (function D); `0x3A0B0` sets `CTRLA` `0x40310104` and `BAUD` `0xF62B` |
+| PA10 | **Battery voltage**, ADC input AIN18 against ground, gain ½, reference ½ VDDANA, averaged, factory-calibrated | `PINCFG` mux on function B; ADC init `0x37E30` writes `INPUTCTRL` `0x0F001812` |
+| PB22 | Also a **wake input** (EXTINT6, pull-up, both edges): connecting or removing the adapter wakes the MCU | `PINCFG` = 5 in `0x34A34`; EIC setup in `main()` |
+| PA23 | **Wake input** (EXTINT7): pull-up, both edges, enabled as a wake source. Never read otherwise. The source is not identified; the touch controller's open-drain interrupt line is a candidate | `main()` `0x35474` sets EIC `INTENSET`/`WAKEUP` `0xC0`, `CONFIG0` `0x33000000`; the EIC handler `0x3CA04` only clears the flags |
+| PA01 + PB30 | **LS9 module supply switch** (inference). Switched together first at power-up, and the only pins the LS9-restart path turns off and on | Power-state cases at `0x2F02A`/`0x2F056`; helpers `0x3D458` (PA01), `0x3CE04` (PB30) |
+| PA11, PA19, PA03 | Further supply enables, switched on in this order 100 ms apart after the LS9 supply. Purpose not identified (amplifier, DSP or analog rails are candidates) | Power-on case `0x2EF0C`; helpers `0x3D098`, `0x3D108`, `0x3D440` |
+| PA17 | **Probably the Kleernet module supply.** Switched on last, just before the radio driver starts. Switched off together with the radio's boot strap (PA16) and reset (PB08) | Helper `0x3D0D0`; power-on and power-off cases, deep sleep `0x35548` |
+| PA18 | Driven low in both the power-on and power-off cases. Purpose not identified | Helper `0x3D124` |
+| PA02 | Switched off for deep sleep and on at `READY_CHIP_INIT` and on wake | Helper `0x3D428`, callers `0x32B5C`, `0x35474` |
+| PA21 | **LED driver enable** (shutdown pin), raised by the LED init before its 1 s wait | Helper `0x3D15C` via `0x3DC4C`, called from the LED init `0x3A9CC` |
+| PB06 | Output at boot. Purpose not identified | `0x34A34` |
+| PA05 | **Kleernet radio "message ready" line**, active low. Polled every 50 ms; when low the controller reads a message from the radio over I²C | Reader `0x3D958`, caller `0x34040` (`[drv_wireless]: get message %d`) |
+| PA09 | **Wired P100 sense.** During `SPEAK_DEC` the controller enables the amplifier (PA08), waits 100 ms, reads PA09 and logs `P100_state0` or `P100_state1`. This is probably what group 3 `0x0F` "Check P100" runs | Reader `0x3D968`, callers `0x321C0`, `0x37390`, power case `0x2EFA4` |
+| PB00, PB01, PB05 | Input buffer enabled at boot but never read through the port input register. Purpose not identified | `0x34A34` |
 
 **Battery management.** A routine at `0x2D570` runs once a second. It reads
 PB23 and PB22 and compares the pack voltage with `batfull`, which defaults to
@@ -933,7 +948,9 @@ The state also drives two other behaviours:
 - **Deep sleep on battery.** On battery, when two further idle conditions
   hold, the controller logs `Sleep...` after 10 s, powers down the audio path
   and waits for an interrupt. It logs `Sleep out...` on wake. It never sleeps
-  while the adapter is connected.
+  while the adapter is connected. The external interrupts that can wake it are
+  PB22 (adapter voltage) and PA23 (see the pin map). The routine at `0x35548`
+  first cuts the supply rails and turns the bus and UART pins into inputs.
 - **Update guard.** When the LS9 reports update progress (`0x42`, or a
   22-byte `FirmUpg_reb_internet`), the controller saves its settings and
   restarts itself. It skips the restart in the low state.
@@ -962,16 +979,18 @@ a key code from `0x00` to `0x23`. `cmd keyvalue N` puts a code into the same
 slot, so it acts exactly like a touch. The action table at `0x34874` gives
 these codes a meaning:
 
-| Code | Action |
-|---|---|
-| `0x01` | **Play/Pause** (live-verified, sensor bit `0x01`) |
-| `0x03` / `0x21` | Volume up by 2 / by 4 (probably the repeat while held), capped at 100 |
-| `0x05` / `0x22` | Probably volume down |
-| `0x13` | Wake (`cmd power 1`) when the speaker is off or in standby |
-| `0x14` | Power off (`cmd power 0`). Saves settings, tells the partner, logs `power off...` |
-| `0x1E` / `0x1F` | Previous / next track (logs `previous song` / `next song`) |
-| `0x1C` / `0x1D` | Swipe gestures from the recogniser at `0x2ACB8` |
-| `0x09`–`0x0E`, `0x1A`, `0x23` | Handled, not yet labelled. They involve the source, preset and mute states |
+| Code | Gesture (live) | Action |
+|---|---|---|
+| `0x01` | Tap Play/Pause | Play/Pause |
+| `0x14` | Hold Play/Pause | Power off (`cmd power 0`). Saves settings, tells the partner, logs `power off...`. Not tested |
+| `0x13` | (firmware) | Wake (`cmd power 1`) when the speaker is off or in standby |
+| `0x03` / `0x21` | Tap + / hold + | Volume up by 2 / by 4, repeated while held (about every 0.3 s, then faster), capped at 100. Release sends `0x03` |
+| `0x05` / `0x22` | Tap − / hold − | Volume down, the same way. Release sends `0x05` |
+| `0x07` | Tap music key | Next source. Two taps logged `Switch to source:19` (Bluetooth), then `:25` (Analog IN) |
+| `0x1A` | Hold music key | Repeats about every 0.7 s while the preset LED blinks (`Led preset ind:7`/`0`). Release sends `0x07` |
+| `0x1F` / `0x1E` | Swipe across Play/Pause, left → right / right → left | Next / previous track (logs `next song` / `previous song`) |
+| `0x1D` / `0x1C` | Swipe across music key, left → right / right → left | Next / previous preset |
+| `0x09`–`0x0E`, `0x23` | Not produced by the panel | Handled, not yet labelled. They involve the source, preset and mute states and may come from `cmd keyvalue` |
 
 All other codes do nothing.
 
@@ -984,17 +1003,64 @@ client that started the stream can skip. Otherwise it sends LUCI
 `Play Control` `PREV` or `NEXT` to the LS9. **No other key press is sent to
 the network.** Clients only see its effect, such as a volume change.
 
-**Live test, 2026-12-20.** The A100 panel has four touch keys (source and
-preset, volume down, volume up, Play/Pause) and LEDs for presets 1–5 (also
-the volume display), battery and status/source. Revox's panel diagram shows
-next/previous ("Vor / Zurück") as a gesture on the Play/Pause key. During a
-`cmd url` stream (source 31) on the chief A100, the Play/Pause key reported
-sensor bit `0x01`. Each touch became key code 1 and toggled play and pause.
-Touches less than about 200 ms apart merged into a single key. Slow and fast
-double- and triple-taps never produced code `0x1E`/`0x1F`, the
-`previous song`/`next song` log, or a `0x3E`/`0x3F` push. So the gesture that
-reaches those codes is still unknown. It may only be enabled in other
-sources. The tunnel push remains firmware-derived.
+**Sensor layout (live, 2026-12-20).** The panel has four round keys. The
+Play/Pause and music keys each have a swipe pad on either side. The preset numbers
+1–5 are LEDs, not keys. They show presets and, for 2 s after a volume change,
+the volume (`Led preset ind:14`).
+
+| Sensor bit | Pad |
+|---|---|
+| `0x01` | Play/Pause key |
+| `0x02` / `0x08` | Left / right of Play/Pause (swipe pads) |
+| `0x04` | + |
+| `0x10` | − |
+| `0x40` | Music key (source, presets) |
+| `0x20` / `0x80` | Left / right of the music key (swipe pads) |
+
+The recogniser at `0x2ACB8` turns a run across `0x02`→`0x01`→`0x08`
+(or back) into next/previous track, and `0x20`→`0x40`→`0x80` (or back) into
+next/previous preset. This matches the `((☝))` symbol in Revox's panel
+diagram for "Vor / Zurück" and "Presetauswahl". Double and triple taps do not
+reach these codes: touches less than about 200 ms apart merge into one key.
+
+**LEDs.** The panel LEDs are driven by an **IS31FL3218 / SN3218-class**
+18-channel PWM LED driver on the controller's second bit-banged I²C bus
+(bus 1). The bus table in the data section (`0x281C8`) gives both "buses" the
+same pins, PA27 (SCL) and PA28 (SDA), and the addresses 7-bit `0x37` (touch
+chip) and `0x54`, the fixed address of these drivers. So the touch chip and
+the LED driver share one bus. The register writes match the chip: `0x00` = 1 (out of
+shutdown), `0x01`–`0x0C` = 12 PWM values, `0x13`–`0x15` = channel enable
+bits, `0x16` = update latch, `0x17` = reset (`0x3C334`, `0x3D270`,
+`0x3D3F8`).
+
+| PWM channels | Indicator | Set by |
+|---|---|---|
+| 1–3 | Status/source LED (RGB), group 2 | `src ind` (`0x2E27C`, 13 patterns) |
+| 4–8 | Preset LEDs 1–5, group 1 | `preset ind` (`0x2C7B8`, 15 patterns). Pattern 14 is the volume bar, 7 the blinking preset choice |
+| 9–11 | Battery/power LED (RGB), group 0 | `power ind` (`0x313A4`, 11 patterns) |
+
+A fourth state (group 3) stores a value but does not write the frame. The
+pattern setters only choose a colour from a table and a mode. A timer task
+(`0x2FB94`) then animates each group: steady, blink N times with a set
+period, or fade (brightness ramped in floating point) through `0x32C84`,
+which fills the frame. `0x345C8` picks what is shown by power state:
+- **off:** only the battery pattern
+- **standby:** preset pattern 1, source and power LEDs off
+- **on:** the source and preset state machine (`0x2EC24`) plus the battery pattern
+
+**Kleernet band setting.** The app's wireless band (group 2 `0x9B`, shown as
+`D83Fre` in the Kleernet JSON) is stored as `D83Fre` + 10. The setter
+(`0x37424`, log `D83 fre set:%d`) then writes register `0xCD`:
+
+| `D83Fre` | Stored | `0xCD` |
+|---|---|---|
+| 0, automatic | 10 | 5 or 6, chosen from the Wi-Fi channel |
+| 1, 2.4 GHz | 11 | 4 |
+| 2, 5.2 GHz | 12 | 5 |
+| 3, 5.8 GHz | 13 | 6 |
+
+It is re-applied whenever the radio reports a new firmware version, for
+example after a reset.
 
 **Kleernet radio control.** The radio module ("D83", firmware V3) is a
 register-style I²C slave at 7-bit address `0x40`. Each write is
@@ -1004,10 +1070,56 @@ register-style I²C slave at 7-bit address `0x40`. Each write is
 |---|---|---|
 | `0xCE` | power level 0–5 | RF power (`rf power %d`) |
 | `0xCA` | `1` or `0`, then `0x1E` | Probably the master/slave role. Followed by a radio reset. |
-| `0xCD` | band code | Frequency band: 5 = 5.2 GHz, 6 = 5.8 GHz. Set from the Wi-Fi channel (see [LS9 messages](#what-the-controller-does-with-ls9-messages)). |
+| `0xCD` | band code | Frequency band: 4 = 2.4 GHz, 5 = 5.2 GHz, 6 = 5.8 GHz. Set from the app's wireless band setting, or from the Wi-Fi channel in automatic mode (below). |
 | `0xC1` | `1`, `4` | Enter pairing |
 | `0xC2` | none | Probably stop pairing or unpair |
 | `0x10` | `[length] 0x0F [type] [payload …]` | Application message to the partner. Type 1 carries the settings sync, for example B100 gain and cross after a group 3 set. Type 2 carries an A100 info block (`D83 A100 default tx`). |
+
+**Partner messages.** An outgoing message is written to register `0x10` as
+`[length] 0x0F [type] [sub] [payload …]`. Type 2 addresses a partner A100,
+type 1 a B100 subwoofer. Messages of length 12 or more start their payload
+with the sender's 9-byte ID (serial number). Builders: `0x301B0` (type 2),
+`0x31DD0` (type 1).
+
+| Type | Sub | Log | Purpose |
+|---|---|---|---|
+| 2 | `0xFF` | `D83 A100 default tx` | Announcement with ID |
+| 2 | `0x01` | `D83 A100 all.` | Full info block (length 28) |
+| 2 | `0x02` | `D83 A100 clear coco` | Sent when the partner's ID does not match the stored one |
+| 2 | `0x03` / `0x04` | `D83 A100 mute` / `unmute` | Follows play/pause (live: dozens of times in the captures) |
+| 2 | `0x07` | `D83 A100 name:%s` | Speaker name |
+| 2 | `0x09` | `D83 A100 DSP:%d` | DSP setting |
+| 2 | `0x0A` | `D83 A100 battery:%d` | Battery byte |
+| 2 | `0x0B`, `0x0C` | — | One value each (`0x0B` carries the volume, see below) |
+| 2 | `0x0D` | `D83 A100 standby` | Standby |
+| 1 | `0x01` | `D83 B100 get all info` | Request the B100's info |
+| 1 | `0x02` | `D83 B100 clear coco` | As above |
+| 1 | `0x05`, `0x06` | `D83 B100 cross` | Crossover settings |
+| 1 | `0x07` | `D83 B100 name:%s` | Name |
+| 1 | `0x08` | `D83 B100 gain` | Gain |
+
+Incoming radio data is fetched when PA05 goes low (`0x34040`) and starts with
+`?` or `0x0F`:
+
+- **`?` status reports** (`0x3F`, then a sub byte): `0xA1`, `0xA2` and
+  `0xA7` update status bytes, among them the radio firmware version
+  (`D83 version:%d`). `0xA3` and `0xA4` run the pairing and link handlers.
+  Those log `D83_pairing...Position:%d`, `D83_pair_success`, `D83_pair_stop`,
+  `D83_link_ok` and `[drv_wireless] CU link lost` / `MU link lost`. CU
+  (central unit) is the chief, MU the secondary.
+- **`0x0F` partner messages** (`0x2A8D0`), type 2 from a partner A100:
+  - Sub `0x01` brings its ID and 15-character name. If the ID matches the
+    stored partner, or none is stored yet, the controller keeps it and answers
+    with subs `0x09`, `0x0C` and mute or unmute. Otherwise it answers `0x02`.
+  - Sub `0x0A` stores the partner's battery byte, which the multi-room JSON
+    reports.
+  - Sub `0x0B` brings the partner's volume, which the controller applies
+    (`D83 MU trans Volume1:%d`).
+  - On a secondary, a 14-way table handles the chief's commands.
+- **`0x0F` partner messages, type 1 from a B100:** sub `0x01` brings its ID,
+  12-character name, radio version and settings (`B100:D83 ver %d`,
+  `B100:name %s`).
+- **`0x0F` type `0x10`:** stores a value of 1 or 2.
 
 The radio carries the audio and these small messages between the chief A100,
 a partner A100 and a B100. Messages are resent up to ten times while the
@@ -1342,7 +1454,7 @@ run next to the stock renderers. Checked on 2026-12-20:
 | Audio output | One PCM (`hw:0,0`, 48 kHz S32_LE stereo, one substream). The stock renderers play through `AudioTrack`, and `airplay_v2` keeps the PCM open |
 | Output focus | The `libre.sourceswitch` Binder service ([Source handover](#source-handover)). A network client cannot request it (status 3) |
 | Volume and partner | The controller sets the volume; the LS9's ALSA level is fixed. A Kleernet partner follows automatically because all audio passes through the controller's DSP |
-| Start at boot | `/system` is read-only, so the player must be started after each boot unless a writable boot hook is found |
+| Start at boot | No unconditional boot hook on a writable partition (see below). Start it after each boot, or through Cast's process list when Cast is enabled |
 
 **Test client for the focus service.** A static ARM program
 ([`tools/ssclient`](../tools/ssclient/README.md), about
@@ -1403,6 +1515,45 @@ So a client on source 31 behaves like a stock renderer: it gets the output,
 unmutes the amplifiers, follows the touch keys and hands over cleanly. A
 Sendspin player can use this client as its focus and output layer. It would add Sendspin's network
 side and feed decoded PCM to `hw:0,0`.
+
+### Starting a custom program at boot
+
+Checked on build 3957 (2026-12-20), statically and on the chief A100. The
+root filesystem (`mtdblock9`, squashfs) is read-only. Three partitions are
+mounted read-write as yaffs2:
+
+| Mount | MTD | Size | Contents | Links into it |
+|---|---|---|---|---|
+| `/factory_setting` | `mtdblock4` | 5 MB | Serial, client certificate, PlayReady store | `/factory` |
+| `/system/chrome` | `mtdblock10` ("app") | 125 MB, 53 MB free | Google Cast: `cast_cli`, `cast_shell`, `process_manager`, `process.json` | `/chrome` |
+| `/lsync` | `mtdblock16` ("localstorage") | 49 MB, 47 MB free | Libre settings and data | `/data` → `/lsync/data1`, `/config`, `/marvell` |
+
+`/tmp` (32 MB) and `/fw` (150 MB) are tmpfs.
+
+**Nothing that starts unconditionally runs code from a writable partition.**
+`init.rc` and the scripts it calls run from `/system/bin` and `/sbin`:
+`mount_partition.sh`, `startup.sh` (all Libre daemons), `copy.sh`,
+`check_bin.sh`, `init_modules.sh`, `run_amp.sh`, `boot_complete.sh` and
+`unmute_audio.sh`. They only create directories and files on `/lsync` and
+change their permissions.
+
+**Conditional hook: Google Cast.** `castlucicomm` and `LibreManager` run
+`start cast_receiver` when Cast is enabled. The service (`user chrome`) runs
+`/sbin/cast_receiver.sh`, which runs `/chrome/cast_cli`. `cast_cli` starts the
+services listed in `/chrome/process.json` through `process_manager`. All three
+are on the writable Cast partition. On the test unit Cast was not running
+(`init.svc.cast_receiver` unset), so this hook only works where Cast is set
+up. A Cast software update can also rewrite `/chrome`. A second, edited copy
+of `cast_receiver.sh` and `process.json` in `/lsync/data1` is kept up to date
+by `LibreManager` (`sed -i`), but build 3957 never runs that script.
+
+**Practical route.** Keep the program on `/lsync`, which is persistent and
+mounted without `noexec`. Start it after each boot from outside, over the
+root telnet shell (`startup.sh` starts `telnet` when NV `telnet` is 1) or SSH.
+Home Assistant could do this when it sees the speaker restart. Flashing a
+changed root filesystem is the alternative. It is not signature-checked, but it
+must not be tried before USB recovery works (see
+[What this means for recovery](#what-this-means-for-recovery)).
 
 ### Power actions on V44
 
