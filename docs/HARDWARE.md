@@ -552,8 +552,8 @@ wire.
 | `0x33` | `Play Status` | push | Stores the first character. On `0`, which means playing, it makes the network the current source unless Analog IN (source 25) is selected |
 | `0x36` | `is play status value` | push | `success` or failure of the last play request |
 | `0x40` | `volume control` | push | Sets the speaker volume (clamped to 100) and saves it, unless muted or locked. **AirPlay and Cast volume reaches the amplifier this way** |
-| `0x0A` | `IsAllowedRequest` | push | Stores the requested LS9 source and queues an answer job |
-| `0x0B` | `IsAllowed` | push | Clears a pending job |
+| `0x0A` | `IsAllowedRequest` | push | Stores the requested source and answers `IsAllowed` `1` at once. It retries until the LS9 replies |
+| `0x0B` | `IsAllowed` | push | The LS9's reply to the controller's `IsAllowed`. Cancels the retry and runs the source handover (below) |
 | `0x46` | `host App control` | push | `GENERIC_FAV_PLAY_SUCCESS` confirms a favourite started |
 | `0x61` | `external input start stop` | push | Clears a pending job |
 | `0x72` | `RebootRequest` | push | Mutes, waits about 1.4 s through an amplifier and DSP sequence, then marks the LS9 as rebooting |
@@ -625,6 +625,116 @@ next to the `PLAYITEM:DIRECT:` string, probably for `cmd url`.
 `Device Name`, `READ_netif`, `Version info` and `Device Mac ID`, which are
 the first five controller frames in the [boot handshake](#traffic-observed-on-the-link)
 in the same order.
+
+### Source handover
+
+The LS9 has one ALSA output (`hw:0,0`, 48 kHz, S32_LE, 2 channels, one
+substream). The renderers (`airplay_v2`, `spotifySingleSpk`, `LibreDmr`,
+Cast) open it directly, and `airplay_v2` keeps it open even when idle. The
+controller decides the handover:
+
+1. The LS9 sends `IsAllowedRequest` (`0x0A`) with the new source number.
+2. The controller stores it as the new source and answers `IsAllowed`
+   (`0x0B`) `1`. The firmware never sends `0` with a fixed value, so the
+   controller does not refuse. It resends the answer until the LS9 replies.
+3. On the LS9's `IsAllowed` reply (`0x38EBC`), the controller closes the old
+   renderer and opens the new one:
+   - old source 1 (AirPlay): `Airplay Control` (`0x0C`) `PREVENT`, `BUSY`,
+     `ALLOW`, logged as `CLOSE_AIRPLAY`
+   - old source 19 (Bluetooth): a Bluetooth stop routine
+   - new source 2 or 12: `DMR Start` (`0xE4`)
+   - new source 1 (AirPlay): `Airplay Control` `ALLOW`, `AVAILABLE`, logged
+     as `OPEN_AIRPLAY`
+
+The same retry mechanism (`0x3A598` arms a task, `0x3CED8` cancels it) resends
+`Tunnel Start` and the external-input `START` until the LS9 confirms them.
+
+**Live check, 2026-12-20.** The LS9's link log recorded two handovers on the
+chief A100. The controller's USB log matched each step.
+
+| Time | Direction | Message |
+|---|---|---|
+| 0 ms | LS9 → ctrl | `IsAllowedRequest` `4` (Spotify Connect, while AirPlay plays) |
+| +30 ms | ctrl → LS9 | `IsAllowed` `1`. The LS9 replies with an empty `IsAllowed` |
+| +60 ms | LS9 → ctrl | `Current Source` `4`, `AUDIO_OUTPUT_FS` `44100`, `Play Status` `0`, `volume control`, `host App control` `SPEAKER_ACTIVE,4`. USB: `Switch to source:4` |
+| +440 ms | ctrl → LS9 | `Airplay Control` `PREVENT`, `BUSY`, `ALLOW`, then `volume control`. USB: `CLOSE_AIRPLAY` |
+| 31 s later | LS9 → ctrl | `IsAllowedRequest` `1` (back to AirPlay) |
+| +10 ms | ctrl → LS9 | `IsAllowed` `1`. The LS9 sends `SPEAKER_INACTIVE,4`, `Current Source` `1`, `AUDIO_OUTPUT_FS` `48000` |
+| +420 ms | ctrl → LS9 | `Airplay Control` `ALLOW`, `AVAILABLE`. USB: `OPEN_AIRPLAY` |
+
+The new renderer reports itself active before the controller closes AirPlay.
+Spotify volume changes then reached the amplifier as LS9 `volume control`
+pushes (`13`, `17`).
+
+**For a new renderer on the LS9**, such as a Sendspin player, this is the
+contract to follow. Request the source with `IsAllowedRequest`, start after
+`IsAllowed`, and release the output when the controller hands it to someone
+else.
+
+**How the renderers reach `luci_service`.** They use Android Binder through
+`libluci_helper.so` (`ILuciTransport`, `writeLocalMessage`,
+`writeRemoteMessage`). They do not use the network. Messages from clients
+run through `IncomingHouseKeeping` (`0x18A60` in build 3957), which handles
+`0x5A`, `0x64`–`0x6C`, `0x71`, `0x8D`, `0x8E` and `0xD0` itself. For any
+other ID the intake thread (`0x1A2F0`) checks a flag in the message table
+(the 4th word, `0x100`). An unflagged message that does not come from the
+internal sender `0x10` is answered with status 2 (error). The flagged IDs
+are the LS9's notifications to the controller, among them `IsAllowedRequest`,
+`Current Source`, `Play Status`, `volume control`, `Tunnel Start` and
+`Tunnel Data`. The controller's own commands are unflagged: `IsAllowed`,
+`Airplay Control`, `Play Control`, `host App control`, `FACTORY_DEFAULT`.
+The flag lets a client send `IsAllowedRequest` without an error, but not
+answer for the controller.
+
+**A network client cannot start a handover.** On 2026-12-20 a port 7777
+client sent one `IsAllowedRequest` (`0x0A`, payload `1`) while the chief A100
+was on AirPlay. `luci_service` answered with an empty frame, op `0x0000` and
+status 3. Nothing reached the controller: the LS9's link log for the whole
+window has no `IsAllowedRequest`, and the controller logged no source switch.
+A new renderer therefore has to use the LS9's own focus service (below).
+
+**The focus service is `libre.sourceswitch` in `mediaserver`.** The
+renderers do not send `IsAllowedRequest` themselves. Libre's
+`mediaserver` hosts a Binder service, `libre.sourceswitch` ("SourceSwitch-Native"),
+that every renderer uses: `airplay_v2`, both Spotify builds, `LibreDmr`,
+`castlucicomm` and `MessageBoxHandler`. The client side is in the LS9's
+`libmedia.so` (`SourceSwitchClient`). Decoded from build 3957:
+
+| Interface | Code | Call |
+|---|---|---|
+| `ISourceSwitch` | 1 | `PlayMySource(listener, sourcetype)`. Returns 1 when the output is granted. `sourcetype` is the Libre source number, e.g. `spotifySingleSpk` passes 4 |
+| | 2 | `DisconnectMySource(listener)` |
+| | 3 | `NotifyPlaybackStopped()` |
+| | 4 | `UpdatePlayerState(listener, state)`, state 0/1/2 as in `Play Status` |
+| | 5, 6 | Two calls taking two integers (`UpdatePlayerState(sourcetype, state)` and `DDMSVolumeChangeFromClient`, order not confirmed) |
+| `ISourceSwitchListener` (implemented by the renderer) | 1 | No argument. Probably "stop, you lost the output" |
+| | 2 | `OnPlayControlEvent(text)`: play, pause, next, previous from the keys or app |
+| | 3 | `OnVolumeChangeEvent(text)` |
+| | 5 | Two strings, not yet named |
+
+Unlike stock Android interfaces, neither interface uses an interface token.
+`onTransact` reads the arguments straight from the Parcel.
+
+`PlayMySource` leads to the `isAllowed` path in `mediaserver`, which sends
+`IsAllowedRequest` to the controller and stops the current source before it
+returns. The renderers play through Android's `AudioTrack` (AudioFlinger in
+`mediaserver`, with `libtinyalsa` below it). `/dev/binder` is world-writable
+on the LS9.
+
+**What this means for a Sendspin player.** A small program on the LS9 would:
+
+1. register as a source with `PlayMySource` and start after it returns 1
+2. stop when listener callback 1 arrives
+3. pass `OnPlayControlEvent` (touch keys, app) and `OnVolumeChangeEvent` on
+   to the Sendspin server
+4. play through `AudioTrack` or `tinyalsa`
+
+It has to link the LS9's own `libbinder`, `libutils` and `libmedia`, which are
+built against glibc 2.27 and LLVM `libc++`. A raw Binder client that skips
+those libraries is the alternative. The `sourcetype` should be a source
+number the controller handles sensibly. Sources 2 and 12 make it send
+`DMR Start`, and sources above 30 change how the previous/next keys are
+routed.
 
 ### Controller firmware update
 
@@ -1217,6 +1327,82 @@ build with the user's own key, refresh it within 90 days, and run it with a
 small PulseAudio or PipeWire sink feeding the firmware's mixer. That
 realistically needs the kexec kernel and a newer glibc sysroot. Keeping the
 stock LS9 keeps official Spotify Connect without either.
+
+### Sendspin on the stock LS9
+
+[Sendspin](https://www.sendspin-audio.com/) is Music Assistant's
+synchronised streaming protocol. The question is whether a native player can
+run next to the stock renderers. Checked on 2026-12-20:
+
+| Item | Finding |
+|---|---|
+| Official armv7 build of `sendspin-cli` 1.0.1 | Does not run on the LS9. It needs glibc 2.38 and `GLIBCXX_3.4.32` and links Avahi, PortAudio, PulseAudio and PipeWire. The LS9 has glibc 2.27, LLVM `libc++` for the framework and kernel 3.8.13 |
+| Custom build | Possible. `sendspin-cpp-cli` can be built ALSA-only (`SENDSPIN_CLI_WITH_PORTAUDIO/PULSE/PIPEWIRE=OFF`), mDNS is optional and `-s host` connects out without it. A fully static musl build avoids the library mismatch. Kernel 3.8 has no `getrandom`, so its crypto needs a `/dev/urandom` fallback |
+| Hardware | Cortex-A7 with NEON, hard-float, about 117 MB free RAM, 32 MB `/tmp`, about 47 MB free on `/lsync` |
+| Audio output | One PCM (`hw:0,0`, 48 kHz S32_LE stereo, one substream). The stock renderers play through `AudioTrack`, and `airplay_v2` keeps the PCM open |
+| Output focus | The `libre.sourceswitch` Binder service ([Source handover](#source-handover)). A network client cannot request it (status 3) |
+| Volume and partner | The controller sets the volume; the LS9's ALSA level is fixed. A Kleernet partner follows automatically because all audio passes through the controller's DSP |
+| Start at boot | `/system` is read-only, so the player must be started after each boot unless a writable boot hook is found |
+
+**Test client for the focus service.** A static ARM program
+([`tools/ssclient`](../tools/ssclient/README.md), about
+240 KB, musl) was built from AOSP's Android 4.0 servicemanager `binder.c`
+(Apache-2.0). It was patched to handle calls that arrive during its own call,
+to send no reply for one-way calls, and to acknowledge reference counts. It
+needs none of the LS9's libraries. On 2026-12-20 it ran from `/tmp` on the
+chief A100:
+
+| Time | What happened |
+|---|---|
+| 0 ms | `ssclient` calls `PlayMySource(listener, 31)`. `mediaserver` logs `isAllowed waiting for host` and sends `IsAllowedRequest` `31` to the controller |
+| +50 ms | The controller answers `IsAllowed` `1` and logs `Switch to source:31`. The LS9 sends `Current Source` `31` |
+| +56 ms | `PlayMySource` returns 1 (granted) |
+| +1.1 s | The controller pushes `volume control` `29`. `mediaserver` passes it on as listener callback 3, `OnVolumeChangeEvent "29"` |
+| 30 s | `DisconnectMySource` clears the focus. The LS9 sends `Current Source` `0` |
+| 31 s | After the process exits, `mediaserver` logs `binderDied` |
+
+A first attempt sent an Android interface token. `mediaserver` then read the
+listener as `nil` and the source as `3014757` (the UTF-16 characters `e.`)
+and granted nothing. Its log, tag `SourceSwitch-Native`, shows each step.
+
+**Audio from our own program, live-confirmed.** With tinyalsa (AOSP 4.0, BSD)
+added, the client opens `hw:0,0` itself once it holds the focus. Use the same
+format as `airplay_v2`: S32_LE, 48 kHz, 2 channels, 1024-frame periods ×4.
+The PCM is free whenever no renderer is active. The first run wrote 3 s of tone
+without errors but was silent. **The controller keeps the amplifier muted until
+the LS9 reports playback.** The client must call `UpdatePlayerState(listener,
+0)` (transaction 4, 0 = playing) after the grant:
+
+| Time | What happened |
+|---|---|
+| 0 ms | `PlayMySource(listener, 31)` granted as before |
+| +90 ms | `UpdatePlayerState(0)`. The LS9 sends `Play Status` `0` to the controller |
+| +0.6–0.9 s | The controller logs `DSPD amp mute:0`, ramps `DSP20E Volume` to 29 (−26.9 dB) and `D83 A100 unmute` |
+| 1.7–5.6 s | 4 s of 440 Hz at −30 dBFS written to `hw:0,0`. **Heard on both speakers**: the Kleernet partner follows |
+| 5.6 s | `UpdatePlayerState(1)`. The LS9 sends `Play Status` `1`, and the controller mutes the radio link |
+| 17.6 s | `DisconnectMySource`. The LS9 sends `Current Source` `0` |
+
+`mediaserver` itself only sends `IsAllowedRequest`, `Current Source` and
+`AUDIO_OUTPUT_FS`. The renderers send `host App control` (`SPEAKER_ACTIVE`)
+and other messages through `luci_service`'s own Binder service,
+`luci_.transport` (`android.os.ILuciTransport`, with an interface token).
+There, transaction 6 is `setPlayerState(int)` and transaction 8 is
+`writeRemoteMessage(msgbox, length, text)`. The test did not need them.
+
+**Callbacks, live-confirmed.** In a 120 s run the client held source 31 as
+"playing" and mirrored every play-control event back with
+`UpdatePlayerState`:
+
+| Event | What happened |
+|---|---|
+| Touch Play/Pause | Controller key code 1, then `Play Control` `PAUSE` to the LS9. Our listener gets callback 2, `OnPlayControlEvent "PAUSE"`. The client sends state 2, the LS9 sends `Play Status` `2`, and the controller mutes the radio link |
+| Touch Play/Pause again | `Play Control` `RESUME`, then `OnPlayControlEvent "RESUME"`. The client sends state 0, the LS9 sends `Play Status` `0`, and the controller unmutes the amplifier and radio link |
+| AirPlay started from a phone | The LS9 sends `IsAllowedRequest` `1` and the controller answers `IsAllowed` `1`. Our listener gets callback 1 (stop) and answers `NotifyPlaybackStopped` (transaction 3). Then come `Current Source` `1` and `Airplay Control` `ALLOW`, `AVAILABLE` (`OPEN_AIRPLAY`). AirPlay plays normally |
+
+So a client on source 31 behaves like a stock renderer: it gets the output,
+unmutes the amplifiers, follows the touch keys and hands over cleanly. A
+Sendspin player can use this client as its focus and output layer. It would add Sendspin's network
+side and feed decoded PCM to `hw:0,0`.
 
 ### Power actions on V44
 
