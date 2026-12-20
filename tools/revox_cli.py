@@ -29,6 +29,7 @@ Examples
     python3 revox_cli.py 192.168.42.163 bin 2 0x5b 1      # binary set
     python3 revox_cli.py 192.168.42.163 readq READ_fwdownload_xml   # 0xD0 query
     python3 revox_cli.py 192.168.42.163 watch             # live push events (7777)
+    python3 revox_cli.py SPEAKER_IP watch-keys            # track key listener (50007)
     python3 revox_cli.py 192.168.42.163 kleernet          # full Kleernet/pairing report
     python3 revox_cli.py 192.168.42.163 kleernet-unpair SAAD11958  # group 3/0x05
     python3 revox_cli.py 192.168.42.163 kleernet-pairmode         # group 3/0x01
@@ -165,9 +166,11 @@ SCAN_BLOCKLIST = {
         0x07,  # sets an internal byte (firmware V44)
         0x0D,  # set unnamed settings flag (firmware V44)
         0x2A,  # set volume
+        0x32,  # play a radio preset (firmware V44)
         0x33,  # wakes the controller (firmware V44)
         0x36,  # set loudness
-        0x3E,  # steps the preset index (firmware V44)
+        0x3E,  # previous track or preset (firmware V44)
+        0x3F,  # next track or preset (firmware V44)
         0x40,  # set device name (firmware V44)
         0x43,  # set aux high-sens
         0x46,  # set OTA_Auto_flag (firmware V44)
@@ -186,7 +189,7 @@ SCAN_BLOCKLIST = {
         0x05,  # UNPAIR by serial
         0x08,  # set B100 gain
         0x0B,  # set B100 cross
-        0x0E,  # set second B100 cross
+        0x0E,  # set B100 phase
         0x0F,  # Check P100 — fire-and-forget action
         0x12,  # set Bass Boost
     },
@@ -293,11 +296,11 @@ def scan(
     )
 
 
-# USB labels both 0x09 and 0x0C as "cross". Their individual roles are unknown.
+# USB labels both 0x09 and 0x0C as "cross". Studioart confirmed 0x0C is phase.
 GROUP3_AUDIO = {
-    0x06: "B100 gain",
-    0x09: "B100 cross",
-    0x0C: "B100 cross",
+    0x06: "B100 gain (raw, 6 = 0 dB)",
+    0x09: "B100 crossover (raw)",
+    0x0C: "B100 phase (%)",
     0x10: "Bass Boost",
 }
 
@@ -1171,6 +1174,35 @@ def _fmt_event(op: int, status: int, payload: bytes) -> str:
     return f"[{label}] status={status}" + (f" {text}" if text else "")
 
 
+def watch_keys(host: str) -> None:
+    """Keep the control socket open to observe speaker-originated key frames."""
+    with socket.create_connection((host, PORT), timeout=4) as s:
+        start = time.monotonic()
+        # A playback read establishes the source. Never send the key IDs as gets.
+        s.sendall(build_frame(2, 0x3C))
+        s.settimeout(None)
+        last = None
+        while frame := read_frame(s):
+            group, cmd, payload = frame
+            if group != 2:
+                continue
+            if cmd == 0x3D:
+                data = _decode(payload)
+                if not isinstance(data, dict):
+                    continue
+                pair = data.get("source"), data.get("state")
+                if pair == last or not all(type(v) is int for v in pair):
+                    continue
+                last = pair
+                message = f"source={pair[0]} state={pair[1]}"
+            elif cmd in (0x3E, 0x3F) and not payload:
+                label = "previous" if cmd == 0x3E else "next"
+                message = f"G2 0x{cmd:02X} {label} key push"
+            else:
+                continue
+            print(f"{time.monotonic() - start:7.3f}s  {message}", flush=True)
+
+
 def watch(host: str) -> None:
     """Subscribe to the push/event channel and print every state change."""
     print("watching push events on port 7777 (Ctrl-C to stop)...")
@@ -1333,6 +1365,11 @@ def main() -> int:
             if n in hits:
                 print(f"  uid {i + 1:>3}  {n}")
         print(f"# {len(hits)} of {len(NV_ITEMS)} names")
+    elif verb == "watch-keys":
+        try:
+            watch_keys(host)
+        except KeyboardInterrupt:
+            pass
     elif verb == "watch":
         watch(host)
     else:

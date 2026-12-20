@@ -98,6 +98,15 @@
       }
     },
     "number": {
+      "b100_cross": {
+        "name": "B100 crossover (raw)"
+      },
+      "b100_gain": {
+        "name": "B100 gain"
+      },
+      "b100_phase": {
+        "name": "B100 phase"
+      },
       "max_volume_limit": {
         "name": "Max volume limit"
       }

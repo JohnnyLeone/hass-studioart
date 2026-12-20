@@ -32,11 +32,14 @@ local device = {
 local multi = {
     [0x01]="Pair mode?", [0x03]="Get partners", [0x04]="Partners",
     [0x05]="Unpair", [0x06]="Get B100 gain", [0x07]="B100 gain",
-    [0x09]="Get B100 cross", [0x0a]="B100 cross",
-    [0x0c]="Get B100 cross", [0x0d]="B100 cross",
+    [0x08]="Set B100 gain", [0x09]="Get B100 crossover", [0x0a]="B100 crossover",
+    [0x0b]="Set B100 crossover",
+    [0x0c]="Get B100 phase", [0x0d]="B100 phase", [0x0e]="Set B100 phase",
     [0x0f]="Check P100", [0x10]="Get Bass Boost", [0x11]="Bass Boost",
+    [0x12]="Set B100 Bass Boost",
     [0x56]="Get Kleernet", [0x57]="Kleernet",
 }
+local audio_max = {[7]=12, [8]=12, [10]=100, [11]=100, [13]=100, [14]=100, [17]=1, [18]=1}
 local events = {
     [0x03]="Subscribe", [0x0a]="Source", [0x2a]="PlayView", [0x2d]="PlayView",
     [0x31]="Position", [0x32]="Source", [0x33]="Play state", [0x40]="Volume",
@@ -47,7 +50,7 @@ local events = {
 local verbs = {
     volume=true, volup=true, voldown=true, play=true, pause=true, source=true,
     maxvolume=true, url=true, loudness=true, bassboost=true, basssboost=true, timerstandby=true,
-    power=true, SETLEFT=true, SETRIGHT=true, SETSTEREO=true,
+    power=true, keyvalue=true, SETLEFT=true, SETRIGHT=true, SETSTEREO=true,
 }
 
 local function ascii_command(frame, tree)
@@ -55,6 +58,11 @@ local function ascii_command(frame, tree)
     local verb = line:match("^cmd (%a+)")
     verb = verbs[verb] and verb or "unknown"
     tree:add(f.verb, verb)
+    local key = line:match("^cmd keyvalue (3[01])\r\n$")
+    if key then
+        tree:add(f.value, frame(#verb+5,2), tonumber(key))
+        return "cmd keyvalue " .. key .. (key == "31" and " (next)" or " (previous)")
+    end
     local boost = line:match("^cmd basss?boost ([01]) ?\r\n$")
     if boost then
         tree:add(f.value, frame(#verb+5,1), tonumber(boost))
@@ -63,9 +71,19 @@ local function ascii_command(frame, tree)
     return "cmd " .. verb
 end
 
-local function control(frame, tree)
+local function control(frame, tree, incoming)
     local group, cmd = frame(2,2):uint(), frame(4,1):uint()
     local name = (group == 2 and device[cmd]) or (group == 3 and multi[cmd])
+    if group == 2 and (cmd == 0x3e or cmd == 0x3f) then
+        local direction = cmd == 0x3e and "Previous" or "Next"
+        if not incoming then
+            name = direction .. " track/preset request"
+        elseif frame:len() == 5 then
+            name = direction .. " key push"
+        end
+    elseif group == 2 and cmd == 0x32 and not incoming then
+        name = "Play radio preset"
+    end
     local summary = string.format("G%d 0x%02X %s", group, cmd, name or "Unknown")
     tree:add(f.group, frame(2,2))
     tree:add(f.cmd, frame(4,1))
@@ -73,13 +91,23 @@ local function control(frame, tree)
     if frame:len() == 6 then
         tree:add(f.value, frame(5,1))
         summary = summary .. "=" .. frame(5,1):uint()
-    elseif group == 3 and cmd == 0x11 and frame:len() > 5 then
-        local boost = frame(5):string():match('"value"%s*:%s*([01])%s*[,}]')
-        if boost then
-            tree:add(f.value, frame(5), tonumber(boost))
-            summary = summary .. "=" .. boost
+    elseif group == 3 and audio_max[cmd] and frame:len() > 5 then
+        local raw = tonumber(frame(5):string():match('"value"%s*:%s*(%d+)%s*[,}]'))
+        if raw and raw <= audio_max[cmd] then
+            tree:add(f.value, frame(5), raw)
+            summary = summary .. "=" .. raw
+            if cmd == 0x07 or cmd == 0x08 then
+                summary = summary .. string.format(" (%d dB)", raw - 6)
+            elseif cmd == 0x0d or cmd == 0x0e then
+                summary = summary .. string.format(" (%g deg)", raw * 1.8)
+            end
         end
     elseif group == 0xff and cmd == 0xff and frame:len() > 5 then
+        local limit = tonumber(frame(5):string():match('"cmd"%s*:%s*"Volume max get:(%d+) OK'))
+        if limit and limit >= 1 and limit <= 100 then
+            tree:add(f.value, frame(5), limit)
+            return "Max volume limit=" .. limit
+        end
         local boost = frame(5):string():match('"cmd"%s*:%s*"BASS_BOOST:([01]) OK')
         if boost then
             tree:add(f.value, frame(5), tonumber(boost))
@@ -179,7 +207,7 @@ function proto.dissector(buf, pinfo, tree)
         elseif ascii then
             summary = ascii_command(frame, node)
         else
-            summary = control(frame, node)
+            summary = control(frame, node, incoming)
         end
         node:append_text("  " .. summary)
         if offset == 0 then

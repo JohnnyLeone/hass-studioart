@@ -11,7 +11,7 @@ docs/PROTOCOL.md for the triplet table):
   * Switch L/R channel        set 0x62 (state = multi-room "LRreverse")
   * Auto power on             set 0x5B (state = device "AutoPowerOn")
 
-Bass boost uses ASCII writes and group 3 readback.
+Bass boost uses a targeted B100 write when paired and ASCII otherwise.
 """
 
 from __future__ import annotations
@@ -153,7 +153,12 @@ class RevoxBassBoostSwitch(RevoxEntity, RestoreEntity, SwitchEntity):
         return self._state
 
     async def _set(self, on: bool) -> None:
-        await self.coordinator.async_command(self.coordinator.client.set_bass_boost(on))
+        st = self.coordinator.data
+        client = self.coordinator.client
+        if st and any(p.get("type") == "B100" for p in st.paired):
+            await self.coordinator.async_command(client.set_b100(st, "boost", int(on)))
+        else:
+            await self.coordinator.async_command(client.set_bass_boost(on))
         self._state = on
         self.async_write_ha_state()
 

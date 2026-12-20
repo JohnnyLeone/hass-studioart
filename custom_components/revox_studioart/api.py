@@ -54,7 +54,8 @@ Port 50007 — control. Carries two protocols simultaneously:
                                      the set UNPAIRS the partner whose serial
                                      is given as bare ASCII, e.g. b"SAAD11958"
      group 3, 0x0F                  sent by the app for "Check P100" (no reply seen)
-     group 3, 0x10 -> 0x11          Bass Boost (JSON value 0/1, set via ASCII)
+     group 3, 0x08 / 0x0E / 0x12   B100 gain, phase and boost (JSON ID + value)
+     group 3, 0x10 -> 0x11          Bass Boost (JSON value 0/1)
      group 3, 0x56 -> 0x57          Kleernet config (JSON: D83Fre/DisAutoAux)
 
 2. ASCII "telnet" control (valid from A100 firmware V41+)::
@@ -92,6 +93,7 @@ import binascii
 import contextlib
 import json
 import logging
+import re
 import struct
 import time
 from collections.abc import Callable
@@ -113,6 +115,13 @@ _CMD_PLAYBACK = (2, 0x3C, 0x3D)
 _CMD_MULTIROOM = (3, 0x03, 0x04)
 _CMD_LOUDNESS = (2, 0x34, 0x35)
 _CMD_BASS_BOOST = (3, 0x10, 0x11)
+# Group 3 command and raw maximum. Direct crossover is absent from Studioart.
+_B100_SETTINGS = {
+    "gain": (0x08, 12),
+    "cross": (0x0B, 100),
+    "phase": (0x0E, 100),
+    "boost": (0x12, 1),
+}
 _CMD_AUX_HIGH_SENS = (2, 0x41, 0x42)
 # Aux-In trigger state is NOT polled directly: it is the inverse of the
 # "DisAutoAux" field in the Kleernet JSON below.
@@ -285,6 +294,7 @@ class RevoxState:
     battery_charging: bool | None = None
     standby: bool | None = None
     volume: int | None = None
+    max_volume: int | None = None
     brightness: int | None = None
     auto_power_on: bool | None = None
     power_on_source: int | None = None
@@ -337,6 +347,14 @@ class RevoxState:
     # The authoritative view is the paired[] array from group 3 / 0x03, which a
     # packet capture confirmed tracks the real bind (and briefly reports
     # channel 0 while a pairing completes). Event 0x67 is DDMS and does not.
+
+    @property
+    def b100(self) -> dict[str, Any] | None:
+        """Return a single addressable subwoofer, regardless of pairing order."""
+        subs = [p for p in self.paired if p.get("type") == "B100"]
+        if len(subs) == 1 and isinstance(subs[0].get("ID"), str) and subs[0]["ID"]:
+            return subs[0]
+        return None
 
     @property
     def primary_partner(self) -> dict[str, Any] | None:
@@ -457,6 +475,7 @@ class RevoxStudioArtClient:
         self._toggle_cache: dict[str, bool | None] = {}
         self._last_toggle_poll = 0.0
         self._diagnostic_due: dict[str, float] = {}
+        self._max_volume: int | None = None
         self._wifi_signal: tuple[int, float] | None = None
         # values that only ever arrive as pushes (0x67 channel status); they
         # must survive polls, which would otherwise reset them to None
@@ -597,6 +616,11 @@ class RevoxStudioArtClient:
                     value = await self._optional_byte(reader, writer, command)
                     self._toggle_cache[key] = bool(value) if value in (0, 1) else None
                 setattr(st, key, self._toggle_cache.get(key))
+            if "maxvolume" in enabled:
+                if now >= self._diagnostic_due.get("maxvolume", 0):
+                    self._diagnostic_due["maxvolume"] = now + _DIAGNOSTIC_INTERVAL
+                    self._max_volume = await self._read_max_volume(reader, writer)
+                st.max_volume = self._max_volume
 
         # The existing event listener receives the reply asynchronously.
         event = self._event_writer
@@ -609,6 +633,30 @@ class RevoxStudioArtClient:
                 await event.drain()
         if self._wifi_signal and now - self._wifi_signal[1] < 2 * _DIAGNOSTIC_INTERVAL:
             st.wifi_signal_dbm = self._wifi_signal[0]
+
+    async def _read_max_volume(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> int | None:
+        """V44 returns an ASCII query result inside a binary console frame."""
+        try:
+            async with asyncio.timeout(1.0):
+                writer.write(b"cmd maxvolume\r\n")
+                await writer.drain()
+                while True:
+                    group, cmd, payload = await self._read_frame(reader)
+                    if (group, cmd) != (0xFF, 0xFF):
+                        continue
+                    reply = _decode_json(payload)
+                    message = reply.get("cmd") if isinstance(reply, dict) else None
+                    if isinstance(message, str) and (
+                        match := re.fullmatch(
+                            r"Volume max get:([0-9]{1,3}) OK", message.strip()
+                        )
+                    ):
+                        value = int(match[1])
+                        return value if 1 <= value <= 100 else None
+        except (OSError, RevoxError, asyncio.IncompleteReadError):
+            return None
 
     async def _maybe_poll_toggles(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -678,6 +726,8 @@ class RevoxStudioArtClient:
         st.lr_reverse = _as_bool(multi.get("LRreverse"))
         st.multiroom_state = multi.get("state")
         st.paired = multi.get("paired", []) or []
+        if (sub := st.b100) and sub.get("boost") in (0, 1):
+            st.bass_boost = bool(sub["boost"])
         st.kleernet_band = kleer.get("D83Fre")
         st.dis_auto_aux = _as_bool(kleer.get("DisAutoAux"))
         if timer.get("timersty") == 0:
@@ -813,6 +863,7 @@ class RevoxStudioArtClient:
 
     async def set_max_volume(self, limit: int) -> None:
         await self.async_send_cmd(f"maxvolume {max(1, min(100, int(limit)))}")
+        self._diagnostic_due.pop("maxvolume", None)
 
     async def select_source(self, ascii_cmd: str) -> None:
         await self.async_send_cmd(ascii_cmd)
@@ -863,6 +914,23 @@ class RevoxStudioArtClient:
 
     async def power_off(self) -> None:
         await self.async_send_cmd("power")
+
+    async def set_b100(self, state: RevoxState, setting: str, value: int) -> None:
+        """Send a B100 setting using the same compact JSON as Studioart."""
+        sub = state.b100
+        if not sub or setting not in _B100_SETTINGS:
+            raise RevoxError("No unique B100 or unsupported setting")
+        if setting == "cross" and not state.has_v44_controller:
+            raise RevoxError("Direct crossover requires the verified V44 controller")
+        command, maximum = _B100_SETTINGS[setting]
+        if type(value) is not int or not 0 <= value <= maximum:
+            raise RevoxError("Invalid B100 setting value")
+        payload = json.dumps(
+            {"ID": sub["ID"], "value": value}, separators=(",", ":")
+        ).encode()
+        await self._oneshot(_build_frame(3, command, payload), read_ack_frame=True)
+        if setting == "boost":
+            self._toggle_cache.pop("bass_boost", None)
 
     async def set_bass_boost(self, on: bool) -> None:
         # A100 V44 accepts two s characters. The TCP sheet prints three.
@@ -1111,6 +1179,8 @@ class RevoxStudioArtClient:
             return
         if op == _EV_MIRROR:
             # A request only invalidates the cache. Confirm with a fresh read.
+            if payload.strip().startswith(b"cmd maxvolume "):
+                self._diagnostic_due.pop("maxvolume", None)
             if payload.startswith(b"cmd bassboost ") or payload[2:5] == b"\x00\x03\x12":
                 self._toggle_cache.pop("bass_boost", None)
             for key, (group, _, reply) in _DIAGNOSTIC_FLAGS.items():
@@ -1201,6 +1271,8 @@ class RevoxStudioArtClient:
         if op == _EV_BT_EVENT and payload:
             return {"_activity": True}
         if op == _EV_MIRROR and payload.startswith(b"cmd "):
+            if payload.strip() == b"cmd maxvolume":
+                return {}
             return {"_activity": True}
         if op == _EV_MIRROR and len(payload) >= 2:
             # payload is a complete binary control frame: [len][group][cmd][data]
@@ -1284,6 +1356,10 @@ def merge_state(state: RevoxState, partial: dict[str, Any]) -> RevoxState:
         for k, v in partial.items()
         if not k.startswith("_") and getattr(state, k) != v
     }
+    # LUCI reports 17 even during cmd url playback. Keep the controller's 31
+    # until the confirming playback poll distinguishes a URL from a preset.
+    if state.source == 31 and fields.get("source") == 17:
+        del fields["source"]
     if not fields:
         return state
     return replace(state, **fields)

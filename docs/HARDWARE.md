@@ -16,6 +16,7 @@ gives us a way to test an implementation against Home Assistant now.
 | Controller status, update path and LUCI host messages | Separate Atmel controller is the working model for the port 50007 controls. | Exact MCU, board revision and audio wiring are unconfirmed. |
 | Decompiled controller image (V44) | SAMD21-class peripherals and pins: LS9 link on SERCOM4 (PB12/PB13), service console on SERCOM5 (PA24/PA25), battery ADC on PA10, three bit-banged I²C buses (DSP, Kleernet, panel), MBR3 touch chip and IS31FL3218-class LED driver on the panel bus. See the [pin map](#controller-firmware-image). | Static. Chip markings and the leftover pins need the board. |
 | Live captures on an A100 V44 pair | Touch panel, swipe gestures, power actions, source handover and a third-party player taking the audio output all confirmed. See [touch keys](#controller-firmware-image) and [source handover](#source-handover). | One speaker pair, one firmware version. |
+| A100 V44 pair with B100 V15/3 | [Gain, phase and Bass Boost](#paired-b100-controls) verified with Studioart, TCP and service USB. Bass Boost selects crossover code 14 or 70. | No acoustic measurement of crossover frequency. |
 | Decompiled `luci_service` UART code | LS9 and controller exchange LUCI frames with remote ID `0xAAAA` and CRC-16/XMODEM. See [the link section](#ls9-to-controller-link). | Physical pins are unmeasured. |
 | LS9 root shell, `/proc` and `/sys` | Controller link is UART0 (`/dev/ttyS0`, 16550A, 115200 baud). WM8904 codec, PMIC and crypto chip on I²C. Playback is 48 kHz, 32-bit stereo. See [the LS9 inventory](#ls9-module-inventory). | Says nothing about the controller board. |
 | Service USB log during unknown group 2 reads | The controller logs each forwarded request as `ID:02xx` and unhandled ones as `tunnel: default`. | The log is diagnostic text, not the link itself. |
@@ -229,8 +230,8 @@ Multiple clients can receive the same reply.
 No Bass Boost transition produced a DSP20E mute, tone, gain or Loudness
 message. Group 3 reads `0x06`, `0x09` and `0x0C` logged `D83 B100 gain`,
 `D83 B100 cross` and `D83 B100 cross` respectively. Their values stayed at
-6, 0 and 0 during the first successful cycle. The two cross fields remain
-unresolved. We have verified the stored flag and its readback.
+6, 0 and 0 during the first successful cycle. A later test with a paired
+B100 identified the two fields as crossover and phase.
 
 Across all six successful writes, the controller logged only
 `FlashA bass_boost` and `BASS_BOOST`. Loudness changes, by contrast, mute
@@ -285,6 +286,48 @@ digital silence. The tool marks those rows instead of averaging them.
 **`cmd url` on A100 V44** plays an MP3 over plain HTTP. The speaker sends
 `HEAD`, then `GET`, and the playback read reports source `31` with
 `state` 1 while it plays.
+
+### Paired B100 controls
+
+On 2026-12-20 the chief A100 V44 reported both its second A100 and a
+B100 V15/3 in `paired[]`. Studioart exposed Gain, Phase and Bass Boost
+on the B100 gear page. Changing each control separately during AirPlay
+playback identified the two USB messages both called `D83 B100 cross`.
+The [wire capture](PROTOCOL.md#paired-b100-settings) distinguishes the
+crossover code from phase. The original settings were restored.
+
+| Studioart | Group 3 set | Controller RAM | Kleernet type 1 subcommand |
+|---|---|---|---|
+| Gain | `0x08` | `0x20001B79` | `0x08` |
+| Phase | `0x0E` | `0x20001B78` | `0x06` |
+| Bass Boost | `0x12` | flag `0x20001749`, crossover `0x20001B77` | `0x05` |
+| Direct crossover (outside Studioart) | `0x0B` | `0x20001B77` | `0x05` |
+
+**Why pairing matters.** The V44 ASCII handler at `0x208A2` and binary
+handler at `0x22AF2` both call the flag setter `0x39344`. The earlier
+analysis missed an indirect read. In the B100 path at `0x2B13A`, the
+controller checks the byte at `0x20001B74` and calls `0x3D8A8` to read
+the flag at `0x20001324 + 0x425`. When the mode changes, `0x2B22C`–`0x2B240`
+selects 70 for mode 1 and 14 otherwise, stores the crossover and calls
+`0x31DD0` with subcommand 5. The builders at `0x31E68`, `0x31E8C` and
+`0x31EB2` copy nine ID bytes followed by crossover, phase or gain respectively.
+The radio layout is firmware-derived. USB logged the cross and mute messages.
+
+Both paired status and an independent crossover read showed **14 → 70 → 14**
+when toggling Bass Boost on and off. These are raw codes. The manual's
+52 Hz and 120 Hz are nominal frequencies. The [B100 manual, p. 4](https://support-revox.de/download/167/studioart-b100-english/843/en-studioart-b100_v1-4-2.pdf#page=4)
+specifies 40–200 Hz for the **line input** knob. It has no function in
+wireless mode. The relationship between intermediate radio codes and
+measured cutoff frequencies remains unknown.
+
+**Direct crossover (live, 2026-12-20).** The [TCP test](PROTOCOL.md#direct-b100-crossover)
+set 15, then 42, then restored 14 with Bass Boost off throughout. Each
+write logged `ID:030b` and `D83 B100 cross` over USB. V44 parses the
+JSON value at `0x22D94` and stores it at `0x20001B77` if it is in 0–100.
+At `0x22DA2` it builds reply `0x030A` and then calls `0x31DD0` with
+subcommand 5. Even a rejected value takes the reply path, so check the
+returned value. This changes the B100 crossover code. The test did not
+establish a corresponding change to the A100's own high-pass filter.
 
 ## LS9 module inventory
 
@@ -550,7 +593,7 @@ wire.
 | `0x70` | `Tunnel Data` | push | Passes the payload to the port 50007 handler at `0x2262C` |
 | `0x2A` | `RemoteUI` | push | Parses the BrowseView/PlayView JSON |
 | `0x31` | `Current Time` | push | Marks the LS9 as playing and queues job `0x0B` |
-| `0x32` | `Current Source` | push | Stores the LS9 source number |
+| `0x32` | `Current Source` | push | Stores the LS9 source number at `0x20000032` (handler `0x23E8E`). This can differ from the controller's playback source |
 | `0x33` | `Play Status` | push | Stores the first character. On `0`, which means playing, it makes the network the current source unless Analog IN (source 25) is selected |
 | `0x36` | `is play status value` | push | `success` or failure of the last play request |
 | `0x40` | `volume control` | push | Sets the speaker volume (clamped to 100) and saves it, unless muted or locked. **AirPlay and Cast volume reaches the amplifier this way** |
@@ -824,14 +867,10 @@ Findings for the Atmel image:
 - **Likely part.** A 32 KB RAM top, flash starting at `0x0` and a settings
   page near 256 KB fit a SAM D21-class part with 256 KB flash and 32 KB RAM.
   That is an inference. Read the chip marking to confirm.
-- **Bass Boost is storage only.** `bassboost` calls a setter that saves the
-  flag to the settings page and logs `FlashA bass_boost`. The flag's RAM byte
-  `0x20001749` is read in only three places: the ASCII reply, the group 3
-  `0x11` JSON and the multi-room JSON for the app. The boot loader also resets
-  an invalid stored value to 1. **No code path sends it to the DSP or over
-  the Kleernet radio.** An A100 pair without a B100 therefore cannot change
-  sound with Bass Boost, which matches the in-room measurement. A pointer
-  access through the settings structure could still escape this search.
+- **Bass Boost depends on a paired subwoofer.** The controller stores the
+  flag and logs `FlashA bass_boost`. With a [paired B100](#paired-b100-controls)
+  the controller also changes the subwoofer crossover over Kleernet.
+  The A100-only measurements above still apply to that configuration.
 - **Multi-room JSON.** The builder for group 3 `0x03` also sends `SETSTEREO`
   to the LS9, which confirms the traffic finding in code.
 - **Several hardware options.** Log prefixes `DSP20E`, `DSP21E`, `DSPA`,
@@ -996,14 +1035,29 @@ these codes a meaning:
 
 All other codes do nothing.
 
-**Previous and next depend on the source.** In one controller state, not
-yet identified (flag helper `0x3D600`), the key goes to a routine at
-`0x39BE8` instead. Otherwise, when the controller's current source is 2 or
-above 30 (31 is a `cmd url` stream), the controller pushes group 2 `0x3E`
-(previous) or `0x3F` (next) through the tunnel to network clients, so the
-client that started the stream can skip. Otherwise it sends LUCI
-`Play Control` `PREV` or `NEXT` to the LS9. **No other key press is sent to
-the network.** Clients only see its effect, such as a volume change.
+**Previous and next depend on the source (V44 firmware).** The handlers
+at `0x27874` (previous) and `0x278D0` (next) use the current source byte
+at `0x20001355`, read by `0x3DB48`.
+
+| Controller source | Swipe across Play/Pause |
+|---|---|
+| 17 in the controller's source byte | Cycle the radio preset index backwards or forwards, wrapping between 0 and 4 |
+| 2 (DLNA) or above 30 (includes URL streams on 31) | Send an empty group 2 frame through LUCI `Tunnel Data` to the LS9 |
+| 25 (Analog IN) or 30 | Return without sending a play command |
+| Other sources | Queue LUCI `Play Control` `PREV` or `NEXT` |
+
+`0x3D600` tests for source 17. Both track and preset swipes then call
+`0x39BE8` with `0xFF` (decrement) or `0xFE` (increment). It updates the
+adjacent byte at `0x20001356`. The group 2 `0x32` handler at `0x22C04`
+logs `tunnel_PLAY_Radio_ID`, sets that same index and selects source 17.
+The playback ID for an actual saved preset still needs confirmation.
+
+For the tunnel path, `0x278A4` and `0x278FE` call the frame builder
+`0x3A494` with length zero and IDs `0x023E` and `0x023F`. The
+port 50007 frames are `00 03 00 02 3E` and `00 03 00 02 3F`.
+In the reverse direction
+these IDs are **actions**. The handlers at `0x22C9A` and `0x22C5E` can
+step the preset or inject key 30 or 31. See the [listener](PROTOCOL.md#watching-track-keys).
 
 **Injected keys act like touches (live, 2026-12-20).** `cmd keyvalue N` puts
 code N into the same slot the touch scanner fills. With Spotify playing,
@@ -1012,6 +1066,21 @@ controller sent LUCI `Play Control` `NEXT` and Spotify skipped. `keyvalue 30`
 did the same with `previous song` and `PREV`. One injected key gives exactly
 one key event. The Home Assistant integration uses this for the media
 player's next/previous buttons.
+
+**URL playback (live, 2026-12-20, V44 / LS9 V3957).** During a silent
+MP3 started with `cmd url`, injected keys 31 and 30 produced the same
+USB logs as on Spotify. Each key sent one empty frame to each persistent
+port 50007 connection, including an independent listener. The clip kept
+playing. See [capture details](PROTOCOL.md#watching-track-keys).
+
+The LS9 and controller use different source IDs here. On the transition
+from AirPlay, USB logged `Switch to source:17` and LUCI `0x0A` and `0x32`
+reported 17. On both runs, PlayView also reported 17 while the group 2
+`0x3D` playback reply reported 31. A LUCI source of 17 alone cannot
+identify preset playback. The ASCII handlers explain the distinction.
+`cmd url` writes 31 at `0x205D4` and `cmd source preset` writes 17 at
+`0x202BA`, both to `0x20001355`. The LUCI `Current Source` handler stores
+its value separately at `0x20000032`.
 
 **Sensor layout (live, 2026-12-20).** The panel has four round keys. The
 Play/Pause and music keys each have a swipe pad on either side. The preset numbers
@@ -1104,7 +1173,7 @@ with the sender's 9-byte ID (serial number). Builders: `0x301B0` (type 2),
 | 2 | `0x0D` | `D83 A100 standby` | Standby |
 | 1 | `0x01` | `D83 B100 get all info` | Request the B100's info |
 | 1 | `0x02` | `D83 B100 clear coco` | As above |
-| 1 | `0x05`, `0x06` | `D83 B100 cross` | Crossover settings |
+| 1 | `0x05`, `0x06` | `D83 B100 cross` | Crossover and phase respectively |
 | 1 | `0x07` | `D83 B100 name:%s` | Name |
 | 1 | `0x08` | `D83 B100 gain` | Gain |
 
@@ -1606,15 +1675,15 @@ the network and wakes on `0x33`. That matches the firmware path: power action
    on battery power, on Analog IN, and with the partner A100 as the target.
    On battery, the controller can enter deep sleep after 10 s idle (see
    battery management under [controller firmware image](#controller-firmware-image)).
-5. **Next/previous in other sources.** Verified with Spotify. Try AirPlay,
-   Bluetooth and Cast. In a `cmd url` stream (source 31) the swipe should push
-   group 2 `0x3F`/`0x3E` to network clients. Confirm that on the wire before
-   Home Assistant turns it into events.
+5. **Next/previous in other sources.** Verified with injected keys on Spotify
+   and URL streams. Try physical swipes with [watch-keys](PROTOCOL.md#watching-track-keys)
+   during DLNA playback and compare a saved radio preset with a URL stream.
+   AirPlay, Bluetooth and Cast still need playback tests.
 6. **DSP20E channel test.** Compare a left-only and a right-only test signal
    at low volume before and after the L/R switch. Keep the Wi-Fi multi-room
    setting constant during this test.
-7. **Group 3 app replies.** The app recognises group 3 replies `0x2F`–`0x64`
-   that the A100 never sends. A B100 or S100 is needed to map them.
+7. **Group 3 app replies.** The B100 settings page used group 3 commands
+   below `0x13`. Check the unmapped higher reply IDs with an S100.
 8. **Native Sendspin player.** The focus and output layer works
    ([`tools/ssclient`](../tools/ssclient/README.md)). Next: add Sendspin's
    network side (static ALSA-only build, `/dev/urandom` instead of

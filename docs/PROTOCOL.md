@@ -41,7 +41,8 @@ UTF-8 JSON object.
 | 2 | `0x37` | `0x38` | — | **Device status** | JSON: `SSID, MAC, RSSI, IP, SN, LS9, Kleernet, Controler, Name, Battery, STBY, volume, Brightness, UpdateMode, UpdateState, mcuType, AutoPowerOn, PowerOnSrc, netstate`. `RSSI` is a quality code, higher = worse: `1` = Very good (−44 dBm or better), `2` = Good (−45 to −64), `3` = Bad (−65 to −79), `4` = Very bad (−80 or worse). Codes 2–4 seen on devices; thresholds from the [controller firmware](HARDWARE.md#what-the-controller-does-with-ls9-messages) |
 | 2 | — | — | `0x33` | **Wake controller** | Empty payload seen on app connect, no reply. V44 firmware calls the wake routine. LUCI event `0x33` separately reports play state. |
 | 2 | `0x3C` | `0x3D` | — | **Playback** | JSON: `{"source":4,"state":1,"volume":22,"url":"","title":"…","albumUrl":"https://…"}` — `state`: `0` = stopped, `1` = playing (paused also reports `0`; "paused" only exists in the event pushes). `title`/`albumUrl` are present while a track is loaded |
-| 2 | — | `0x3E` / `0x3F` | — | Previous / next key (push) | Firmware-derived. The key is a sideways swipe across Play/Pause (live-verified); the push itself is not yet seen on the wire. The controller pushes these when a previous/next touch arrives while its source is 2 or above 30, such as a `cmd url` stream. See the [hardware notes](HARDWARE.md#controller-firmware-image) |
+| 2 | — | — | `0x32` | Play radio preset | V44 firmware reads a slot byte (0–4) and selects controller source 17 |
+| 2 | — | `0x3E` / `0x3F` | `0x3E` / `0x3F` | Previous / next | Empty push verified on a URL stream (31). V44 also routes source 2 and other sources above 30 here. Client-to-speaker actions are firmware-derived. See [Watching track keys](#watching-track-keys) |
 | 2 | `0x41` | `0x42` | `0x43` | **Aux-In high sensitivity** ✓ | `0/1` — verified on a live speaker |
 | 2 | `0x44` | `0x45` | `0x46`* | **Automatic firmware updates** | V44 read returned one byte `0`. The integration only reads the preference. |
 | 2 | `0x47` | `0x48` | `0x49`* | **Multi-room mode** | V44 read returned one byte `0`. The firmware logs it as `Mutiroom_Mode` and stores it in flash. |
@@ -55,10 +56,10 @@ UTF-8 JSON object.
 | 2 | — | `0x9D` | `0x9E` | **Disable auto aux** ✓ | `1` = Aux-In trigger **off** (inverted!) — verified on a live speaker; state = `DisAutoAux` in the Kleernet JSON |
 | 3 | `0x01` | — | — | **Enter Kleernet pairing mode** (probable) | empty payload, never answers. Sent by the app after an unpair; the partner reappeared ~11 s later with no further network traffic |
 | 3 | `0x03` | `0x04` | `0x05` | **Multi-room state / UNPAIR a speaker** ✓ | get returns JSON `{"state":2,"LRreverse":0,"paired":[{"type":"A100","name":"…","ID":"…","volume":48,"channel":1,"battery":255}]}`. The **set `0x05` UNPAIRS** the partner whose **serial number** is given as bare ASCII (e.g. `SAAD11958`) — packet-capture verified, `paired[]` empties ~4 s later. It does *not* pair. A partner's `volume` follows the chief's volume (it lags by one poll during a ramp) |
-| 3 | `0x06` | `0x07` | `0x08`* | B100 gain | USB label `D83 B100 gain`, JSON value `6`. Units unknown |
-| 3 | `0x09` | `0x0A` | `0x0B`* | B100 cross | USB label `D83 B100 cross`, JSON value `0` |
-| 3 | `0x0C` | `0x0D` | `0x0E`* | B100 cross | Same USB label and value as `0x09`. Individual roles unknown |
-| 3 | `0x10` | `0x11` | ASCII | **Bass Boost** ✓ | `{"value":1,"ID":""}` when on, `value` is 0 when off. Use `cmd bassboost 0` or `cmd bassboost 1` |
+| 3 | `0x06` | `0x07` | `0x08` | **B100 gain** ✓ | Raw 0–12 maps to −6 to +6 dB |
+| 3 | `0x09` | `0x0A` | `0x0B` | **B100 crossover** ✓ | Raw 0–100. Direct writes verified at 15, 42 and 14. Toggling Bass Boost selects 14 or 70 |
+| 3 | `0x0C` | `0x0D` | `0x0E` | **B100 phase** ✓ | Raw 0–100 maps to 0–180°. USB calls this `D83 B100 cross` |
+| 3 | `0x10` | `0x11` | `0x12` | **Bass Boost** ✓ | Paired B100 uses JSON with ID and value 0 or 1. Without a B100 the integration uses `cmd bassboost 0` or `cmd bassboost 1` |
 | 3 | `0x56` | `0x57` | — | **Kleernet config** | JSON: `{"D83Fre":0,"DisAutoAux":0}` — `D83Fre` = wireless band, `DisAutoAux` = inverted Aux-In trigger. NB: same cmd numbers as the *group 2* power-on-source triplet — the group disambiguates |
 | 3 | `0x0F` | — | — | **Check P100** ✓ | fire-and-forget probe for a *wired* P100 partner speaker (independent of Kleernet pairing); confirmed to send no reply. The controller senses the wired P100 on pin PA09 with the amplifier enabled ([hardware notes](HARDWARE.md#controller-firmware-image)) |
 
@@ -78,13 +79,13 @@ observations are marked separately in the table above.
 | `0x020B` / `0x020C` / `0x020D` | Get / reply / set an unnamed flag at user-settings offset `0x11`, saved to flash, factory default 1 |
 | `0x022D`, `0x022F`, `0x0230`, `0x0232` | Preset handling, logged around the radio presets |
 | `0x0233` | Wake the controller (`Wakeup from …`) and set a `touch ext` flag. This is the `0x33` the app sends on connect. |
-| `0x023E` | Wake, then step the preset index back (cycles 0–4) |
+| `0x023E`, `0x023F` | Client actions for previous and next. On controller source 17 these step the preset index (cycles 0–4). |
 | `0x0240` | **Set the device name**: the string payload is stored and passed to the LS9 as `WRITE_BT_DeviceName,<name>` |
 | `0x0244` / `0x0245` / `0x0246` | Get / reply / set **`OTA_Auto_flag`**, automatic firmware updates, saved to flash |
 | `0x024D` | Power action: `0` standby routine, `1` a separate power function, `2` restart |
 | `0x0252` / `0x0251` | Update check. `0x52` can enter the same update path as `cmd update`, and `0x51` reports two update-state flags. **Do not send.** |
 | `0x0305` | Unpair by serial, as documented above |
-| `0x0308`, `0x030B`, `0x030E` | Set B100 gain (0–12), cross (0–100) and the second cross field (0–100). Each answers with the matching group 3 reply. |
+| `0x0308`, `0x030B`, `0x030E` | Set B100 gain (0–12), crossover (0–100) and phase (0–100). Each answers with the matching group 3 reply. |
 | `0x0312` | Set Bass Boost (the binary twin of `cmd bassboost`) |
 
 The [11 extra audio reads](HARDWARE.md#what-the-app-can-send-and-what-the-a100-answers)
@@ -178,6 +179,13 @@ command `0xFF` console frame unless the row says otherwise.
 | `batpin N` | **never send** | Drives the battery charge-control pin: N ≥ 1 sets it, 0 floats it (`battery pin float`) |
 | `setwlan`, `telnet`, `D83master`, `D83slave`, `dect_speaker` | action | Network or Kleernet role changes. Not tested |
 
+**Max volume limit on A100 V44.** Sending `cmd maxvolume\r\n` returned
+`{"cmd":"Volume max get:100 OK\r\n"}` in a group `0x00FF`, command `0xFF`
+frame. A second open port 50007 connection received the same reply.
+The integration checks the message text because other console replies
+share this ID. It ignores the LUCI `0x70` mirror of the read and refreshes
+the cached limit after a mirrored write.
+
 `bassboost` and `auxhs` sent **without** an argument do not read the state.
 They parse the missing value as 0 and switch the feature **off**. Read Bass
 Boost with group 3 `0x10` instead.
@@ -189,6 +197,53 @@ change in our [USB and TCP test](HARDWARE.md#bass-boost-over-tcp).
 On success the speaker sends a group `0x00FF`, command `0xFF` console
 frame such as `{"cmd":"BASS_BOOST:1 OK\r\n"}`. Port 7777 also mirrors the
 ASCII request via `0x70`. Read group 3 `0x10` to confirm the current state.
+
+### Paired B100 settings
+
+On 2026-12-20, Studioart controlled a B100 V15/3 through an A100 V44
+with another A100 also paired. Look up the one `type: "B100"` entry in
+group 3 `0x04` by type, regardless of its position in `paired[]`. Its
+fields included `ID`, `version`, `channel: 3`, `state: 1`, `gain: 6`,
+`cross: 14`, `phase: 0` and `boost: 0`. The separate `volume` field stayed
+at 0. Opening its settings page triggered a Bass Boost read.
+
+Studioart sends compact JSON such as `{"ID":"TESTSUB01","value":25}`
+to port 50007. The reply contains the value and the same ID. The table
+uses local capture frame numbers. The ID in this example is synthetic.
+
+| Control | Set → reply frames | Raw values | App values |
+|---|---|---|---|
+| Gain | 378 → 382, 402 → 409, 432 → 438 | 4, 5, 6 | −2, −1, 0 dB |
+| Phase | 516 → 520, 538 → 546 | 25, 0 | 45°, 0° |
+| Bass Boost | 602 → 608, 618 → 626 | 1, 0 | On, off |
+
+A second cycle at frames 1007 and 1167 confirmed the crossover change in
+both `paired[]` (1036, 1192) and `0x0A` replies (1057, 1211). The app sent
+no `0x0B` command. The [controller](HARDWARE.md#paired-b100-controls)
+derives the crossover code from the boost state. Port 7777 mirrors the
+settings requests via `0x70`. Confirm changes by refreshing paired status.
+
+### Direct B100 crossover
+
+On 2026-12-20 an A100 V44 with a B100 V15/3 and a second A100 accepted
+group 3 `0x0B` independently of Bass Boost. Send the paired B100's ID
+with an integer `value`, for example `{"ID":"TESTSUB01","value":42}`
+(synthetic ID). Keep the original value for restoration. The reply
+`0x0A` includes the ID and value. Verify via a fresh `0x09` read and
+the B100's `cross` in the `0x04` paired status.
+
+| Code | Write | LUCI mirror | First reply | Paired status | Later read |
+|---|---|---|---|---|---|
+| 15 | 94 | 96 | 100 | 117 | 193 |
+| 42 | 203 | 205 | 207 | 223 | 347 |
+| 14 (restore) | 357 | 359 | 363 | 380 | 444 |
+
+These are frame numbers in the separate direct crossover capture. The
+speaker fanned out replies to multiple connections. Code 42 held for
+over 13 seconds across fresh connections. Gain remained 6, phase 0 and
+boost 0. AirPlay stayed active at volume 50. Persistence across a power
+cycle and the [acoustic response](HARDWARE.md#paired-b100-controls) remain
+untested. Changing Bass Boost can overwrite the crossover code.
 
 ## Port 7777 — event/push channel
 
@@ -522,8 +577,9 @@ group 3 replies silent on the A100. They probably belong to the S100 and
 B100. The app's method names (`sendBass`, `sendTreble`, `sendCenterGain`,
 `sendTvBoost`, `sendHDMI1Boost`, `sendWidenEffect`, `sendXStereo`,
 `sendAllGainA100`, `sendAllDistA100`, `sendAllSubGain`, `sendD83Phase`, …)
-suggest what they are. Matching names to numbers needs an S100 or B100
-capture, or a Dart snapshot decompiler. The app does not handle group 3
+suggest what they are. The paired B100 settings page used the lower IDs
+documented above. The higher IDs still need an S100 capture or a Dart
+snapshot decompiler. The app does not handle group 3
 `0x0A`, although the A100 answers get `0x09`.
 
 ## Discovery
@@ -571,7 +627,9 @@ is distinct from `0x52`, which can initiate an update and is never polled.
 | `switch` Loudness | binary get `0x34` / set `0x36` | **Verified on a live speaker** |
 | `switch` Switch L/R channel | binary set `0x62`, state = `LRreverse` | **Confirmed on the wire** |
 | `switch` Auto power on | binary set `0x5B` | **Confirmed on the wire** |
-| `switch` Bass boost | ASCII `cmd bassboost 0/1`, group 3 get `0x10` | **Verified on a live A100** |
+| `switch` Bass boost | B100 group 3 `0x12` or ASCII `cmd bassboost 0/1` without a subwoofer | Verified on A100 V44 with and without a B100 |
+| `number` B100 gain / phase | Group 3 `0x08` / `0x0E`, read from `paired[]` | Studioart capture and controller readback |
+| `number` B100 crossover (raw) | Group 3 `0x0B`, read from `paired[].cross` | Opt-in on V44. Direct TCP and USB verification |
 | `select` Multi-room speaker setting | `SETSTEREO/SETLEFT/SETRIGHT` via event channel | **Confirmed on the wire**, state pushed back |
 | `select` Power-on source | binary set `0x58`, state = `PowerOnSrc` | **Verified on a live speaker** (all indices) |
 | `select` Kleernet wireless band | binary set `0x9B`, state = Kleernet `D83Fre` | **Verified on a live speaker** |
@@ -580,7 +638,7 @@ is distinct from `0x52`, which can initiate an update and is never polled.
 | `button` Restart | binary `0x4D` value `2` | **Confirmed on the wire** |
 | `button` Check P100 | binary group 3 / `0x0F` | **Confirmed on the wire** |
 | `sensor` Paired speaker (+ battery) | multi-room JSON `paired[]` | **Confirmed on the wire** |
-| `number` Max volume limit | ASCII `cmd maxvolume N` | Documented (optimistic, not reported back) |
+| `number` Max volume limit | Read with `cmd maxvolume`, set with `cmd maxvolume N` | Read verified on A100 V44. Falls back to the last known value if unavailable |
 | `sensor` Battery, Wi-Fi, IP, brightness | binary status reads | **Confirmed on the wire** |
 | `binary_sensor` Battery charging (chief + paired) | battery byte `254` in status reads | **Verified on a live speaker** |
 
@@ -623,6 +681,35 @@ python3 tools/revox_cli.py 192.168.42.163 bin 2 0x36 1
 `watch` is the best tool for mapping the remaining unknowns: it decodes the
 mirror pushes, so flip things in the StudioART app and read off the
 `group/cmd/value` that each UI element sends.
+
+### Watching track keys
+
+Run `python3 tools/revox_cli.py <speaker-ip> watch-keys` while a URL stream
+is playing. It reads playback once (`0x3C`), then listens on that port 50007
+connection. It prints source and state changes seen in playback replies
+and empty group 2 key pushes. Swipe right across Play/Pause for next
+and left for previous. Stop with Ctrl-C.
+
+On an A100 V44 playing a silent MP3 via `cmd url`, USB confirmed both
+injected keys. The following frames arrived **from** the speaker on
+2026-12-20. The frame numbers refer to the local URL replay capture.
+
+| Key | Request frame | USB | Port 50007 bytes | Response frames |
+|---|---|---|---|---|
+| Next | 245, `cmd keyvalue 31` | `next song` | `00 03 00 02 3F` | 266, 268, 269 |
+| Previous | 345, `cmd keyvalue 30` | `previous song` | `00 03 00 02 3E` | 363–366 |
+
+Each long-lived socket (poller, independent listener and URL sender)
+received one copy per key. A short-lived command socket also received
+Previous. The previous frame followed a console reply in the same TCP
+segment. Parse every frame on **one** persistent socket to avoid duplicates.
+Port 7777 mirrored the ASCII requests (247, 347). It carried no key pushes.
+Never probe these IDs as reads, since sending them to the speaker can
+change the track or preset.
+
+Use the group 2 `0x3D` playback source to identify a URL stream. In this
+test it was 31 while LUCI PlayView reported 17. See the [V44 source
+handling](HARDWARE.md#controller-firmware-image).
 
 ## Resolved from firmware (verify on hardware before relying on them)
 
@@ -696,10 +783,10 @@ a sparse namespace — everything above `0x58` is silent. The full map:
 |---|---|
 | `0x03` / `0x04` / `0x05` | multi-room state, **unpair by serial** |
 | `0x06` / `0x07` / `0x08` | B100 gain, read `6` |
-| `0x09` / `0x0A` / `0x0B` | B100 cross, read `0` |
-| `0x0C` / `0x0D` / `0x0E` | B100 cross, read `0` |
+| `0x09` / `0x0A` / `0x0B` | B100 crossover, 14 or 70 when paired |
+| `0x0C` / `0x0D` / `0x0E` | B100 phase, percentage |
 | `0x0F` | Check P100 (action, no reply) |
-| `0x10` / `0x11` / `0x12` | Bass Boost, read `0` or `1`. The integration writes via ASCII |
+| `0x10` / `0x11` / `0x12` | Bass Boost, read `0` or `1` |
 | `0x56` / `0x57` / `0x58` | Kleernet config (`D83Fre`, `DisAutoAux`) |
 
 `0x01` is also sent by the StudioART app (seen on the mirror) but never answers,
@@ -708,8 +795,8 @@ so it is probably an action rather than a get.
 So there is no hidden Kleernet RSSI/link-quality register to find — if that data
 is exposed at all, it is inside the `paired[]` array or on the ATMEL MCU only.
 `revox_cli.py <ip> kleernet` prints the four group 3 audio values. They
-stayed constant across a full unpair/re-pair cycle. A B100 would help
-identify the two fields that share the same USB label. Things that
+stayed constant across an A100-only unpair/re-pair cycle. The
+[B100 test](#paired-b100-settings) identified both fields. Things that
 plausibly exist but have never been looked for: Kleernet link quality/RSSI,
 radio TX power, the pair/unpair flow on the *Kleernet* side (distinct from the
 DDMS `SETFREE` on 7777), channel/slot assignment, and per-partner link stats.

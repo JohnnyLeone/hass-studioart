@@ -80,6 +80,21 @@ def test_bass_boost_command_mirror_and_readback(api, tmp_path):
     assert "PRIVATE" not in output
 
 
+def test_b100_settings_hide_serial(api, tmp_path):
+    writes = b"".join(
+        api._build_frame(3, cmd, b'{"ID":"PRIVATE","value":%d}' % value)
+        for cmd, value in ((8, 4), (11, 42), (14, 25), (18, 1))
+    )
+    output = decode(tmp_path, "59422,50007", writes)
+    assert "B100 gain=4 (-2 dB)" in output
+    assert "Set B100 crossover=42" in output
+    assert "B100 phase=25 (45 deg)" in output
+    assert "B100 Bass Boost=1" in output
+    assert "PRIVATE" not in output
+    reply = api._build_frame(3, 10, b'{"value":70,"ID":"PRIVATE"}')
+    assert "B100 crossover=70" in decode(tmp_path, "50007,59422", reply)
+
+
 def test_standby_timer_readback(api, tmp_path):
     reply = api._build_frame(2, 0x8E, b'{"timersty":1,"delay":60,"remain":59}')
     assert "\t60\t59\t" in decode(tmp_path, "50007,59422", reply)
@@ -90,6 +105,27 @@ def test_standby_timer_readback(api, tmp_path):
     assert "Cancel standby timer" in output
     assert "65535" not in output
     assert "\t0\t" in output
+
+
+def test_key_requests_and_max_volume(api, tmp_path):
+    output = decode(tmp_path, "59422,50007", b"cmd keyvalue 31\r\ncmd keyvalue 30\r\n")
+    assert "keyvalue 31 (next)" in output and "keyvalue 30 (previous)" in output
+    reply = api._build_frame(255, 255, b'{"cmd":"Volume max get:100 OK\\r\\n"}')
+    assert "Max volume limit=100" in decode(tmp_path, "50007,59422", reply)
+
+
+def test_track_key_direction(api, tmp_path):
+    frames = bytes.fromhex("00 03 00 02 3e 00 03 00 02 3f")
+    incoming = decode(tmp_path, "50007,59422", frames)
+    assert "Previous key push" in incoming and "Next key push" in incoming
+    outgoing = decode(tmp_path, "59422,50007", frames)
+    assert "Previous track/preset request" in outgoing and "key push" not in outgoing
+    mirror = bytes.fromhex("00000200 7000 1234 0005") + frames[:5]
+    assert "Mirror G2 0x3E Previous track/preset request" in decode(
+        tmp_path, "7777,59422", mirror
+    )
+    unexpected = api._build_frame(2, 0x3E, b"x")
+    assert "key push" not in decode(tmp_path, "50007,59422", unexpected)
 
 
 def test_controller_diagnostics(api, tmp_path):
