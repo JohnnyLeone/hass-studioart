@@ -10,15 +10,18 @@ f.remaining = ProtoField.uint16("studioart.remaining", "Remaining minutes", base
 f.op = ProtoField.uint16("studioart.op", "LUCI ID", base.HEX)
 f.status = ProtoField.uint8("studioart.status", "LUCI status", base.DEC,
     {[0]="Push", [1]="Reply", [2]="Error"})
+f.rssi = ProtoField.int16("studioart.rssi", "Wi-Fi signal strength (dBm)", base.DEC)
 f.verb = ProtoField.string("studioart.verb", "Command verb")
 f.length = ProtoField.uint16("studioart.length", "Payload bytes", base.DEC)
 
 local device = {
     [0x03]="Select source", [0x29]="Volume", [0x2a]="Set volume",
-    [0x33]="Get play state", [0x34]="Get loudness", [0x35]="Loudness",
+    [0x33]="Wake controller", [0x34]="Get loudness", [0x35]="Loudness",
     [0x36]="Set loudness", [0x37]="Get status", [0x38]="Status",
     [0x3c]="Get playback", [0x3d]="Playback", [0x41]="Get Aux sensitivity",
     [0x42]="Aux sensitivity", [0x43]="Set Aux sensitivity",
+    [0x44]="Get automatic updates", [0x45]="Automatic updates",
+    [0x47]="Get multi-room mode", [0x48]="Multi-room mode",
     [0x4d]="Power action", [0x4e]="Power reply", [0x54]="Wi-Fi quality", [0x57]="Power-on source",
     [0x58]="Set power-on source", [0x5a]="Auto power on", [0x5b]="Set auto power on",
     [0x61]="L/R swap", [0x62]="Set L/R swap", [0x8d]="Get standby timer",
@@ -38,7 +41,7 @@ local events = {
     [0x03]="Subscribe", [0x0a]="Source", [0x2a]="PlayView", [0x2d]="PlayView",
     [0x31]="Position", [0x32]="Source", [0x33]="Play state", [0x40]="Volume",
     [0x46]="Host control", [0x67]="DDMS status", [0x6a]="Channel",
-    [0x70]="Mirror", [0xd0]="NV", [0xd1]="Bluetooth", [0xdb]="Zone volume",
+    [0x70]="Mirror", [0x97]="Wi-Fi RSSI", [0xd0]="NV", [0xd1]="Bluetooth", [0xdb]="Zone volume",
     [0xe6]="Sample rate", [0x01ee]="Cast setup notification",
 }
 local verbs = {
@@ -115,7 +118,13 @@ local function luci(frame, tree, incoming)
     if incoming then tree:add(f.status, frame(5,1)) end
     tree:add(f.length, frame(8,2), frame:len()-10)
     local summary = string.format("LUCI 0x%04X %s", op, events[op] or "Unknown")
-    if incoming and op == 0x70 and frame:len() >= 14 and frame(10,4):string() == "cmd " then
+    if incoming and op == 0x97 and frame(5,1):uint() ~= 2 and frame:len() > 10 then
+        local dbm = tonumber(frame(10):string():match("^%-%d%d?%d?$"))
+        if dbm and dbm >= -127 and dbm < 0 then
+            tree:add(f.rssi, frame(10), dbm)
+            return summary .. "=" .. dbm .. " dBm"
+        end
+    elseif incoming and op == 0x70 and frame:len() >= 14 and frame(10,4):string() == "cmd " then
         return summary .. " " .. ascii_command(frame(10):tvb(), tree)
     elseif incoming and op == 0x70 and frame:len() >= 15 and
             frame(10,2):uint() == frame:len()-12 then

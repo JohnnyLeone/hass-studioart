@@ -26,11 +26,39 @@ async def async_setup_entry(
     async_add_entities(
         [
             RevoxRestartButton(coordinator),
+            RevoxPowerButton(coordinator, "wake"),
+            RevoxPowerButton(coordinator, "standby_now"),
             RevoxCheckP100Button(coordinator),
             RevoxKleernetPairModeButton(coordinator),
             RevoxKleernetUnpairButton(coordinator),
         ]
     )
+
+
+class RevoxPowerButton(RevoxEntity, ButtonEntity):
+    """Opt-in V44 actions. The speaker has no reliable power state."""
+
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: RevoxCoordinator, key: str) -> None:
+        super().__init__(coordinator, key)
+        self._attr_translation_key = key
+        self._command = {
+            "wake": coordinator.client.wake,
+            "standby_now": coordinator.client.standby_now,
+        }[key]
+
+    @property
+    def available(self) -> bool:
+        st = self.coordinator.data
+        return super().available and st is not None and st.has_v44_controller
+
+    async def async_press(self) -> None:
+        if not self.available:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="power_action_unavailable"
+            )
+        await self.coordinator.async_command(self._command())
 
 
 class RevoxRestartButton(RevoxEntity, ButtonEntity):

@@ -129,6 +129,7 @@ class RevoxBassBoostSwitch(RevoxEntity, RestoreEntity, SwitchEntity):
     """Prefer speaker readback, retaining the fallback for older firmware."""
 
     _attr_translation_key = "bass_boost"
+    _attr_entity_category = EntityCategory.CONFIG
 
     def __init__(self, coordinator: RevoxCoordinator) -> None:
         super().__init__(coordinator, "bassboost")

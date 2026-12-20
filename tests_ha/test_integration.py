@@ -18,6 +18,9 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.revox_studioart.api import RevoxError
 from custom_components.revox_studioart.const import DOMAIN
+from custom_components.revox_studioart.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
 
 from .conftest import HOST, SERIAL, make_state
 
@@ -38,6 +41,12 @@ EXPECTED_UNIQUE_IDS = {
         "kleernet_band",
         "wifi_ssid",
         "wifi_rssi",
+        "wifi_signal_dbm",
+        "last_sample_rate",
+        "multiroom_mode",
+        "auto_firmware_updates",
+        "wake",
+        "standby_now",
         "ip",
         "brightness",
         "standby_remaining",
@@ -129,6 +138,81 @@ async def test_unconfirmed_settings_are_assumed_state(hass, client, entry):
     # a switch the speaker reports back is not
     loudness = hass.states.get(_entity_id(hass, "switch", "loudness"))
     assert "assumed_state" not in loudness.attributes
+
+
+async def test_url_stream_and_wifi_signal(hass, client, entry):
+    client.async_get_state.return_value = make_state(source=31, play_state=1)
+    await _setup(hass, entry)
+    player = hass.states.get(_entity_id(hass, "media_player", "media_player"))
+    assert player.attributes["source"] == "URL stream"
+    assert "URL stream" not in player.attributes["source_list"]
+    await entry.runtime_data.async_refresh()
+    enabled = client.async_get_state.await_args.kwargs["enabled"]
+    assert "wifi_signal_dbm" in enabled
+    assert not enabled.intersection({"multiroom_mode", "auto_firmware_updates"})
+    callback = client.start_events.call_args.args[0]
+    callback({"wifi_signal_dbm": -67})
+    signal = hass.states.get(_entity_id(hass, "sensor", "wifi_signal_dbm"))
+    assert signal.state == "-67"
+    assert signal.attributes["unit_of_measurement"] == "dBm"
+    assert hass.states.get(_entity_id(hass, "sensor", "wifi_rssi")).state == "Good"
+
+
+async def test_opt_in_v44_controls_and_diagnostics(hass, client, entry):
+    client.async_get_state.return_value = make_state(
+        mcu_type=1,
+        multiroom_mode=False,
+        auto_firmware_updates=True,
+        last_sample_rate=48000,
+    )
+    await _setup(hass, entry)
+    registry = er.async_get(hass)
+    for platform, key in (
+        ("binary_sensor", "multiroom_mode"),
+        ("binary_sensor", "auto_firmware_updates"),
+        ("sensor", "last_sample_rate"),
+        ("button", "wake"),
+        ("button", "standby_now"),
+    ):
+        entity_id = _entity_id(hass, platform, key)
+        assert registry.async_get(entity_id).disabled
+        registry.async_update_entity(entity_id, disabled_by=None)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    await entry.runtime_data.async_refresh()
+    enabled = client.async_get_state.await_args.kwargs["enabled"]
+    assert {"multiroom_mode", "auto_firmware_updates"} <= enabled
+    for key, value in (("multiroom_mode", "off"), ("auto_firmware_updates", "on")):
+        assert hass.states.get(_entity_id(hass, "binary_sensor", key)).state == value
+    assert (
+        hass.states.get(_entity_id(hass, "sensor", "last_sample_rate")).state == "48000"
+    )
+    for key in ("wake", "standby_now"):
+        command = getattr(client, key)
+        command.assert_not_awaited()
+        await hass.services.async_call(
+            "button",
+            "press",
+            {"entity_id": _entity_id(hass, "button", key)},
+            blocking=True,
+        )
+        command.assert_awaited_once_with()
+    client.restart.assert_not_awaited()
+    entry.runtime_data.async_set_updated_data(make_state(mcu_type=2))
+    for key in ("wake", "standby_now"):
+        assert (
+            hass.states.get(_entity_id(hass, "button", key)).state == STATE_UNAVAILABLE
+        )
+
+
+async def test_diagnostics_redact_signed_media_links(hass, client, entry):
+    url = "https://example.invalid/audio?authSig=PRIVATE"
+    client.async_get_state.return_value = make_state(
+        media_image_url=url, raw={"playback": {"url": url, "albumUrl": url}}
+    )
+    await _setup(hass, entry)
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert "PRIVATE" not in str(diagnostics)
 
 
 async def test_bass_boost_uses_device_readback(hass, client, entry):

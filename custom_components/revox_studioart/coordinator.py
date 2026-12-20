@@ -64,7 +64,9 @@ class RevoxCoordinator(DataUpdateCoordinator[RevoxState]):
 
     async def _async_update_data(self) -> RevoxState:
         try:
-            state = await self.client.async_get_state()
+            state = await self.client.async_get_state(
+                enabled=frozenset(self.async_contexts())
+            )
         except RevoxError as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,

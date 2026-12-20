@@ -32,8 +32,9 @@ Port 50007 — control. Carries two protocols simultaneously:
      group 2, 0x37 -> 0x38          full device status (JSON)
      group 2, 0x3C -> 0x3D          playback state (JSON: source/state/volume)
      group 2, 0x41 -> 0x42, set 0x43  Aux-In trigger high sensitivity (0/1)
-     group 2, 0x47 -> 0x48          unknown flag (value 0 in capture)
-     group 2, 0x4D -> 0x4E          power action: value 2 = restart
+     group 2, 0x44 -> 0x45          automatic firmware update flag
+     group 2, 0x47 -> 0x48          multi-room mode flag
+     group 2, 0x4D -> 0x4E          power action: 0 = standby (V44), 2 = restart
                                      (ack {"poweroff":1}, then the speaker reboots)
      group 2,        0x57, set 0x58  Power-on source (ack {"PowerOnSrc":n};
                                      0 = last played, 1-5 = presets,
@@ -68,8 +69,8 @@ Port 7777 — event/push channel, message-framed:
    speaker -> client: [00 00 VV][OP16 BE][ST][crc16][uint16 length BE][payload]
 
    ``VV`` is 0x02 for most ops (0x01 for the legacy volume query 0x40). The
-   client sends the 4 crc bytes as zeros; the speaker fills a 16-bit checksum
-   which we do not need to verify. The observed opcodes are the ``_EV_*``
+   client sends zero checksum bytes. Speaker frames carry a CRC-16/XMODEM
+   over the header and payload excluding the CRC. The observed opcodes are the ``_EV_*``
    constants below; the full table with capture evidence lives in docs/PROTOCOL.md.
 
 Two things worth knowing before extending this client, both learned the hard
@@ -87,6 +88,7 @@ way and documented in full in docs/PROTOCOL.md:
 from __future__ import annotations
 
 import asyncio
+import binascii
 import contextlib
 import json
 import logging
@@ -116,6 +118,11 @@ _CMD_AUX_HIGH_SENS = (2, 0x41, 0x42)
 # "DisAutoAux" field in the Kleernet JSON below.
 _CMD_KLEERNET = (3, 0x56, 0x57)
 _CMD_STANDBY_TIMER = (2, 0x8D, 0x8E)
+_DIAGNOSTIC_FLAGS = {
+    "auto_firmware_updates": (2, 0x44, 0x45),
+    "multiroom_mode": (2, 0x47, 0x48),
+}
+_DIAGNOSTIC_INTERVAL = 60.0
 
 # Reading the loudness/high-sensitivity triplets makes an open StudioART app
 # flicker those toggles (it misrenders the mirrored get frames), so we poll
@@ -136,6 +143,8 @@ SET_KLEERNET_BAND = (2, 0x9B)  # 0=auto, 1=2.4G, 2=5.2G, 3=5.8G
 SET_DIS_AUTO_AUX = (2, 0x9E)  # 1 = Aux-In trigger OFF (inverted)
 # power action command (request/reply, not a settings triplet)
 CMD_POWER_ACTION = (2, 0x4D)
+CMD_WAKE = (2, 0x33)
+POWER_ACTION_STANDBY = 0
 POWER_ACTION_RESTART = 2
 # "Check P100": fire-and-forget probe for a wired P100 partner speaker
 CMD_CHECK_P100 = (3, 0x0F)
@@ -171,6 +180,7 @@ _EV_SPEAKER_ACTIVE = 0x46  # "host App control": push "SPEAKER_ACTIVE,<source id
 _EV_CHANNEL_STATUS = 0x67  # "ddms status": pair-state, e.g. "FREE,STEREO,<ssid>"
 _EV_ASCII_CMD = 0x6A  # "speaker type": carries SETSTEREO/SETLEFT/SETRIGHT/SETFREE/...
 _EV_MIRROR = 0x70  # "Tunnel Data": mirrors every control-port frame the speaker sees
+_EV_RSSI = 0x97  # signed decimal dBm, distinct from the status JSON quality code
 _EV_QUERY = 0xD0  # "NV Read": READ_<nvitem> -> "<nvitem>:<value>"
 _EV_BT_EVENT = 0xD1  # "BT": push, e.g. "btdisconnect"
 _EV_SAMPLE_RATE = 0xE6  # "AUDIO_OUTPUT_FS": ASCII sample rate on stream start ("48000")
@@ -219,6 +229,7 @@ _MIRRORED_SETS: dict[tuple[int, int], tuple[str, Callable[[int], Any]]] = {
 _PUSH_ONLY_FIELDS = (
     "channel",
     "ddms_state",
+    "last_sample_rate",
     "media_artist",
     "media_album",
     "media_duration_ms",
@@ -248,6 +259,11 @@ class RevoxState:
     serial: str | None = None
     ssid: str | None = None
     rssi: int | None = None
+    wifi_signal_dbm: int | None = None
+    last_sample_rate: int | None = None
+    mcu_type: int | None = None
+    auto_firmware_updates: bool | None = None
+    multiroom_mode: bool | None = None
     firmware_ls9: str | None = None
     firmware_kleernet: str | None = None
     firmware_controller: str | None = None
@@ -297,6 +313,11 @@ class RevoxState:
     @property
     def available(self) -> bool:
         return self.name is not None or self.volume is not None
+
+    @property
+    def has_v44_controller(self) -> bool:
+        """Limit firmware-specific actions to the observed controller variant."""
+        return self.mcu_type == 1 and self.firmware_controller == "V44"
 
     # -- Kleernet pairing ----------------------------------------------------
     # The authoritative view is the paired[] array from group 3 / 0x03, which a
@@ -421,6 +442,8 @@ class RevoxStudioArtClient:
         # throttled toggle reads (see _TOGGLE_POLL_INTERVAL)
         self._toggle_cache: dict[str, bool | None] = {}
         self._last_toggle_poll = 0.0
+        self._diagnostic_due: dict[str, float] = {}
+        self._wifi_signal: tuple[int, float] | None = None
         # values that only ever arrive as pushes (0x67 channel status); they
         # must survive polls, which would otherwise reset them to None
         self._push_cache: dict[str, Any] = {}
@@ -519,7 +542,9 @@ class RevoxStudioArtClient:
         return payload[0] if payload else None
 
     # -- public API: state --------------------------------------------------
-    async def async_get_state(self) -> RevoxState:
+    async def async_get_state(
+        self, *, enabled: frozenset[str] = frozenset()
+    ) -> RevoxState:
         """Read everything we know how to read in one session."""
         async with self._lock:
             reader, writer = await self._open()
@@ -532,12 +557,44 @@ class RevoxStudioArtClient:
                 multi = await self._optional_json(reader, writer, _CMD_MULTIROOM)
                 kleer = await self._optional_json(reader, writer, _CMD_KLEERNET)
                 timer = await self._optional_json(reader, writer, _CMD_STANDBY_TIMER)
+                st = self._state_from_polls(dev, play, multi, kleer, timer)
+                await self._read_diagnostics(reader, writer, st, enabled)
             finally:
                 await self._close(writer)
 
-        st = self._state_from_polls(dev, play, multi, kleer, timer)
         self._overlay_pushed_values(st)
         return st
+
+    async def _read_diagnostics(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        st: RevoxState,
+        enabled: frozenset[str],
+    ) -> None:
+        """Only issue additional reads for active Home Assistant entities."""
+        now = time.monotonic()
+        if st.has_v44_controller:
+            for key, command in _DIAGNOSTIC_FLAGS.items():
+                if key not in enabled:
+                    continue
+                if now >= self._diagnostic_due.get(key, 0):
+                    self._diagnostic_due[key] = now + _DIAGNOSTIC_INTERVAL
+                    value = await self._optional_byte(reader, writer, command)
+                    self._toggle_cache[key] = bool(value) if value in (0, 1) else None
+                setattr(st, key, self._toggle_cache.get(key))
+
+        # The existing event listener receives the reply asynchronously.
+        event = self._event_writer
+        if "wifi_signal_dbm" not in enabled or event is None:
+            return
+        if now >= self._diagnostic_due.get("wifi_signal_dbm", 0):
+            self._diagnostic_due["wifi_signal_dbm"] = now + _DIAGNOSTIC_INTERVAL
+            with contextlib.suppress(OSError):
+                event.write(_build_event_frame(_EV_RSSI, version=1))
+                await event.drain()
+        if self._wifi_signal and now - self._wifi_signal[1] < 2 * _DIAGNOSTIC_INTERVAL:
+            st.wifi_signal_dbm = self._wifi_signal[0]
 
     async def _maybe_poll_toggles(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -590,6 +647,7 @@ class RevoxStudioArtClient:
         st.firmware_ls9 = dev.get("LS9")
         st.firmware_kleernet = dev.get("Kleernet")
         st.firmware_controller = dev.get("Controler")  # note: firmware spelling
+        st.mcu_type = dev.get("mcuType")
         st.battery, st.battery_charging = parse_battery(dev.get("Battery"))
         st.standby = _as_bool(dev.get("STBY"))
         st.volume = dev.get("volume", play.get("volume"))
@@ -760,6 +818,14 @@ class RevoxStudioArtClient:
 
     async def standby(self) -> None:
         await self.async_send_cmd("timerstandby")
+
+    async def standby_now(self) -> None:
+        """V44 power action 0. This is separate from the countdown."""
+        await self.async_set_bin(*CMD_POWER_ACTION, POWER_ACTION_STANDBY)
+
+    async def wake(self) -> None:
+        """Request controller wake over a reachable LS9. No reply is expected."""
+        await self._oneshot(_build_frame(*CMD_WAKE))
 
     async def start_standby_timer(self, minutes: int) -> None:
         """Start or replace the speaker's own timer using an app preset."""
@@ -955,6 +1021,9 @@ class RevoxStudioArtClient:
         payload = b""
         if length:
             payload = await asyncio.wait_for(reader.readexactly(length), timeout=4.0)
+        crc = int.from_bytes(header[6:8], "big")
+        if crc and crc != binascii.crc_hqx(header[:6] + header[8:] + payload, 0):
+            raise RevoxError("LUCI frame checksum mismatch")
         return op, status, payload
 
     async def _event_loop(self) -> None:
@@ -989,14 +1058,22 @@ class RevoxStudioArtClient:
                 _LOGGER.debug("%s: event channel lost, reconnecting", self._host)
             finally:
                 self._event_writer = None
+                self._wifi_signal = None
+                self._diagnostic_due.pop("wifi_signal_dbm", None)
+                self._push_cache.pop("last_sample_rate", None)
                 await self._close(writer)
             await asyncio.sleep(backoff)
 
     def _dispatch_event(self, op: int, status: int, payload: bytes) -> None:
-        if op == _EV_MIRROR and payload.startswith(b"cmd bassboost "):
-            # Mirrored requests alone do not prove the speaker applied them.
-            self._toggle_cache.pop("bass_boost", None)
+        if status == 2:
             return
+        if op == _EV_MIRROR:
+            # A request only invalidates the cache. Confirm with a fresh read.
+            if payload.startswith(b"cmd bassboost ") or payload[2:5] == b"\x00\x03\x12":
+                self._toggle_cache.pop("bass_boost", None)
+            for key, (group, _, reply) in _DIAGNOSTIC_FLAGS.items():
+                if payload[2:5] == bytes((0, group, reply + 1)):
+                    self._diagnostic_due.pop(key, None)
         partial = self._parse_event(op, payload)
         if not partial:
             return
@@ -1054,6 +1131,21 @@ class RevoxStudioArtClient:
             if previous is None or previous[0] != 1:
                 return {"play_state": 1, "_activity": True}
             return {}
+        if op == _EV_RSSI:
+            if (
+                2 <= len(payload) <= 4
+                and payload.startswith(b"-")
+                and payload[1:].isdigit()
+            ):
+                dbm = int(payload)
+                if -127 <= dbm < 0:
+                    self._wifi_signal = (dbm, time.monotonic())
+                    return {"wifi_signal_dbm": dbm}
+            return {}
+        if op == _EV_SAMPLE_RATE and payload.isdigit() and len(payload) <= 6:
+            rate = int(payload)
+            if rate > 0:
+                return {"last_sample_rate": rate, "_activity": True}
         if op in (_EV_SAMPLE_RATE, _EV_CAST_SETUP_START):
             return {"_activity": True}
         if op == _EV_SPEAKER_ACTIVE and "," in text:
@@ -1065,6 +1157,8 @@ class RevoxStudioArtClient:
         if op == _EV_VOLUME and text.isdigit():
             return {"volume": int(text), "_activity": True}
         if op == _EV_BT_EVENT and payload:
+            return {"_activity": True}
+        if op == _EV_MIRROR and payload.startswith(b"cmd "):
             return {"_activity": True}
         if op == _EV_MIRROR and len(payload) >= 2:
             # payload is a complete binary control frame: [len][group][cmd][data]
