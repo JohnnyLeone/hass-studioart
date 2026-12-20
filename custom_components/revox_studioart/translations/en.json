@@ -95,6 +95,9 @@
       },
       "paired_speaker_battery": {
         "name": "Paired speaker battery"
+      },
+      "paired_b100": {
+        "name": "Paired B100"
       }
     },
     "number": {
@@ -146,6 +149,9 @@
       },
       "kleernet_unpair": {
         "name": "Unpair speaker"
+      },
+      "b100_unpair": {
+        "name": "Unpair B100"
       }
     }
   },
@@ -236,7 +242,7 @@
       "message": "Only http(s) URLs can be played, got: {url}"
     },
     "unpair_ambiguous": {
-      "message": "Expected exactly one paired partner speaker. Use the Unpair partner speaker action with a serial number to choose which one to unpair."
+      "message": "Expected exactly one paired device to unpair. Use the Unpair partner speaker action with a serial number to choose which one."
     },
     "unpair_several_partners": {
       "message": "Several partner speakers are paired ({paired}). Pass a serial number to choose one."

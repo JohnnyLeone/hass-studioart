@@ -108,9 +108,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
         serial = (call.data.get("serial") or "").strip().upper()
         if not serial:
-            # Default to the bound partner, but only when it is unambiguous:
-            # kleernet_partner is None unless exactly one is paired.
-            partner = state.kleernet_partner if state else None
+            # Default to the bound partner, but only when it is unambiguous.
+            # A paired B100 does not make the speaker partner ambiguous.
+            partner = (
+                (state.kleernet_partner or state.unpair_speaker_target)
+                if state
+                else None
+            )
             if partner is None:
                 if bound:
                     raise ServiceValidationError(

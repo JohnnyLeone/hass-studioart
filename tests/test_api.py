@@ -948,3 +948,17 @@ def test_next_and_previous_track_inject_swipe_keys(api):
         call("keyvalue 31"),
         call("keyvalue 30"),
     ]
+
+
+def test_speaker_partner_is_found_by_type_next_to_a_b100(api):
+    sub = {"type": "B100", "ID": "TESTSUB01"}
+    speaker = {"type": "A100", "ID": "STEST0001", "name": "Kitchen"}
+    st = api.RevoxState(paired=[sub, speaker])
+    assert st.paired_speaker is speaker
+    assert st.unpair_speaker_target is speaker
+    assert st.kleernet_partner is None  # two partners: still ambiguous overall
+    assert api.RevoxState(paired=[sub]).paired_speaker is None
+    assert api.RevoxState(paired=[sub]).unpair_speaker_target is None
+    two = api.RevoxState(paired=[speaker, {**speaker, "ID": "STEST0002"}, sub])
+    assert two.paired_speaker is speaker
+    assert two.unpair_speaker_target is None

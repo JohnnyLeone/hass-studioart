@@ -117,6 +117,17 @@ async def async_setup_entry(
         ]
     )
     async_add_entities(entities)
+    added = False
+
+    @callback
+    def discover_subwoofer() -> None:
+        nonlocal added
+        if not added and coordinator.data and coordinator.data.b100:
+            added = True
+            async_add_entities([RevoxPairedB100Sensor(coordinator)])
+
+    entry.async_on_unload(coordinator.async_add_listener(discover_subwoofer))
+    discover_subwoofer()
 
 
 class RevoxSensor(RevoxEntity, SensorEntity):
@@ -246,7 +257,7 @@ class RevoxPairedSpeakerSensor(RevoxPartnerEntity, SensorEntity):
             "volume": partner.get("volume"),
             "channel": partner.get("channel"),
             "paired_count": len(paired),
-            "all_paired": [p.get("name") for p in paired],
+            "all_paired": [p.get("name") or p.get("type") for p in paired],
         }
 
 
@@ -260,5 +271,46 @@ class RevoxPairedBatterySensor(RevoxPartnerEntity, RevoxBatteryBase):
 
     def _reading(self, st: RevoxState) -> tuple[int | None, bool | None]:
         # same encoding as the chief: 254 = charging (SoC unknown), 255 = full
-        partner = st.primary_partner
+        partner = st.paired_speaker
         return parse_battery(partner.get("battery") if partner else None)
+
+
+class RevoxPairedB100Sensor(RevoxEntity, SensorEntity):
+    """The paired B100 subwoofer, shown like the paired speaker.
+
+    Added once a single B100 appears in paired[], and unavailable while none
+    is paired.
+    """
+
+    _attr_translation_key = "paired_b100"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: RevoxCoordinator) -> None:
+        super().__init__(coordinator, "paired_b100")
+
+    @property
+    def _sub(self) -> dict[str, Any] | None:
+        st = self.coordinator.data
+        return st.b100 if st else None
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._sub is not None
+
+    @property
+    def native_value(self) -> str | None:
+        sub = self._sub
+        return (sub.get("name") or sub.get("type")) if sub else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        sub = self._sub
+        if not sub:
+            return {}
+        return {
+            "serial": sub.get("ID"),
+            "type": sub.get("type"),
+            "version": sub.get("version"),
+            "channel": sub.get("channel"),
+            "state": sub.get("state"),
+        }

@@ -22,7 +22,7 @@ from custom_components.revox_studioart.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 
-from .conftest import HOST, SERIAL, make_state
+from .conftest import HOST, PARTNER, SERIAL, make_state
 
 # Every unique id the integration has shipped. Changing one orphans the
 # user's entity (and its history), so this list must only ever grow.
@@ -691,3 +691,61 @@ async def test_dlna_source_is_display_only(hass, client, entry):
     player = hass.states.get(_entity_id(hass, "media_player", "media_player"))
     assert player.attributes["source"] == "DLNA"
     assert "DLNA" not in player.attributes["source_list"]
+
+
+async def test_paired_a100_and_b100_are_shown_and_unpaired_separately(
+    hass, client, entry
+):
+    # The B100 listed first must not hide or replace the speaker partner.
+    sub = {"type": "B100", "ID": "TESTSUB01", "version": 15, "channel": 3}
+    state = make_state(paired=[sub, *make_state().paired])
+    client.async_get_state.return_value = state
+    await _setup(hass, entry)
+
+    speaker = hass.states.get(_entity_id(hass, "sensor", "paired_speaker"))
+    assert speaker.attributes["serial"] == PARTNER["ID"]
+    assert speaker.attributes["all_paired"][0] == "B100"
+    b100 = hass.states.get(_entity_id(hass, "sensor", "paired_b100"))
+    assert b100.state == "B100"
+    assert (b100.attributes["serial"], b100.attributes["version"]) == ("TESTSUB01", 15)
+    paired = hass.states.get(_entity_id(hass, "binary_sensor", "kleernet_paired"))
+    assert paired.attributes["partner_serial"] == PARTNER["ID"]
+    assert paired.attributes["b100_serial"] == "TESTSUB01"
+
+    unpair_speaker = _entity_id(hass, "button", "kleernet_unpair")
+    unpair_b100 = _entity_id(hass, "button", "b100_unpair")
+    assert hass.states.get(unpair_speaker).attributes["target_serial"] == PARTNER["ID"]
+    assert hass.states.get(unpair_b100).attributes["target_serial"] == "TESTSUB01"
+    for entity_id, serial in (
+        (unpair_speaker, PARTNER["ID"]),
+        (unpair_b100, "TESTSUB01"),
+    ):
+        client.kleernet_unpair.reset_mock()
+        await hass.services.async_call(
+            "button", "press", {"entity_id": entity_id}, blocking=True
+        )
+        client.kleernet_unpair.assert_awaited_once_with(serial)
+
+    # The action defaults to the speaker partner, not the subwoofer.
+    client.kleernet_unpair.reset_mock()
+    await hass.services.async_call(
+        DOMAIN, "unpair_speaker", {"entry_id": entry.entry_id}, blocking=True
+    )
+    client.kleernet_unpair.assert_awaited_once_with(PARTNER["ID"])
+
+    # With only the B100 left, the speaker controls go unavailable.
+    client.async_get_state.return_value = make_state(paired=[sub])
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(unpair_speaker).state == STATE_UNAVAILABLE
+    assert hass.states.get(unpair_b100).state != STATE_UNAVAILABLE
+    assert (
+        hass.states.get(_entity_id(hass, "sensor", "paired_speaker")).state
+        == STATE_UNAVAILABLE
+    )
+    client.async_get_state.return_value = make_state(paired=[])
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(unpair_b100).state == STATE_UNAVAILABLE
+    assert (
+        hass.states.get(_entity_id(hass, "sensor", "paired_b100")).state
+        == STATE_UNAVAILABLE
+    )

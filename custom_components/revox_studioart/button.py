@@ -6,7 +6,7 @@ from typing import Any
 
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -33,6 +33,17 @@ async def async_setup_entry(
             RevoxKleernetUnpairButton(coordinator),
         ]
     )
+    added = False
+
+    @callback
+    def discover_subwoofer() -> None:
+        nonlocal added
+        if not added and coordinator.data and coordinator.data.b100:
+            added = True
+            async_add_entities([RevoxKleernetUnpairButton(coordinator, b100=True)])
+
+    entry.async_on_unload(coordinator.async_add_listener(discover_subwoofer))
+    discover_subwoofer()
 
 
 class RevoxPowerButton(RevoxEntity, ButtonEntity):
@@ -123,31 +134,35 @@ class RevoxKleernetPairModeButton(RevoxEntity, ButtonEntity):
 
 
 class RevoxKleernetUnpairButton(RevoxEntity, ButtonEntity):
-    """Unpair the bound Kleernet partner speaker (group 3 / 0x05 + serial).
+    """Unpair a bound Kleernet partner (group 3 / 0x05 + serial).
 
     The serial is read from the device at press time (the ``ID`` field of the
-    paired[] entry), never configured — so this works on any speaker without
-    the user knowing or typing a serial number.
+    paired[] entry), never configured. The A100 firmware matches it against
+    both stored partners: a B100 serial sends the B100 "clear pairing"
+    message, a speaker serial the A100 one.
 
-    A button takes no input, so it only handles the unambiguous case of exactly
-    one bound partner. That is the only case seen in practice (the firmware
-    limits a stereo pair to a single client), but if a speaker ever reports
-    several partners the button goes unavailable and the
-    ``revox_studioart.unpair_speaker`` service, which accepts an explicit
-    ``serial``, is the way to pick one.
+    One button targets the paired speaker (A100) and ignores a paired B100,
+    so both can be paired at once. A second button, added when a B100 is
+    seen, targets the subwoofer. Each is unavailable unless its target is
+    unambiguous; the ``revox_studioart.unpair_speaker`` action takes an
+    explicit ``serial`` for anything else.
     """
 
-    _attr_translation_key = "kleernet_unpair"
     _attr_entity_category = EntityCategory.CONFIG
 
-    def __init__(self, coordinator: RevoxCoordinator) -> None:
-        super().__init__(coordinator, "kleernet_unpair")
+    def __init__(self, coordinator: RevoxCoordinator, b100: bool = False) -> None:
+        key = "b100_unpair" if b100 else "kleernet_unpair"
+        super().__init__(coordinator, key)
+        self._attr_translation_key = key
+        self._b100 = b100
 
     @property
     def _partner(self) -> dict[str, Any] | None:
-        """The single bound partner; None when there are zero or several."""
+        """The partner this button unpairs; None when absent or ambiguous."""
         st = self.coordinator.data
-        return st.kleernet_partner if st else None
+        if st is None:
+            return None
+        return st.b100 if self._b100 else st.unpair_speaker_target
 
     @property
     def available(self) -> bool:
@@ -155,11 +170,14 @@ class RevoxKleernetUnpairButton(RevoxEntity, ButtonEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Show which speaker this will unpair, so the button is not a mystery."""
+        """Show which device this will unpair, so the button is not a mystery."""
         partner = self._partner
         if partner is None:
             return {}
-        return {"target_name": partner.get("name"), "target_serial": partner["ID"]}
+        return {
+            "target_name": partner.get("name") or partner.get("type"),
+            "target_serial": partner["ID"],
+        }
 
     async def async_press(self) -> None:
         partner = self._partner

@@ -32,7 +32,7 @@ class RevoxPartnerEntity(RevoxEntity):
     @property
     def partner(self) -> dict[str, Any] | None:
         st = self.coordinator.data
-        return st.primary_partner if st else None
+        return st.paired_speaker if st else None
 
     @property
     def available(self) -> bool:
