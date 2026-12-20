@@ -92,6 +92,14 @@ def test_standby_timer_readback(api, tmp_path):
     assert "\t0\t" in output
 
 
+def test_controller_diagnostics(api, tmp_path):
+    flags = api._build_frame(2, 0x45, b"\x00") + api._build_frame(2, 0x48, b"\x01")
+    output = decode(tmp_path, "50007,59422", flags)
+    assert "Automatic updates=0" in output and "Multi-room mode=1" in output
+    rssi = bytes.fromhex("0000010097019d890003") + b"-67"
+    assert "Wi-Fi RSSI=-67 dBm" in decode(tmp_path, "7777,59422", rssi)
+
+
 def test_luci_directions_and_mirror(api, tmp_path):
     request = api._build_event_frame(0x6A, b"SETLEFT")
     assert "SETLEFT" in decode(tmp_path, "59422,7777", request)

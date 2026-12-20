@@ -10,7 +10,7 @@ import asyncio
 import json
 import socket
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -58,7 +58,7 @@ def test_read_event_frame_roundtrip(api):
         # speaker -> client: [00 00 VV][op16 BE][ST][crc16][len16 BE][payload]
         payload = b"19"
         reader.feed_data(
-            bytes([0x00, 0x00, 0x02, 0x00, 0x0A, 0x01, 0xBE, 0xEF])
+            bytes([0x00, 0x00, 0x02, 0x00, 0x0A, 0x01, 0x00, 0x00])
             + len(payload).to_bytes(2, "big")
             + payload
         )
@@ -66,6 +66,22 @@ def test_read_event_frame_roundtrip(api):
 
     op, status, payload = asyncio.run(run())
     assert (op, status, payload) == (0x0A, 0x01, b"19")
+
+
+def test_luci_checksum_includes_payload(api):
+    async def read():
+        reader = asyncio.StreamReader()
+        header = bytes.fromhex("0000010097019d890003")
+        reader.feed_data(header + b"-67" + header + b"-68")
+        assert await api.RevoxStudioArtClient._read_event_frame(reader) == (
+            0x97,
+            1,
+            b"-67",
+        )
+        with pytest.raises(api.RevoxError, match="checksum"):
+            await api.RevoxStudioArtClient._read_event_frame(reader)
+
+    asyncio.run(read())
 
 
 def test_luci_two_byte_ids(api, cli):
@@ -353,6 +369,91 @@ def test_cancel_standby_timer_matches_app_frame(api):
     client._oneshot.assert_awaited_once_with(
         bytes.fromhex("000500028fffff"), read_ack_frame=True
     )
+
+
+def test_controller_power_buttons_use_distinct_actions(api):
+    client = _client(api)
+    client._oneshot = AsyncMock()
+    asyncio.run(client.wake())
+    asyncio.run(client.standby_now())
+    asyncio.run(client.restart())
+    assert client._oneshot.await_args_list == [
+        call(bytes.fromhex("0003000233")),
+        call(bytes.fromhex("000400024d00"), read_ack_frame=True),
+        call(bytes.fromhex("000400024d02"), read_ack_frame=True),
+    ]
+
+
+def test_diagnostics_only_read_enabled_flags_on_supported_controller(api):
+    client = _client(api)
+    client._optional_byte = AsyncMock(side_effect=[0, 1, 2, None])
+    enabled = frozenset({"auto_firmware_updates", "multiroom_mode"})
+
+    async def poll(keys=enabled, mcu=1):
+        state = client._state_from_polls({**DEV, "mcuType": mcu}, {}, {}, {}, {})
+        await client._read_diagnostics(None, None, state, keys)
+        return state.auto_firmware_updates, state.multiroom_mode
+
+    async def run():
+        assert await poll(frozenset()) == (None, None)
+        assert await poll(mcu=2) == (None, None)
+        client._optional_byte.assert_not_awaited()
+        assert await poll() == (False, True)
+        assert await poll() == (False, True)
+        assert client._optional_byte.await_args_list == [
+            call(None, None, (2, 0x44, 0x45)),
+            call(None, None, (2, 0x47, 0x48)),
+        ]
+        client._dispatch_event(0x70, 0, api._build_frame(2, 0x49, b"\x00"))
+        assert await poll() == (False, None)
+        client._diagnostic_due["auto_firmware_updates"] = 0
+        assert await poll(frozenset({"auto_firmware_updates"})) == (None, None)
+
+    asyncio.run(run())
+
+
+def test_wifi_strength_is_separate_from_quality_and_expires(api):
+    client = _client(api)
+    event = Mock(drain=AsyncMock())
+    client._event_writer = event
+    callback = Mock()
+    client._event_callback = callback
+
+    async def poll(enabled=True):
+        st = client._state_from_polls(DEV, {}, {}, {}, {})
+        keys = frozenset({"wifi_signal_dbm"}) if enabled else frozenset()
+        await client._read_diagnostics(None, None, st, keys)
+        assert st.rssi == 2
+        return st.wifi_signal_dbm
+
+    async def run():
+        assert await poll(False) is None
+        event.write.assert_not_called()
+        assert await poll() is None
+        for invalid in (b"", b"3", b"-999", b"-0", b"-67dBm"):
+            client._dispatch_event(0x97, 1, invalid)
+        client._dispatch_event(0x97, 2, b"-10")
+        callback.assert_not_called()
+        client._dispatch_event(0x97, 1, b"-67")
+        callback.assert_called_once_with({"wifi_signal_dbm": -67})
+        assert await poll() == -67
+        event.write.assert_called_once_with(bytes.fromhex("00000197000000000000"))
+        client._wifi_signal = (-67, time.monotonic() - 130)
+        assert await poll() is None
+
+    asyncio.run(run())
+
+
+def test_sample_rate_and_mirrored_bass_setting(api):
+    client = _client(api)
+    client._dispatch_event(0xE6, 0, b"48000")
+    client._dispatch_event(0xE6, 0, b"invalid")
+    state = api.RevoxState()
+    client._overlay_pushed_values(state)
+    assert state.last_sample_rate == 48000
+    client._toggle_cache["bass_boost"] = False
+    client._dispatch_event(0x70, 0, api._build_frame(3, 0x12, b"\x01"))
+    assert "bass_boost" not in client._toggle_cache
 
 
 def test_overlay_fresh_volume_push_wins(api):

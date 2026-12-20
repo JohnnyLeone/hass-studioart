@@ -61,7 +61,8 @@ network polling. The [A100 manual, p. 3](https://djmania.gr/manuals/126521_revox
 describes factory control and programming. The port carries the controller's
 diagnostics. It logs `FlashA`, `DSP20E` and `D83` decisions, kept running
 across an LS9 restart, and prints `tunnel: default` for forwarded requests
-the controller does not handle. Whether it accepts input remains untested.
+the controller does not handle. A later test confirmed that the same port
+accepts input for the [controller shell](#controller-firmware-image).
 
 On macOS, use `ioreg -r -c IOUSBHostDevice -l` to find the `IOCalloutDevice`
 under `REVOXA100`. With Python 3.12+ and no other serial reader running,
@@ -167,8 +168,8 @@ the Mac's packet and USB receipt times.
 Both transitions logged `ID:0236`, a matching `0x35` network reply and
 the same DSP gain of −29.251297 dB. The gain value alone cannot measure
 the bass response. The separate group 2 `0x48` reply stayed at 0 in both
-modes. Neither transition logged `DSP20E tone`. We have only observed
-`DSP20E tone:0` during startup and its meaning remains unknown.
+modes. Neither transition logged `DSP20E tone`. Later controller analysis
+and a listening test identified it as the status beep generator.
 
 #### What the app can send, and what the A100 answers
 
@@ -198,9 +199,8 @@ with USB attached produced the following.
 
 The controller received every request and fell through to its default
 handler. **A100 V44 has no command for bass, treble or the other S100-style
-sound settings.** The DSP's tone setting is written only during startup. A
-replacement controller could add tone control, but no stock A100 path
-exists. We have not traced the group 3 replies (`0x2F`–`0x64`) that the app
+sound settings.** The `DSP20E tone:0` startup message disables the beep.
+We have not traced the group 3 replies (`0x2F`–`0x64`) that the app
 also recognises. The earlier group 3 sweep found the A100 silent there,
 which fits B100 or S100 features.
 
@@ -1022,12 +1022,10 @@ stock LS9 keeps official Spotify Connect without either.
    host UART on the board and confirm the bytes with a logic analyser at
    115200 baud, including whether CRCs are zero.
 3. **Controller identity.** Record the markings of the controller, DSP,
-   amplifier and Kleernet module, and look for a programming header. Check
-   whether the debug UART accepts input before writing anything to it.
-4. **Controller image.** The application image is recovered from the
-   official update file. Next: replug the service USB, try `help` on the
-   service shell, and identify the MCU from its marking. The 10 KB bootloader
-   needs SWD.
+   amplifier and Kleernet module, and look for a programming header.
+4. **Power actions.** With playback stopped, verify whether the LS9 remains
+   reachable after V44 standby and whether a wake request restores playback
+   controls. Record network availability and the service log together.
 5. **DSP20E channel test.** Compare a left-only and a right-only test signal
    at low volume before and after the L/R switch. Keep the Wi-Fi multi-room
    setting constant during this test.

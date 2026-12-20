@@ -34,15 +34,16 @@ UTF-8 JSON object.
 
 | Group | Get | Reply | Set | Meaning | Payload / notes |
 |---|---|---|---|---|---|
-| 2 | — | — | `0x03` | **Select source** ✓ | numeric id, device-verified: `19` = Bluetooth, `25` = Analog IN. Display-only ids: `1` = an active **AirPlay** session, `4` = an active **Spotify Connect** session, `31` = a URL started with `cmd url` (A100 V44, plays MP3 over HTTP after a `HEAD` and `GET`) — both activate themselves when a client connects and cannot be selected. Not to be confused with the *group 3* `0x03` multi-room get |
+| 2 | — | — | `0x03` | **Select source** ✓ | Select `19` for Bluetooth or `25` for Analog IN. Display-only IDs are `1` for AirPlay, `4` for Spotify Connect and `31` for a URL stream started with `cmd url`. Group 3 `0x03` reads multi-room state. |
 | 2 | `0x28`* | `0x29` | `0x2A` | **Volume** ✓ | 0-100; `0x29` is pushed on every change, and the speaker echoes a console frame (`group 0x00FF`, cmd `0xFF`) with `{"cmd":"set volume:NN OK"}` |
 | 2 | `0x30` | `0x31` | — | Preset list(?) | returned `[]` (all presets empty on the test device) |
 | 2 | `0x34` | `0x35` | `0x36` | **Loudness** ✓ | `0/1` — verified on a live speaker |
 | 2 | `0x37` | `0x38` | — | **Device status** | JSON: `SSID, MAC, RSSI, IP, SN, LS9, Kleernet, Controler, Name, Battery, STBY, volume, Brightness, UpdateMode, UpdateState, mcuType, AutoPowerOn, PowerOnSrc, netstate`. `RSSI` is a quality code, higher = worse: `2` = Good, `3` = Bad, `4` = Very bad (device-verified; `1` = Very good inferred) |
-| 2 | `0x33` | — | — | **Play state read** | sent by the app on connect; no reply on port 50007 (the state is pushed as event op `0x33`) |
+| 2 | — | — | `0x33` | **Wake controller** | Empty payload seen on app connect, no reply. V44 firmware calls the wake routine. LUCI event `0x33` separately reports play state. |
 | 2 | `0x3C` | `0x3D` | — | **Playback** | JSON: `{"source":4,"state":1,"volume":22,"url":"","title":"…","albumUrl":"https://…"}` — `state`: `0` = stopped, `1` = playing (paused also reports `0`; "paused" only exists in the event pushes). `title`/`albumUrl` are present while a track is loaded |
 | 2 | `0x41` | `0x42` | `0x43` | **Aux-In high sensitivity** ✓ | `0/1` — verified on a live speaker |
-| 2 | `0x47` | `0x48` | `0x49` | **Multi-room mode** | `0` in captures. The controller firmware logs it as `Mutiroom_Mode` and stores it in flash. The set is firmware-derived |
+| 2 | `0x44` | `0x45` | `0x46`* | **Automatic firmware updates** | V44 read returned one byte `0`. The integration only reads the preference. |
+| 2 | `0x47` | `0x48` | `0x49`* | **Multi-room mode** | V44 read returned one byte `0`. The firmware logs it as `Mutiroom_Mode` and stores it in flash. |
 | 2 | `0x59`* | `0x5A` | `0x5B` | **Auto power on** | ack is JSON `{"AutoPowerOn":n}`; state also in device status |
 | 2 | `0x60`* | `0x61` | `0x62` | **Switch L/R channel** | `0/1`; state also in multi-room `LRreverse` |
 | 2 | `0x4B`* | `0x4E` | `0x4D` | **Power action** ✓ | value `2` = restart (ack `{"poweroff":1}`, speaker reboots); note: reply is `0x4E` = cmd+1 |
@@ -66,8 +67,8 @@ UTF-8 JSON object.
 recovered controller image (`FUN_0002262c`, see the
 [hardware notes](HARDWARE.md#controller-firmware-image)) compares
 `group << 8 | cmd` against a fixed set and logs anything else as
-`tunnel: default`. Beyond the rows above, it handles the following. All are
-firmware-derived and untested on the wire.
+`tunnel: default`. The following handlers come from that image. Live
+observations are marked separately in the table above.
 
 | ID | What the firmware does |
 |---|---|
@@ -85,8 +86,9 @@ firmware-derived and untested on the wire.
 | `0x0308`, `0x030B`, `0x030E` | Set B100 gain (0–12), cross (0–100) and the second cross field (0–100). Each answers with the matching group 3 reply. |
 | `0x0312` | Set Bass Boost (the binary twin of `cmd bassboost`) |
 
-The firmware has no handler for group 2 `0x70`–`0x96`, matching the
-`tunnel: default` responses in the live test.
+The [11 extra audio reads](HARDWARE.md#what-the-app-can-send-and-what-the-a100-answers)
+tested in group 2 between `0x70` and `0x96` reached `tunnel: default`.
+The standby commands `0x8D`–`0x8F` in that range work on the A100.
 
 **A100 standby timer.** The app's four writes and the first matching replies
 in the standby capture were as follows. The speaker also mirrored each set
@@ -171,8 +173,9 @@ speaker -> client:  [00 00 VV][uint16 OP BE][ST][uint16 crc][uint16 len BE][payl
 ```
 
 `VV` is `0x02` for most ops (`0x01` for the legacy volume query `0x40`). The
-client sends the checksum bytes as zeros — the speaker accepts that; replies
-carry a 16-bit checksum which can be ignored.
+client sends zero checksum bytes. The integration checks nonzero incoming
+checksums and reconnects on a mismatch. All 3,079 complete speaker frames
+examined in the local TCP payloads matched the checksum below.
 
 Read both bytes at offsets 3–4 in speaker frames. All captured client requests
 use a low ID at offset 3 and a zero at offset 4. The encoding of larger IDs in
@@ -209,6 +212,7 @@ query, the empty ack of a `0x6A` send), `2` = error / not supported.
 | `0x6A` | c→s | send a bare ASCII command — **this is how the app sends `SETSTEREO` / `SETLEFT` / `SETRIGHT`** |
 | `0x70` | s→c | **mirror push**: wraps every binary frame the speaker *receives* on port 50007, from any client — sets carry the new value, so subscribers learn about every change instantly. Gets are mirrored too, **including the subscriber's own polls** — a client that treats every mirror frame as "something changed, re-poll" polls itself in a loop |
 | `0xD0` | c→s | ASCII query, e.g. `READ_fwdownload_xml` → `fwdownload_xml:http://update.revox.de/Studioproducts/A100ATMEL/fw_update.xml` |
+| `0x97` | c→s / s→c | Wi-Fi strength, type 1 query with empty payload, ASCII dBm reply |
 | `0xD1` | s→c | Bluetooth event push, e.g. `btdisconnect` |
 | `0xDB` | c→s | `zone volume control` — the app sends it empty when opening the speaker settings; the speaker answers with status `2` (not supported in this setup) |
 | `0xE6` | s→c | sample rate push when a stream starts, e.g. `48000` |
@@ -506,11 +510,30 @@ The config flow uses the AirPlay/RAOP records (`am=RevoxA100`,
 entry is keyed to the device serial (`SN`), so DHCP address changes are
 followed automatically on rediscovery.
 
+## A100 diagnostic reads
+
+The LS9 V3957 answered a type 1, empty payload `0x97` request on the existing
+port 7777 event connection. The request bytes were
+`00 00 01 97 00 00 00 00 00 00`. Reply status 1 carried signed decimal
+ASCII such as `-67` in dBm. Group 2 status reported quality code 3 at the
+same time. These are separate readings. The internal UART's `0xFD` Wi-Fi
+band/channel request produced no TCP reply in these trials.
+
+The integration requests enabled diagnostics about once per minute.
+Group 2 reads `0x44` and `0x47` returned zero on an A100 with MCU type 1
+and controller V44. Their meanings come from the firmware. No setting was
+changed to test the opposite values. The automatic update preference read
+is distinct from `0x52`, which can initiate an update and is never polled.
+
 ## How the entities map to the protocol
 
 | Entity | Backing command | Confidence |
 |---|---|---|
 | `media_player` | binary + ASCII `cmd …` commands, status reads and pushes | High |
+| `sensor` Wi-Fi signal strength | LUCI `0x97`, type 1, signed dBm | Live LS9 V3957 |
+| `sensor` Last reported audio sample rate | LUCI `0xE6` push, decimal Hz | Captured `48000` |
+| `binary_sensor` Automatic firmware updates / Multi-room mode | group 2 reads `0x44` and `0x47` | V44, read-only |
+| `button` Wake / Standby now | group 2 `0x33` empty / `0x4D` value 0 | V44 firmware, power transitions unverified |
 | `switch` Aux-In trigger | binary set `0x9E` **inverted** ("disable auto aux"), state = Kleernet `DisAutoAux` | **Verified on a live speaker** |
 | `binary_sensor` Partner speaker paired | `paired[]` from group 3 / `0x03` (**not** event `0x67`) | **Packet-capture verified** |
 | `button` Pair speaker | group 3 / `0x01` (enter Kleernet pairing mode) | **Verified on a live speaker** |
@@ -685,10 +708,10 @@ was a response to something you asked.
   (AirPlay session): the ids behind the Presets, iRadio, Podcasts, Server,
   Spotify, TIDAL and Deezer tiles are unknown. Tap tiles in the app while
   running `watch` (look for mirrored `group=2 cmd=0x03` sets) and report back.
-- `group 2, 0x30→0x31` (returns `[]`) and `0x47→0x48` (returns `0`) — read by
-  the app on connect, meaning unknown (`0x30` is possibly the preset list).
-- Other power-action values of `group 2, 0x4D` (value `2` = restart is
-  confirmed; `Immediately` standby may be another value of the same command).
+- Group 2 `0x30→0x31` returns `[]` on a speaker with no presets. Check it
+  with populated presets.
+- Check network reachability after group 2 `0x4D` value 0 and whether the
+  controller wakes on group 2 `0x33`.
 
 Findings are best reported as an
 [issue](https://github.com/JohnnyLeone/hass-studioart/issues) with the

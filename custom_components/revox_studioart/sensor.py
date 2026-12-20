@@ -13,7 +13,13 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfTime
+from homeassistant.const import (
+    PERCENTAGE,
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+    EntityCategory,
+    UnitOfFrequency,
+    UnitOfTime,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.icon import icon_for_battery_level
@@ -57,6 +63,24 @@ SENSORS: tuple[RevoxSensorDescription, ...] = (
         options=list(WIFI_QUALITY.values()),
         entity_category=EntityCategory.DIAGNOSTIC,
         value=lambda st: WIFI_QUALITY.get(st.rssi),
+    ),
+    RevoxSensorDescription(
+        key="wifi_signal_dbm",
+        translation_key="wifi_signal_strength",
+        device_class=SensorDeviceClass.SIGNAL_STRENGTH,
+        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value=lambda st: st.wifi_signal_dbm,
+    ),
+    RevoxSensorDescription(
+        key="last_sample_rate",
+        translation_key="last_sample_rate",
+        device_class=SensorDeviceClass.FREQUENCY,
+        native_unit_of_measurement=UnitOfFrequency.HERTZ,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+        value=lambda st: st.last_sample_rate,
     ),
     RevoxSensorDescription(
         key="ip",

@@ -30,8 +30,32 @@ async def async_setup_entry(
             RevoxBatteryChargingSensor(coordinator),
             RevoxPairedBatteryChargingSensor(coordinator),
             RevoxKleernetPairedSensor(coordinator),
+            RevoxControllerFlag(coordinator, "multiroom_mode"),
+            RevoxControllerFlag(coordinator, "auto_firmware_updates"),
         ]
     )
+
+
+class RevoxControllerFlag(RevoxEntity, BinarySensorEntity):
+    """Optional read-only V44 settings, independent of pairing and update checks."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: RevoxCoordinator, key: str) -> None:
+        super().__init__(coordinator, key)
+        self._attr_translation_key = key
+        self._key = key
+
+    @property
+    def available(self) -> bool:
+        st = self.coordinator.data
+        return super().available and st is not None and st.has_v44_controller
+
+    @property
+    def is_on(self) -> bool | None:
+        st = self.coordinator.data
+        return getattr(st, self._key) if st is not None else None
 
 
 class RevoxBatteryChargingSensor(RevoxEntity, BinarySensorEntity):

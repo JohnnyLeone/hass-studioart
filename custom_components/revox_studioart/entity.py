@@ -18,7 +18,7 @@ class RevoxEntity(CoordinatorEntity[RevoxCoordinator]):
     _attr_has_entity_name = True
 
     def __init__(self, coordinator: RevoxCoordinator, key: str) -> None:
-        super().__init__(coordinator)
+        super().__init__(coordinator, context=key)
         self._attr_unique_id = f"{coordinator.unique_base}_{key}"
         self._attr_device_info = _device_info(coordinator)
 

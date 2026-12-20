@@ -19,6 +19,10 @@ TO_REDACT = {
     "mac",
     "serial",
     "ssid",
+    # Playback URLs may contain signed Home Assistant media links.
+    "url",
+    "albumUrl",
+    "media_image_url",
     # raw device JSON
     "Name",
     "IP",

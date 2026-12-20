@@ -44,7 +44,7 @@ _PLAY_STATES = {1: MediaPlayerState.PLAYING, 2: MediaPlayerState.PAUSED}
 SOURCE_LIST: list[str] = sorted(set(SOURCE_IDS) | set(SOURCE_COMMANDS))
 
 # No TURN_ON/TURN_OFF: the speaker has no usable power state (STBY is 1 even
-# while playing) and no wake command, so a power button would do nothing.
+# while playing). V44 wake and standby are separate momentary buttons.
 SUPPORT = (
     MediaPlayerEntityFeature.VOLUME_SET
     | MediaPlayerEntityFeature.VOLUME_STEP

@@ -1,6 +1,12 @@
 {
   "entity": {
     "button": {
+      "wake": {
+        "default": "mdi:power-on"
+      },
+      "standby_now": {
+        "default": "mdi:power-sleep"
+      },
       "check_p100": {
         "default": "mdi:speaker"
       },
@@ -65,6 +71,12 @@
       }
     },
     "binary_sensor": {
+      "multiroom_mode": {
+        "default": "mdi:speaker-multiple"
+      },
+      "auto_firmware_updates": {
+        "default": "mdi:update"
+      },
       "kleernet_paired": {
         "default": "mdi:speaker-multiple",
         "state": {

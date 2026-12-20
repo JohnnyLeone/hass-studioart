@@ -20,16 +20,18 @@ picked up by the app just as fast.
 - Source selection: Presets 1–5, Bluetooth, Analog IN (AirPlay and Spotify
   show up automatically when a device connects)
 - Now-playing info: track, artist, album, cover art and progress bar
-- Play radio streams and URLs, browse Home Assistant's media library
+- Play radio streams and URLs, browse Home Assistant's media library.
+  The player shows **URL stream** when the speaker reports source 31.
 - Text-to-speech announcements (see below)
 
 **Sound & behaviour controls**
 
-- Loudness (adaptive bass correction), Bass boost, Max volume limit
+- Loudness (adaptive bass correction), Bass boost setting, Max volume limit
 - Aux-In trigger (auto-switch to Aux when a signal is present) and its high
   sensitivity option
 - Auto power on, Power-on source, Switch L/R channel
 - A100 standby timer with 15, 30, 45 and 60 minute presets and a countdown sensor
+- Optional **Wake** and **Standby now** buttons for A100 controller V44
 
 **Multi-room**
 
@@ -45,8 +47,10 @@ picked up by the app just as fast.
 **Diagnostics**
 
 - Battery level and charging status (for the speaker and its paired partner)
-- Wi-Fi network and signal quality, IP address, LS9 firmware version and
-  reported controller and Kleernet versions on the device card
+- Wi-Fi network, signal quality, measured signal strength in dBm and IP address
+- LS9 firmware version and reported controller and Kleernet versions on the device card
+- Optional last reported audio sample rate, multi-room mode and automatic
+  firmware update settings
 
 ## Installation
 
@@ -128,21 +132,40 @@ data:
   entry_id: "YOUR_CONFIG_ENTRY_ID"
 ```
 
-## Good to know
+## Controller features and diagnostics
 
-- **No power button.** The speaker reports no usable power state and has no
-  network wake command, so the media player deliberately has no on/off.
-  Standby can still be triggered with the `revox_studioart.send_command`
-  service (`ascii: timerstandby`).
+**Wi-Fi signal strength** shows a reading in dBm alongside the speaker's
+existing quality label. A reading of −60 dBm is stronger than −70 dBm.
+The integration requests a reading about once a minute while the sensor
+is enabled. After two minutes without a fresh reading it shows unknown.
+
+The following entities start disabled. Open the speaker in **Settings →
+Devices & services → Revox STUDIOART**, expand the disabled entities and
+enable the ones you want.
+
+| Entity | What it does |
+|---|---|
+| Last reported audio sample rate | Shows the last output rate in Hz announced during this connection. It can remain unknown until a stream starts. |
+| Multi-room mode | Reads the controller's stored mode flag. Use **Partner speaker paired** for Kleernet pairing status. |
+| Automatic firmware updates | Reads the speaker's preference. This sensor never checks for or installs firmware. |
+| Wake | Requests a wake-up while the speaker is reachable on the network. A powered-down network module cannot receive it. |
+| Standby now | Requests immediate standby. Use **Start standby timer** for a delayed action. |
+
+The two flags and two buttons require the V44 controller reporting MCU
+type 1. The power actions come from controller firmware analysis and still
+need a live standby/wake test. The media player has no power toggle because
+the speaker's standby flag stays set even during playback.
+
+## Good to know
 - **Battery while charging.** The speaker doesn't report a percentage while
   charging. The battery sensor then holds the last known level (marked with a
   charging icon and a `soc_is_last_known` attribute), and the separate
   *Battery charging* binary sensor carries the app's "Charging" status.
-- **Loudness** adjusts bass at low volumes on the A100. **Bass boost** is a
-  separate switch. A paired A100 reported its setting even without a B100,
-  but the controller firmware only stores and reports it: no code path
-  sends it to the DSP. An in-room test on two A100s matched that. The A100
-  has no bass or treble command.
+- **Loudness** adjusts bass at low volumes on the A100. **Bass boost setting**
+  is now under Configuration and keeps its existing entity ID. On two
+  A100s without a B100, the V44 controller stores and reports the setting.
+  We found no path to the DSP and no clear bass change in the room test.
+  The A100 has no bass or treble command.
   The Studioart app's tone controls belong to the S100. See
   [the A100 tests](docs/HARDWARE.md#a100-tone-and-bass-controls).
 - Home Assistant uses the last saved value for **Max volume limit** and
