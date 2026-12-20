@@ -726,3 +726,81 @@ def test_transient_source_zero_push_is_ignored(api):
 def test_merge_state_unchanged_values_return_same_object(api):
     st = api.RevoxState(volume=10, channel="STEREO")
     assert api.merge_state(st, {"volume": 10, "channel": "STEREO"}) is st
+
+
+def _luci_frame(op: int, payload: bytes, *, good_crc: bool = True) -> bytes:
+    import binascii
+
+    head = bytes([0x00, 0x00, 0x02]) + op.to_bytes(2, "big") + b"\x00"
+    length = len(payload).to_bytes(2, "big")
+    crc = binascii.crc_hqx(head + length + payload, 0)
+    if not good_crc:
+        crc ^= 0xFFFF
+    return head + crc.to_bytes(2, "big") + length + payload
+
+
+def test_checksum_error_is_a_skippable_revox_error(api):
+    async def read():
+        reader = asyncio.StreamReader()
+        reader.feed_data(_luci_frame(0x97, b"-67", good_crc=False))
+        reader.feed_data(_luci_frame(0x97, b"-68"))
+        with pytest.raises(api._EventChecksum):
+            await api.RevoxStudioArtClient._read_event_frame(reader)
+        # the bad frame was consumed in full, so the next one reads cleanly
+        return await api.RevoxStudioArtClient._read_event_frame(reader)
+
+    assert asyncio.run(read()) == (0x97, 0, b"-68")
+    assert issubclass(api._EventChecksum, api.RevoxError)
+
+
+def test_out_of_sync_header_is_not_skipped(api):
+    async def read():
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\x01\x02" + _luci_frame(0x97, b"-67")[2:])
+        await api.RevoxStudioArtClient._read_event_frame(reader)
+
+    with pytest.raises(api.RevoxError, match="out of sync") as err:
+        asyncio.run(read())
+    assert not isinstance(err.value, api._EventChecksum)
+
+
+def test_event_loop_skips_a_single_bad_frame(api):
+    client = _client(api)
+    dispatched = []
+    client._close = AsyncMock()
+    client._dispatch_event = lambda op, status, payload: dispatched.append(
+        (op, payload)
+    )
+
+    async def run():
+        reader = asyncio.StreamReader()
+        reader.feed_data(_luci_frame(0x32, b"19", good_crc=False))
+        reader.feed_data(_luci_frame(0x32, b"25"))
+        reader.feed_eof()
+        client._open = AsyncMock(return_value=(reader, Mock(drain=AsyncMock())))
+        task = asyncio.ensure_future(client._event_loop())
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if dispatched:
+                break
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert dispatched == [(0x32, b"25")]
+
+
+def test_next_and_previous_track_inject_swipe_keys(api):
+    client = _client(api)
+    client.async_send_cmd = AsyncMock()
+
+    async def run():
+        await client.next_track()
+        await client.previous_track()
+
+    asyncio.run(run())
+    assert client.async_send_cmd.await_args_list == [
+        call("keyvalue 31"),
+        call("keyvalue 30"),
+    ]

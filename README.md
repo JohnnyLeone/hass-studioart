@@ -17,6 +17,8 @@ picked up by the app just as fast.
 **Media player**
 
 - Volume, mute, play/pause
+- Next / previous track while AirPlay or Spotify is playing (the same as a
+  sideways swipe across the speaker's Play/Pause key)
 - Source selection: Presets 1–5, Bluetooth, Analog IN (AirPlay and Spotify
   show up automatically when a device connects)
 - Now-playing info: track, artist, album, cover art and progress bar
@@ -158,11 +160,43 @@ reachable on the network. **Wake** unmuted, restored the volume and resumed
 playback. The media player has no power toggle because
 the speaker's standby flag stays set even during playback.
 
+## The speaker's touch panel
+
+The A100 has four round touch keys. The numbers 1–5 above them are lights,
+not keys. They show the selected preset and, for two seconds after a volume
+change, the volume level.
+
+| Gesture | Action |
+|---|---|
+| Tap Play/Pause | Play or pause |
+| Swipe sideways across Play/Pause | Left to right: next track. Right to left: previous track |
+| Hold Play/Pause | Switch the speaker off |
+| Tap + / − | Volume up or down. Hold to keep changing it, faster the longer you hold |
+| Tap the music key | Next source (network, Bluetooth, Analog IN …) |
+| Hold the music key | Step through the presets while the preset light blinks |
+| Swipe sideways across the music key | Next or previous preset |
+
+Double or triple taps do not skip tracks: taps closer than about 0.2 s count
+as one. The media player's **Next / Previous** buttons do the same as the
+swipe. They appear while AirPlay or Spotify is playing, the sources in which
+the speaker passes the skip on to the playing app.
+
 ## Good to know
 - **Battery while charging.** The speaker doesn't report a percentage while
   charging. The battery sensor then holds the last known level (marked with a
   charging icon and a `soc_is_last_known` attribute), and the separate
   *Battery charging* binary sensor carries the app's "Charging" status.
+- **Battery "full".** On the adapter the speaker stops charging once the pack
+  is full and reports it as full until the pack has dropped about 0.4 V. It
+  then charges again. On battery the percentage is computed from the pack
+  voltage. Below about 11 % the speaker switches to a low-battery state.
+- **Battery standby.** On battery, an idle speaker puts its controller into
+  deep sleep after about 10 seconds. It never does this on the adapter.
+- **Partner battery.** The paired speaker's battery level comes over the
+  Kleernet radio, the same way the app gets it.
+- **Kleernet wireless band.** *Automatic* lets the speaker choose: it moves
+  the radio to 5.2 GHz when your Wi-Fi uses an upper 5 GHz channel (112 and
+  above) and to 5.8 GHz otherwise. The fixed options force one band.
 - **Loudness** adjusts bass at low volumes on the A100. **Bass boost setting**
   is now under Configuration and keeps its existing entity ID. On two
   A100s without a B100, the V44 controller stores and reports the setting.
@@ -235,6 +269,13 @@ python3 tools/revox_cli.py 192.168.42.163 status
 
 The `revox_studioart.send_command` service exposes the raw ASCII and binary
 command channels for experiments from within Home Assistant.
+
+Two more research tools live in `tools/`:
+[`host_link_log.py`](tools/host_link_log.py) reads the network module's own
+log of its link to the controller (read-only, over telnet or SSH), and
+[`ssclient`](tools/ssclient/README.md) is a small test client for the
+speaker's audio-focus service. It takes the audio output the way AirPlay
+does and is the groundwork for a native Sendspin player.
 
 Tests come in two suites: `pytest` runs the protocol tests (no Home Assistant
 needed), and `pytest tests_ha` runs the integration against a real Home

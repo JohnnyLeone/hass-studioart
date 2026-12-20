@@ -170,7 +170,7 @@ command `0xFF` console frame unless the row says otherwise.
 | `volumedb` | unclear | The decompiled branch is tangled with the `source preset` path. Not tested |
 | `testtimerstby N` | action | Arms the standby timer in mode 1 with value N. Unlike `timerstandby` it does not save to NV or tell the LS9 |
 | `multiroom N` | action | Sets the multiroom flag and pushes group 2 `0x48`, the same state as the `0x47`/`0x48` multiroom mode |
-| `keyvalue N` | action | Injects key code N into the button handler and forwards `keyvalue N` to the LS9 |
+| `keyvalue N` | action, **live** | Injects key code N into the touch-key handler, exactly like a touch (see the [key codes](HARDWARE.md#controller-firmware-image)), and echoes `keyvalue N`. `keyvalue 31` / `30` skip to the next / previous track in Spotify (controller sends LUCI `Play Control` `NEXT` / `PREV`) |
 | `spotifysave N` | action | N < 5: sends `FAV_SAVE:N` to the LS9 (LUCI `0x46`) and saves the current Spotify item to favourite N |
 | `spotifyplay N` | action | N < 5: plays Spotify favourite N |
 | `disableAutoSwitchAux 0\|1` | action | Turns automatic switching to Analog IN off or on and forwards the setting to the LS9 |
@@ -561,6 +561,7 @@ is distinct from `0x52`, which can initiate an update and is never polled.
 | `sensor` Last reported audio sample rate | LUCI `0xE6` push, decimal Hz | Captured `48000` |
 | `binary_sensor` Automatic firmware updates / Multi-room mode | group 2 reads `0x44` and `0x47` | V44, read-only |
 | `button` Wake / Standby now | group 2 `0x33` empty / `0x4D` value 0 | **Verified on a live A100 V44 pair** |
+| `media_player` next / previous track | ASCII `cmd keyvalue 31` / `30`, offered while the source is AirPlay (1) or Spotify (4) | **Verified on a live speaker** (Spotify) |
 | `switch` Aux-In trigger | binary set `0x9E` **inverted** ("disable auto aux"), state = Kleernet `DisAutoAux` | **Verified on a live speaker** |
 | `binary_sensor` Partner speaker paired | `paired[]` from group 3 / `0x03` (**not** event `0x67`) | **Packet-capture verified** |
 | `button` Pair speaker | group 3 / `0x01` (enter Kleernet pairing mode) | **Verified on a live speaker** |

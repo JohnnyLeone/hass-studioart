@@ -32,6 +32,13 @@ SOURCE_ID_TO_NAME: dict[int, str] = {v: k for k, v in SOURCE_IDS.items()}
 SOURCE_ID_TO_NAME[1] = "AirPlay"
 SOURCE_ID_TO_NAME[4] = "Spotify"  # activates via Spotify Connect, display-only
 SOURCE_ID_TO_NAME[31] = "URL stream"  # cmd url, including TTS and radio streams
+# The controller sends LUCI "DMR Start" when source 2 becomes active (firmware V44).
+SOURCE_ID_TO_NAME[2] = "DLNA"  # display-only, starts from a DLNA controller
+
+# Sources in which the controller forwards next/previous to the renderer as
+# LUCI Play Control. Verified live with Spotify; AirPlay takes the same path.
+# Source 2 and sources above 30 push group 2 0x3E/0x3F to clients instead.
+SKIP_SOURCE_IDS: frozenset[int] = frozenset({1, 4})
 
 SOURCE_COMMANDS: dict[str, str] = {
     "Preset 1": "source preset 0",

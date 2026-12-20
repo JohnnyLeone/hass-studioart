@@ -240,12 +240,26 @@ _PUSH_ONLY_FIELDS = (
 _TOGGLE_FIELDS = ("loudness", "aux_high_sensitivity")
 
 
+# Consecutive event frames with a bad CRC that are skipped before reconnecting.
+_MAX_BAD_FRAMES = 3
+
+# Touch-panel key codes accepted by ``cmd keyvalue`` (controller V44). They act
+# exactly like a swipe across the Play/Pause key: in AirPlay and Spotify the
+# controller sends LUCI Play Control NEXT / PREV to the renderer.
+KEY_NEXT_TRACK = 31
+KEY_PREVIOUS_TRACK = 30
+
+
 class RevoxError(Exception):
     """Raised when communication with the speaker fails."""
 
 
 class _EventIdle(Exception):
     """No push frame arrived within the idle window (not an error)."""
+
+
+class _EventChecksum(RevoxError):
+    """One event frame failed its CRC. The frame was read in full and can be skipped."""
 
 
 @dataclass
@@ -813,6 +827,14 @@ class RevoxStudioArtClient:
     async def pause(self) -> None:
         await self.async_send_cmd("pause")
 
+    async def next_track(self) -> None:
+        """Skip forward, as a swipe across the Play/Pause key does."""
+        await self.async_send_cmd(f"keyvalue {KEY_NEXT_TRACK}")
+
+    async def previous_track(self) -> None:
+        """Skip back, as a swipe across the Play/Pause key does."""
+        await self.async_send_cmd(f"keyvalue {KEY_PREVIOUS_TRACK}")
+
     async def play_url(self, url: str) -> None:
         await self.async_send_cmd(f"url {url}")
 
@@ -955,7 +977,10 @@ class RevoxStudioArtClient:
             try:
                 async with asyncio.timeout(_REPLY_TIMEOUT):
                     while True:
-                        rop, _st, rpl = await self._read_event_frame(reader)
+                        try:
+                            rop, _st, rpl = await self._read_event_frame(reader)
+                        except _EventChecksum:
+                            continue
                         if rop == op:
                             return rpl.decode("utf-8", "replace")
             except (TimeoutError, _EventIdle):
@@ -1015,6 +1040,9 @@ class RevoxStudioArtClient:
         except TimeoutError as err:
             raise _EventIdle from err
         # [00 00 VV][op16 BE][ST][crc16][len16 BE]
+        if header[:2] != b"\x00\x00":
+            # The length field cannot be trusted either, so the stream is lost.
+            raise RevoxError("LUCI frame out of sync")
         op = int.from_bytes(header[3:5], "big")
         status = header[5]
         length = struct.unpack(">H", header[8:10])[0]
@@ -1023,7 +1051,7 @@ class RevoxStudioArtClient:
             payload = await asyncio.wait_for(reader.readexactly(length), timeout=4.0)
         crc = int.from_bytes(header[6:8], "big")
         if crc and crc != binascii.crc_hqx(header[:6] + header[8:] + payload, 0):
-            raise RevoxError("LUCI frame checksum mismatch")
+            raise _EventChecksum("LUCI frame checksum mismatch")
         return op, status, payload
 
     async def _event_loop(self) -> None:
@@ -1043,6 +1071,7 @@ class RevoxStudioArtClient:
                 writer.write(_build_event_frame(_EV_HANDSHAKE))
                 writer.write(_build_event_frame(_EV_VOLUME, version=0x01))
                 await writer.drain()
+                bad_frames = 0
                 while True:
                     try:
                         op, status, payload = await self._read_event_frame(reader)
@@ -1051,6 +1080,19 @@ class RevoxStudioArtClient:
                         writer.write(_build_event_frame(_EV_VOLUME, version=0x01))
                         await writer.drain()
                         continue
+                    except _EventChecksum:
+                        # A single corrupt frame is skipped. Several in a row
+                        # mean the stream is out of step, so reconnect.
+                        bad_frames += 1
+                        _LOGGER.debug(
+                            "%s: skipped event frame with bad checksum (%d in a row)",
+                            self._host,
+                            bad_frames,
+                        )
+                        if bad_frames > _MAX_BAD_FRAMES:
+                            raise
+                        continue
+                    bad_frames = 0
                     self._dispatch_event(op, status, payload)
             except asyncio.CancelledError:
                 raise
