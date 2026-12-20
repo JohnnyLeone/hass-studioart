@@ -103,7 +103,9 @@ The serial device remained connected throughout.
 The log's running timestamp continued across the LS9 restart. This suggests
 the logger stayed powered independently. The capture contains controller
 diagnostics, with no identifiable Linux bootloader or kernel console.
-`DSP20E` and `D83` are log labels. Exact chip part numbers remain unknown.
+`DSP20E` and `D83` are log labels. `DSP20E` names one of three DSP programs,
+and the chip is most likely an Analog Devices ADAU1761. See
+[DSP chip and programs](#a100-dsp-chip-and-programs).
 
 The DSP initialisation in that restart logged these parameters in order.
 They are a checklist for a replacement controller. The unit and meaning in the
@@ -122,6 +124,77 @@ last column are inferences unless the log states them.
 | `DSP20E ch` | 1 | Matches the partner's `channel` 1 |
 | `DSPD amp mute` | 0 before `READY_FINISH`, 1 again 1.4 s later | Probably an amplifier mute, separate from `DSP20E Mute` |
 | `DSP20E Mono` | | Applied after the Kleernet partner linked |
+
+### A100 DSP chip and programs
+
+The controller drives the DSP over its bit-banged I²C bus (PA20/PB17) at
+8-bit address `0x70` (7-bit `0x38`). The writer at `0x3AE5C` sends a 16-bit
+register address and then the data. Its boot sequence writes:
+
+- `0x4000` (1 byte), then `0x4002` (6 bytes)
+- a run of control registers from `0x4008` to `0x4036`
+- `0x40C0`–`0x40F9`, including `0x40EB`, `0x40F5` and `0x40F6`
+- program RAM from `0x0800` in five chunks
+- parameter RAM from `0x0000`
+
+That is the register map of the Analog Devices **ADAU1761** SigmaDSP codec
+as SigmaStudio exports it:
+
+| Address | ADAU1761 register |
+|---|---|
+| `0x4000` | clock control |
+| `0x4002` | PLL control (6 bytes) |
+| `0x40EB` | DSP sampling rate |
+| `0x40F5`, `0x40F6` | DSP enable and DSP run |
+| `0x40F2`–`0x40F4` | serial routing and pin setup |
+| `0x40F8`, `0x40F9` | serial-port sampling rate and clock enable |
+| `0x4036` | dejitter control |
+
+The I²C address is one of the four the ADAU1761 supports, and the program
+sizes fit its 1024-instruction RAM. The chip itself was not inspected, and
+the related ADAU1781 uses a similar register layout. So read this as
+"ADAU1761 family". The B100 uses a different chip, an ADAU1701-style part
+at `0x68` (see [B100 firmware (V15)](#b100-firmware-v15)).
+
+**Three programs.** The selector at `0x3A73C` loads one of three complete
+downloads, each twice with 100 ms in between:
+
+| Mode | Log | Loader | Program RAM | Parameter RAM | Selected when |
+|---|---|---|---|---|---|
+| 0 | `DSP20E Init` | `0x2D818` | 4860 bytes (972 instructions) | 1548 bytes (387 words) | Default: no B100, or Bass Boost off |
+| 1 | `DSP21E Init 2_1` | `0x2DAB8` | 4180 bytes (836 instructions) | 1176 bytes (294 words) | A B100 is linked **and** Bass Boost is on |
+| 2 | `DSPTE Init` | `0x2DD54` | 710 bytes (142 instructions) | 104 bytes (26 words) | Factory test mode (shell `Enter into test mode`) |
+
+The decision is made at `0x2B124`–`0x2B20A`, in the same block that sets
+the B100 crossover to 70 or 14:
+
+1. Test mode (`0x20000150` + 9) selects mode 2.
+2. Otherwise, if a B100 is stored (`0x20001B74`) and the Bass Boost flag is
+   set (`0x3D8A8`), the controller selects mode 1.
+3. Otherwise it selects mode 0, unless the current source (`0x20001324` +
+   `0x31`) is 30. In that case the previous mode stays.
+
+The chosen mode is kept at `0x20000150` + 17. When it changes, the main
+loop (`0x30F66`) calls `0x3A334`. That routine logs `DSPA mode:%d %d`,
+reloads the program, then reapplies tone 0, the stored channel and stereo
+settings, loudness, volume and delay (`0x37098`).
+
+What that means for a paired B100:
+
+- **Bass Boost off:** the A100 keeps its stereo program and the B100 sits
+  at 50 Hz (code 14). The sub only extends the bottom octave.
+- **Bass Boost on:** the A100 switches to the 2.1 program, and the B100
+  moves to 123 Hz (code 70). This is presumably a real 2.1 split with a
+  high-pass in the A100, but the program contents were not decoded.
+
+The mode also travels in partner messages. The A100 partner handler
+stores a mode of 0–2 from an incoming message (`0x2ABF4`), so a secondary
+probably follows the chief. Byte 7 of the B100
+mute and unmute messages carries it too, but the B100 ignores it.
+
+Each program is a SigmaStudio export embedded in the image. Decoding the
+parameter maps is the next step for a replacement controller: the
+existing tone parameter 9 (below) is one entry of the `DSP20E` map.
 
 ### DSP20E and the two A100 speakers
 
@@ -359,9 +432,13 @@ manual's nominal 52 Hz and 120 Hz.
 - **Info block.** When a B100 links, it reports its radio version
   (`B100:D83 ver`), MCU version (`B100:MCU ver`), crossover, phase, gain, ID
   and name. These fill the B100 entry in `paired[]`.
-- **Volume follows the A100.** The type-1 mute and unmute messages (subs 3
-  and 4) carry the A100's current volume in byte 6, plus a stored setting
-  (byte 5) and a runtime flag (byte 7) not yet identified.
+- **Volume and Loudness follow the A100.** The type-1 mute and unmute
+  messages (subs 3 and 4, builder `0x31E40`) carry the A100's **Loudness**
+  setting in byte 5 (getter `0x3DB30`, the same one that `set loudness`
+  at `0x39B88` reports back) and its current volume in byte 6. Byte 7 is
+  the A100's [DSP program mode](#a100-dsp-chip-and-programs) (0 stereo,
+  1 2.1, 2 test), which the B100 ignores. See
+  [what the B100 does with them](#b100-firmware-v15).
 - **Service shell.** `D83 set-sub` writes the same structure (`0x20001B58`):
   "volume" at +`0x1E`, crossover at +`0x1F`, phase at +`0x20` and a fourth
   value at +`0x1D`. It rejects values of 64 and above. The network path
@@ -465,14 +542,37 @@ from the partner messages. With the loudness flag set (`0x20000304`), the
 firmware treats volumes whose table value is 30–80 (−70 to −20 dB)
 differently. It holds the main gain at −20 dB and moves the rest of the
 attenuation to a second path at `0x52`, switched in with `0x54`/`0x55`.
-That path is presumably a loudness contour. The B100 parser logs
-`loudness_flag` from the partner messages. The likely source is the A100's
-own [Loudness](#a100-tone-and-bass-controls) setting, perhaps the
-unidentified stored byte 5 of the mute and unmute messages. This is
-untested.
+That path is presumably a loudness contour. The flag is the A100's own
+[Loudness](#a100-tone-and-bass-controls) setting. Both firmwares agree:
+the A100 puts it in byte 5 of every mute and unmute message, and the
+B100 stores that byte as `loudness_flag`. So switching Loudness on the
+A100 also changes the B100's volume curve, from the next play or pause
+on. This is static analysis only. It was not measured.
 
 **Bass Boost** does not exist in the B100. The A100 switches the crossover
 code between 14 and 70 (50 Hz and 123 Hz).
+
+**Partner messages as the B100 sees them.** The parser at `0x08006844`
+reads the radio's buffer. Offsets below count from the `0x0F` byte, so the
+A100's "byte 5" is offset 3 here.
+
+| Message | B100 action |
+|---|---|
+| `?` `0xA1` 1 / 2 | Logs `D83 MU` / `D83 CU` (radio role) |
+| `?` `0xA2` *v* | Stores and logs the radio version (`D83 software Version: V%d`) |
+| `?` `0xA3`, `0xA4` | Pairing and link state. They update a link byte, switch the mute and call `0x080058E8` |
+| `0x0F 0x01 0x01` | Info request (A100 `get all info`). Calls `0x080058E8`, probably the info reply |
+| `0x0F 0x01 0x02` + ID | `remove link`: if the ID matches, the B100 forgets the pairing |
+| `0x0F 0x01 0x03` / `0x04` | Mute or unmute the wireless path (DSP word `0x42`). Offset 3 → loudness flag, offset 4 → volume (ignored above 100) |
+| `0x0F 0x01 0x05` + ID + *v* | Crossover code (rejected above 100) |
+| `0x0F 0x01 0x06` + ID + *v* | Phase code (rejected above 100), saved |
+| `0x0F 0x01 0x07` + ID + name | Stores a 12-byte name and saves it |
+| `0x0F 0x01 0x08` + ID + *v* | Gain byte, saved |
+| `0x0F 0x10` *type* · *cross* *phase* *gain* | One sync frame with master type (1 or 2), crossover, phase and gain. A100 V44 has no builder for this type, so it probably comes from the S100 |
+
+The ID-carrying messages compare 9 bytes at offset 3 with the stored
+partner before acting. That matches the A100 builders, which put the
+B100's ID before the value.
 
 **Other behaviour.**
 
@@ -1414,7 +1514,7 @@ when off. **Switching it on plays a continuous single tone.** On 2026-12-20 the
 listener identified it as the same tone the A100 repeats in Kleernet pairing
 mode and other status modes. So parameter 9 gates the DSP's built-in tone
 source. The 4-byte 5.23 format is typical of Analog Devices SigmaDSP parameter
-RAM, an inference about the DSP20E part. The other caller enables the tone
+RAM, which fits the [ADAU1761-family](#a100-dsp-chip-and-programs) register map. The other caller enables the tone
 only after capping the volume at 20, consistent with status beeps. The DSP
 initialisation (`FUN_00037098`) sets tone 0, applies the stored L/R and stereo
 settings and volume. It then sets the **912-sample delay for network
