@@ -152,8 +152,10 @@ enable the ones you want.
 | Standby now | Requests immediate standby. Use **Start standby timer** for a delayed action. |
 
 The two flags and two buttons require the V44 controller reporting MCU
-type 1. The power actions come from controller firmware analysis and still
-need a live standby/wake test. The media player has no power toggle because
+type 1. A live test on an A100 pair confirmed both power actions. **Standby
+now** paused AirPlay playback, muted both speakers and kept the speaker
+reachable on the network. **Wake** unmuted, restored the volume and resumed
+playback. The media player has no power toggle because
 the speaker's standby flag stays set even during playback.
 
 ## Good to know

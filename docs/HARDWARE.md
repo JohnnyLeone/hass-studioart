@@ -509,8 +509,9 @@ restarted and its clock was not yet set.
 
 The controller's USB log for the same restart shows `LS9 Reboot OK`, then the
 DSP initialisation, then the Kleernet radio choosing `Band Channel 6` and
-later `5`. A radio that learns the Wi-Fi channel first probably uses it to
-avoid interference. That is an inference. The controller holds the Wi-Fi
+later `5`. The firmware confirms that it moves the radio away from the
+Wi-Fi channel (see [below](#what-the-controller-does-with-ls9-messages)).
+The controller holds the Wi-Fi
 passphrase, so a dump of its flash may contain it.
 
 **Steady state.** About every 20 s the controller sends `netstatus` and an
@@ -522,6 +523,108 @@ it also sends `SETSTEREO` on `speaker type` (`0x6A`). The LS9 replies with
 a `0x67` push follows every multi-room read.** A network volume change makes
 the controller push the new value to the LS9 with `volume control` (`0x40`).
 NV reads by network clients on `0xD0` are also copied to the controller.
+
+### What the controller does with LS9 messages
+
+A single function at `0x23A40` in the V44 controller image handles every
+LUCI frame from the LS9. The table lists every message ID it reacts to.
+Names come from the `luci_service` message table. Any other ID is ignored.
+This is the receive side that open firmware on the LS9 must reproduce to
+keep the stock controller working. Statically derived, not traced on the
+wire.
+
+| ID | LUCI name | Type | What the controller does |
+|---|---|---|---|
+| `0xAAAA` | `UART_READY` | push | Resets its link state and queues five startup jobs (`0x20`, `0x57`, `0x62`, `0x3F`, `0x54`). This starts the boot handshake shown above |
+| `0x05` | `Version info` | reply | Stores 6 bytes as the LS9 version (`3957`) |
+| `0x5A` | `Device Name` | any | Stores up to 31 bytes as the speaker name |
+| `0x5B` | `Device Mac ID` | push | `Eth0:` or `Wlan0:` followed by a MAC stores that MAC. Any other payload is the IP address and logs `connect wlan OK` |
+| `0x7C` | `netstatus` | push | Parses `n#1,n#2,…`, updates the network state and LEDs |
+| `0x97` | `RSSI` | reply | Stores the dBm value, rates it 1–4 and pushes group 2 `0x54` `{"RSSI":n}` when the rating changes |
+| `0xFD` | `DeviceBandwidth` | push | Stores the Wi-Fi channel and picks the Kleernet band (below) |
+| `0xD0` | `NV Read` | push | `netif:` + `eth0`/`wlan0`/`auto`, and the `ssid:` and `passphrase:` values, which it keeps |
+| `0x67` | `ddms status` | push | `MASTER`/`SLAVE`/`FREE` and `STEREO`/`LEFT`/`RIGHT` set the multi-room role and channel |
+| `0x6F` | `Tunnel Start` | push | Clears a pending job |
+| `0x70` | `Tunnel Data` | push | Passes the payload to the port 50007 handler at `0x2262C` |
+| `0x2A` | `RemoteUI` | push | Parses the BrowseView/PlayView JSON |
+| `0x31` | `Current Time` | push | Marks the LS9 as playing and queues job `0x0B` |
+| `0x32` | `Current Source` | push | Stores the LS9 source number |
+| `0x33` | `Play Status` | push | Stores the first character. On `0`, which means playing, it makes the network the current source unless Analog IN (source 25) is selected |
+| `0x36` | `is play status value` | push | `success` or failure of the last play request |
+| `0x40` | `volume control` | push | Sets the speaker volume (clamped to 100) and saves it, unless muted or locked. **AirPlay and Cast volume reaches the amplifier this way** |
+| `0x0A` | `IsAllowedRequest` | push | Stores the requested LS9 source and queues an answer job |
+| `0x0B` | `IsAllowed` | push | Clears a pending job |
+| `0x46` | `host App control` | push | `GENERIC_FAV_PLAY_SUCCESS` confirms a favourite started |
+| `0x61` | `external input start stop` | push | Clears a pending job |
+| `0x72` | `RebootRequest` | push | Mutes, waits about 1.4 s through an amplifier and DSP sequence, then marks the LS9 as rebooting |
+| `0x8C`–`0x8F` | `WPS_STATUS`, `WPS Triggger`, `Wac start`, `Wac status` | push | Store the WPS and Wireless Accessory Configuration (WAC) setup states |
+| `0xD1` | `BT` | push | `GETREMOTENAME,` stores the phone's Bluetooth name (28 characters at most). `LOCALBTADDR,` stores the speaker's Bluetooth address. Two other payload lengths set connection states |
+| `0x42`, `0xABCD` | `Firmeware_progress`, unnamed | push | A 5-byte payload logs `Message-Box 66 (Firmware Upgrade Progress)` |
+| `0x45` | `RequestForFirmwareUpgrade` | push | Queues the update job `0x28` |
+| `0xDF` | `FirmUpg_reb_internet` | push | Sets the update state in the device status (below) |
+
+**The controller matches several payloads by length, not by text.** In
+`FirmUpg_reb_internet`, a 20-byte payload must be `NEW_UPDATE_AVAILABLE`.
+Other lengths map straight to `UpdateState` codes: 9 bytes → 1 (`NO_UPDATE`),
+14 → 2, 15 → 3 (6 if it starts with `C`, as in `CRC_CHECK_ERROR`), 13 → 4,
+22 → 5. The strings in brackets are LS9 strings of matching length, so that
+mapping is inferred. An LS9 replacement must send byte-exact strings.
+
+**Wi-Fi rating.** `RSSI` in the device status is computed from the dBm value:
+−44 dBm or better is 1, −45 to −64 is 2, −65 to −79 is 3, and −80 or worse is
+4. A reading of −67 dBm therefore shows as 3 (bad).
+
+**Kleernet band follows the Wi-Fi channel.** `DeviceBandwidth` stores the
+channel and classifies it: 1–13 as 2.4 GHz, 14–111 as lower 5 GHz, and 112
+or above as upper 5 GHz. When the radio frequency setting is 10, the
+default, the controller writes Kleernet register `0xCD` (`Band Channel %d`).
+Upper 5 GHz Wi-Fi gives 5, otherwise 6. The shell's help text
+`D83 fre (…4:24;5:52;6:58;…)` names 5 as the 5.2 GHz band and 6 as the
+5.8 GHz band. With Wi-Fi on channel 116 the radio therefore moves to 5.2 GHz.
+This matches the boot log, which shows `Band Channel 6` before the LS9
+reports the channel and `5` after.
+
+### What the controller sends to the LS9
+
+The controller builds every LUCI frame in one function at `0x37A70`:
+`AA AA [type] [id u16] 00 00 00 [length u16] [payload]`. **The status byte
+and the CRC field are always zero.** The LS9 accepts that because NV
+`CRCenable` is `false` and a zero CRC field skips the check. Port 50007
+replies and pushes go through `0x3A494`, which wraps the binary frame in
+`Tunnel Data` (`0x70`).
+
+Most requests come from a 104-slot job table at `0x28460`. Each job sends
+one fixed LUCI message. Other code queues a job by number, so the table is
+the complete list of fixed requests. Type 1 is a get, type 2 a set or
+command.
+
+| Area | Messages (job number in brackets) |
+|---|---|
+| Startup | `Host version info` `0x06` with `44` (`0x20`) or `0` (`0x45`), `Device Name` get `0x5A` (`0x57`), `NV Read` `READ_netif` (`0x62`), `Version info` get `0x05` (`0x3F`), `Device Mac ID` `0x5B` empty (`0x54`) or `IPADDR` (`0x53`), `CastVersionInfo` `0x07` (`0x55`), `DeviceBandwidth` `0xFD` (`0x56`), `Tunnel Start` `0x6F` `50007` (`0x1C`) |
+| Polling | `netstatus` `0x7C` (`0x03`), `RSSI` get `0x97` (`0x02`), `Current Source` get `0x32` (`0x01`), `net conf` get `0x7D` (`0x04`) |
+| Playback | `Play Control` `0x28`: `PLAY`, `PAUSE`, `RESUME`, `STOP`, `NEXT`, `PREV`, `MUTE`, `UNMUTE`. `Current Source` `0x32` `9` (`0x24`). `host App control` `0x46` `PLAYUSB` (`0x40`) |
+| Source arbitration | `IsAllowed` `0x0B` `1` or `0` (`0x07`, `0x08`). `Airplay Control` `0x0C`: `PREVENT`, `BUSY`, `ALLOW`, `AVAILABLE` (`0x4F`–`0x52`). `in start` `0x5F` / `in stop` `0x60`, `external input start stop` `0x61` `START`/`STOP`, `DMR Start` `0xE4` / `DMR Stop` `0xE3` |
+| Multi-room | `ddms` `0x64`: `SETMASTER`, `SETSLAVE`, `SETFREE`. `ddms ooh master` `0x65`, `ddms ooh slave` `0x66` |
+| Bluetooth | `BT` `0xD1`: `ENTPAIR`, `EXTPAIR`, `ENTCONNECTABLE`, `EXTCONNECTABLE`, `AUTOCON`, `ON`, `OFF`, `DISCONNECT`, `GETLOCALBTADDR`. `PairMode` `0xD7` `0`/`1`, `ShareMode` `0xD6` |
+| Network setup | `Wac start` `0x8E`, `Wac stop` `0x90`, `WPS Triggger` `0x8D`, `network link up or down status` `0x86` `LINKUP`/`LINKDOWN` |
+| NV | Reads `READ_ssid`, `READ_passphrase`, `READ_p2p_state`, `READ_DDMSOOHmode`, `READ_CUSTVersion`, `READ_Country`, `READ_BT_DeviceName`. Writes `WRITE_netif,wlan0`/`eth0`, `WRITE_telnet,0`/`1`, and `WRITE_fwdownload_xml,` with the normal or the `test/` update URL (`0x66`, `0x67`) |
+| Power and battery | `Gracefull Shutdown` `0x25` (`0x0B`), `OnReboot` `0x73` (`0x0E`), `BatteryPower` `0xE8` `TRUE`/`FALSE` (`0x43`, `0x44`) |
+| Update | `FirmUpg_reb_internet` `0xDF` `YES`/`NO`, `FwUpgrade` `0x41` `usbf,0,0,0`, `FirmwareUpgradeStart` `0xD3` `start`, `FORCED_UPDATE` `0xEE` `0,0,0,0` |
+| **Destructive** | `FACTORY_DEFAULT` `0x96` (`0x23`) |
+| Unused on the A100 | `Mic Control` `0xE9` (`ENABLE_MICS`, `DISABLE_MICS`, `START_MIC`, `STOP_MIC`). The A100 has no microphones, so this is shared code |
+
+A few messages carry computed payloads and are sent outside the table:
+`volume control` `0x40` with the new volume, `speaker type` `0x6A`
+`SETSTEREO`, `host App control` `0x46` with `FAV_SAVE:n` and `FAV_PLAY:n`,
+`net conf` `0x7D` from `cmd setwlan`, `Device Name` `0x5A` and
+`WRITE_BT_DeviceName,…` when the name changes, and `Remote key` `0x29`
+next to the `PLAYITEM:DIRECT:` string, probably for `cmd url`.
+
+**This matches the observed boot.** `UART_READY` queues jobs `0x20`,
+`0x57`, `0x62`, `0x3F` and `0x54`. Those are `Host version info`,
+`Device Name`, `READ_netif`, `Version info` and `Device Mac ID`, which are
+the first five controller frames in the [boot handshake](#traffic-observed-on-the-link)
+in the same order.
 
 ### Controller firmware update
 
@@ -680,8 +783,108 @@ them.
 | PA08 | Amplifier enable | `test amp` |
 | PB16 | Probably amplifier mute (`DSPD amp mute`) | Switched at the end of DSP init and around the beep mute sequence |
 | PB09, PA04 | Analog IN path selection | Set by the line-channel function (`DSP aux`, source 25) |
-| PB14 | Battery charge / output switch | `set bat charge`, `set bat output` |
+| PB14 | Battery charger control: driven low stops charging (`set bat output`), released (input, floating) allows charging (`set bat charge`) | `FUN_0003c9e0`, battery manager |
+| PB23 | Power adapter plugged in (`plug`), input | Battery manager at `0x2D570` |
+| PB22 | Adapter voltage present (`plug vol`), input. This one decides charging | Battery manager at `0x2D570` |
 | PA01, PA03, PA11, PA17, PA18, PA19, PB30 | Unassigned in this pass. Driven by helpers reached only through tables, possibly LEDs, power or LS9 reset. | |
+
+**Battery management.** A routine at `0x2D570` runs once a second. It reads
+PB23 and PB22 and compares the pack voltage with `batfull`, which defaults to
+**12.5 V**. `setvalue batfull` accepts 8.0–14.0 V and saves it to flash. The
+code keeps a battery state from 0 to 3. All thresholds below are relative to
+`batfull`.
+
+| State | When | Battery byte | Power LED pattern |
+|---|---|---|---|
+| 2, charging | Adapter voltage appears, or the pack stays below `batfull` − 0.4 V for 5 s | `254` | 8 / 7 |
+| 3, full | On the adapter, the pack stays above `batfull` for 5 s. PB14 goes low and charging stops | `255` | 6 / 5 |
+| 1, on battery | No adapter voltage | 0–100 | off |
+| 0, low | On battery and the charge is below 11 %, unless the pack is above `batfull` − 0.55 V | 0–100 | 3 / 2 |
+
+The two LED numbers come from two indicator routines (`0x39A68`, `0x39AC8`).
+Which LED each pattern drives is not known.
+
+The charge percentage is a straight line over 2.91 V:
+
+```text
+V > batfull − 0.15 V    → 100
+V ≤ batfull − 3.045 V   → 0
+otherwise               → (V − (batfull − 3.06 V)) / 2.91 V × 100
+```
+
+With the default 12.5 V that is 0 % at about 9.46 V and 100 % above
+12.35 V. This fits a three-cell lithium-ion pack. The chief A100 read
+12.125 V on its service port, about 92 %. It reported `255` because a full
+charge had ended and the pack had not yet dropped below 12.1 V, where
+charging starts again.
+
+The state also drives two other behaviours:
+
+- **Deep sleep on battery.** On battery, when two further idle conditions
+  hold, the controller logs `Sleep...` after 10 s, powers down the audio path
+  and waits for an interrupt. It logs `Sleep out...` on wake. It never sleeps
+  while the adapter is connected.
+- **Update guard.** When the LS9 reports update progress (`0x42`, or a
+  22-byte `FirmUpg_reb_internet`), the controller saves its settings and
+  restarts itself. It skips the restart in the low state.
+
+The `BatteryPower` (`0xE8`) `TRUE`/`FALSE` messages to the LS9 are jobs
+`0x43`/`0x44`. What queues them was not traced.
+
+**Touch keys.** The keys are read by a **Cypress CapSense MBR3** touch
+controller (CY8CMBR3108 or 3116 class) on a bit-banged I²C bus at 7-bit
+address `0x37`. The evidence:
+
+- At startup (`0x31F24`, log `TK Drv`) the controller reads the chip's
+  128-byte configuration from register `0x00` and compares it with a copy in
+  the image at `0x3428C`. If they differ, it writes the copy, saves it with
+  `CTRL_CMD` (`0x86`) = 2, reads `CTRL_CMD_ERR` (`0x89`) and `CONFIG_CRC`
+  (`0x7E`), then resets the chip with `CTRL_CMD` = `0xFF`.
+- The copy's CRC-16/CCITT (seed `0xFFFF`) over bytes 0–125 is `0xF7A1`. That
+  equals the little-endian value stored at `0x7E`, which is how MBR3 parts
+  check their configuration.
+- The configuration enables sensors CS0–CS7 (`SENSOR_EN` `0x00FF`) with
+  threshold 128 and debounce 3, and sets `I2C_ADDR` to `0x37`.
+
+The scanner (`0x346AC`) reads `BUTTON_STAT` (`0xAA`) and passes the 8-bit
+sensor state to three recognisers for taps, holds and swipes. The result is
+a key code from `0x00` to `0x23`. `cmd keyvalue N` puts a code into the same
+slot, so it acts exactly like a touch. The action table at `0x34874` gives
+these codes a meaning:
+
+| Code | Action |
+|---|---|
+| `0x01` | **Play/Pause** (live-verified, sensor bit `0x01`) |
+| `0x03` / `0x21` | Volume up by 2 / by 4 (probably the repeat while held), capped at 100 |
+| `0x05` / `0x22` | Probably volume down |
+| `0x13` | Wake (`cmd power 1`) when the speaker is off or in standby |
+| `0x14` | Power off (`cmd power 0`). Saves settings, tells the partner, logs `power off...` |
+| `0x1E` / `0x1F` | Previous / next track (logs `previous song` / `next song`) |
+| `0x1C` / `0x1D` | Swipe gestures from the recogniser at `0x2ACB8` |
+| `0x09`–`0x0E`, `0x1A`, `0x23` | Handled, not yet labelled. They involve the source, preset and mute states |
+
+All other codes do nothing.
+
+**Previous and next depend on the source.** In one controller state, not
+yet identified (flag helper `0x3D600`), the key goes to a routine at
+`0x39BE8` instead. Otherwise, when the controller's current source is 2 or
+above 30 (31 is a `cmd url` stream), the controller pushes group 2 `0x3E`
+(previous) or `0x3F` (next) through the tunnel to network clients, so the
+client that started the stream can skip. Otherwise it sends LUCI
+`Play Control` `PREV` or `NEXT` to the LS9. **No other key press is sent to
+the network.** Clients only see its effect, such as a volume change.
+
+**Live test, 2026-12-20.** The A100 panel has four touch keys (source and
+preset, volume down, volume up, Play/Pause) and LEDs for presets 1–5 (also
+the volume display), battery and status/source. Revox's panel diagram shows
+next/previous ("Vor / Zurück") as a gesture on the Play/Pause key. During a
+`cmd url` stream (source 31) on the chief A100, the Play/Pause key reported
+sensor bit `0x01`. Each touch became key code 1 and toggled play and pause.
+Touches less than about 200 ms apart merged into a single key. Slow and fast
+double- and triple-taps never produced code `0x1E`/`0x1F`, the
+`previous song`/`next song` log, or a `0x3E`/`0x3F` push. So the gesture that
+reaches those codes is still unknown. It may only be enabled in other
+sources. The tunnel push remains firmware-derived.
 
 **Kleernet radio control.** The radio module ("D83", firmware V3) is a
 register-style I²C slave at 7-bit address `0x40`. Each write is
@@ -691,6 +894,7 @@ register-style I²C slave at 7-bit address `0x40`. Each write is
 |---|---|---|
 | `0xCE` | power level 0–5 | RF power (`rf power %d`) |
 | `0xCA` | `1` or `0`, then `0x1E` | Probably the master/slave role. Followed by a radio reset. |
+| `0xCD` | band code | Frequency band: 5 = 5.2 GHz, 6 = 5.8 GHz. Set from the Wi-Fi channel (see [LS9 messages](#what-the-controller-does-with-ls9-messages)). |
 | `0xC1` | `1`, `4` | Enter pairing |
 | `0xC2` | none | Probably stop pairing or unpair |
 | `0x10` | `[length] 0x0F [type] [payload …]` | Application message to the partner. Type 1 carries the settings sync, for example B100 gain and cross after a group 3 set. Type 2 carries an A100 info block (`D83 A100 default tx`). |
@@ -755,8 +959,9 @@ checklist.
 5. Reproduce the DSP startup sequence, amplifier mute and Kleernet radio
    handling, which have no LUCI side.
 
-A logic-analyser capture of the real UART should confirm the byte layout,
-for example whether the controller sends zero CRCs.
+The firmware shows that the controller sends zero CRCs
+([send side](#what-the-controller-sends-to-the-ls9)). A logic-analyser
+capture of the real UART would still confirm the byte layout on the wire.
 
 ## Inspect the app with Wireshark
 
@@ -980,7 +1185,7 @@ replace `mcu/` with a host-link backend. That backend would:
 |---|---|---|
 | **Stock LS9, new controller firmware** | AirPlay 2, Google Cast and the **official** Spotify Connect. The LS9 ships Libre's `spotify` / `spotifySingleSpk`, and Libre is an approved Spotify integrator. | A controller image, recovery for the controller, and the full controller contract from this page |
 | **Stock LS9 plus added services** | Everything stock, plus whatever runs alongside `luci_service` | 40 MiB rootfs (the Invoke has 90 MiB), glibc 2.27 userland |
-| **Encore-style LS9 rootfs** | An open, auditable network stack | AirPlay, Cast and DLNA, which Encore lists as wanted but missing. Needs the host-link backend above. |
+| **Encore-style LS9 rootfs** | An open, auditable network stack | AirPlay, Cast and DLNA, which Encore lists as wanted but missing. Needs the host-link backend above, which must send the messages in [What the controller does with LS9 messages](#what-the-controller-does-with-ls9-messages). |
 
 Whichever route is chosen, **do not flash anything until USB recovery works
 on an A100**: the module's boot button, a USB wire past the Exar hub, and
@@ -1013,6 +1218,28 @@ small PulseAudio or PipeWire sink feeding the firmware's mixer. That
 realistically needs the kexec kernel and a newer glibc sysroot. Keeping the
 stock LS9 keeps official Spotify Connect without either.
 
+### Power actions on V44
+
+Tested on 2026-12-20 on the chief A100 of a Kleernet pair (controller V44,
+LS9 V3957, mains power) during AirPlay playback at volume 48. Network checks
+ran every 3 s and the service USB log ran alongside.
+
+| Time | Request | Controller log | Network side |
+|---|---|---|---|
+| 0 s | group 2 `0x4D`, value `0` (**Standby now**) | `ID:024d`, `D83 A100 mute` | Ports 50007 and 7777 open |
+| +3 s | | `DSP20E Mute:1`, `DSPD amp mute:1`, `standby`, source LED off, power LED 6, `D83 A100 mute`, `D83 B100 mute` | Playback `state` 1 → 0, AirPlay paused |
+| +3 s to +30 s | | | Both ports open, status reads answered |
+| +30 s | group 2 `0x33`, empty (**Wake**) | `ID:0233`, `Wakeup from 1;`, `DSPD amp mute:0`, `DSP20E Mute:0`, `touch ext:1`, LEDs back on | |
+| +31 s | | Volume ramp 0 → 48 (−15.94 dB), `D83 A100 unmute` | |
+| +33 s | | | Playback `state` 0 → 1 |
+| +35.5 s | | `LIBRE_BT_PLAY_PAUSE` | |
+
+The listener confirmed both speakers went quiet at standby and resumed at
+wake, matching the logs. This standby mutes the DSP, amplifier and Kleernet
+partner and pauses the network stream. The LS9 keeps running, so the speaker stays controllable over
+the network and wakes on `0x33`. That matches the firmware path: power action
+0 pauses a playing network source first, then always enters power state 9.
+
 ## Next experiments
 
 1. **Bass Boost below 125 Hz.** The in-room run found no change above
@@ -1020,12 +1247,14 @@ stock LS9 keeps official Spotify Connect without either.
    measurement microphone, to settle the 31–100 Hz region.
 2. **UART capture.** The LS9's log already shows the message flow. Find the
    host UART on the board and confirm the bytes with a logic analyser at
-   115200 baud, including whether CRCs are zero.
+   115200 baud. The firmware says the controller's CRCs are zero.
 3. **Controller identity.** Record the markings of the controller, DSP,
    amplifier and Kleernet module, and look for a programming header.
-4. **Power actions.** With playback stopped, verify whether the LS9 remains
-   reachable after V44 standby and whether a wake request restores playback
-   controls. Record network availability and the service log together.
+4. **Power actions.** Done on 2026-12-20, see
+   [Power actions on V44](#power-actions-on-v44). Still open: the same test
+   on battery power, on Analog IN, and with the partner A100 as the target.
+   On battery, the controller can enter deep sleep after 10 s idle (see
+   battery management under [controller firmware image](#controller-firmware-image)).
 5. **DSP20E channel test.** Compare a left-only and a right-only test signal
    at low volume before and after the L/R switch. Keep the Wi-Fi multi-room
    setting constant during this test.
@@ -1040,5 +1269,6 @@ stock LS9 keeps official Spotify Connect without either.
    flashing, whether a PC sees `1286:8174`.
 9. **Recovery first.** Before any on-device firmware trial, establish a
    documented recovery path and a restorable backup for that exact board. The
-   network image alone cannot restore the complete speaker, and the
-   controller image is not yet in hand.
+   network image alone cannot restore the complete speaker. The controller
+   application is in hand from the update files, but its 10 KB bootloader
+   is not.
