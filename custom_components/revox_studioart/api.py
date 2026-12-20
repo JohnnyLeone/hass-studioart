@@ -93,6 +93,7 @@ import binascii
 import contextlib
 import json
 import logging
+import math
 import re
 import struct
 import time
@@ -122,6 +123,22 @@ _B100_SETTINGS = {
     "phase": (0x0E, 100),
     "boost": (0x12, 1),
 }
+
+
+def b100_crossover_hz(code: int) -> int:
+    """Return the cutoff the B100 V15 firmware derives from a 0-100 code.
+
+    The firmware computes round(40 Hz * 1.0162**code) before building its
+    low-pass filters (docs/HARDWARE.md, "B100 firmware (V15)").
+    """
+    return math.floor(40.0 * 1.0162**code + 0.5)
+
+
+def b100_crossover_code(hz: float) -> int:
+    """Return the code whose cutoff is nearest to ``hz``, preferring the lower."""
+    return min(range(101), key=lambda code: (abs(b100_crossover_hz(code) - hz), code))
+
+
 _CMD_AUX_HIGH_SENS = (2, 0x41, 0x42)
 # Aux-In trigger state is NOT polled directly: it is the inverse of the
 # "DisAutoAux" field in the Kleernet JSON below.

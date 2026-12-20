@@ -317,8 +317,8 @@ Both paired status and an independent crossover read showed **14 → 70 → 14**
 when toggling Bass Boost on and off. These are raw codes. The manual's
 52 Hz and 120 Hz are nominal frequencies. The [B100 manual, p. 4](https://support-revox.de/download/167/studioart-b100-english/843/en-studioart-b100_v1-4-2.pdf#page=4)
 specifies 40–200 Hz for the **line input** knob. It has no function in
-wireless mode. The relationship between intermediate radio codes and
-measured cutoff frequencies remains unknown.
+wireless mode. The B100 firmware converts every code to hertz with one
+formula. See [B100 firmware (V15)](#b100-firmware-v15).
 
 **Direct crossover (live, 2026-12-20).** The [TCP test](PROTOCOL.md#direct-b100-crossover)
 set 15, then 42, then restored 14 with Bass Boost off throughout. Each
@@ -328,6 +328,187 @@ At `0x22DA2` it builds reply `0x030A` and then calls `0x31DD0` with
 subcommand 5. Even a rejected value takes the reply path, so check the
 returned value. This changes the B100 crossover code. The test did not
 establish a corresponding change to the A100's own high-pass filter.
+
+**Where the crossover frequency is decided (static, 2026-12-20).** The
+A100 side passes the code through unchanged:
+
+- **A100 controller.** The radio builders at `0x31E68` (crossover),
+  `0x31E8C` (phase) and `0x31EB2` (gain) copy the stored byte unchanged into
+  payload offset 14. Nothing is scaled. The B100 receives the 0–100 code
+  itself.
+- **Kleernet module firmware.** The A100 image embeds the radio's own
+  firmware at `0x2A6C` (100 272 bytes, header
+  `DARR83_CU-MU_BOOTLOADER_7674_01.00.22`, `library 0.48`, 8051 code). The
+  shell's `D83 download` routine (`0x32A30`) flashes it to the module in
+  256-byte chunks. One image serves both roles, chief (CU) and partner (MU).
+  A scan for monotonic tables of 14 or more 8-, 16- or 32-bit values found
+  none, so the module passes the settings on without filtering.
+- **S100 controller (V63), Studioart app, update server.** None of them
+  has a hertz scale. The S100 sends B100 gain and distance but no
+  crossover. The app has phase and gain functions but no crossover control.
+  The update manifests list no B100 image.
+
+The conversion happens in the B100's own MCU. Its firmware ships inside
+Revox's Windows B100 updater, and the [next section](#b100-firmware-v15)
+decodes it: **f = round(40 Hz × 1.0162^code)**. Code 14 (Bass Boost off)
+gives 50 Hz and code 70 (Bass Boost on) gives 123 Hz. That matches the
+manual's nominal 52 Hz and 120 Hz.
+
+**Other B100 settings in the A100 firmware.**
+
+- **Info block.** When a B100 links, it reports its radio version
+  (`B100:D83 ver`), MCU version (`B100:MCU ver`), crossover, phase, gain, ID
+  and name. These fill the B100 entry in `paired[]`.
+- **Volume follows the A100.** The type-1 mute and unmute messages (subs 3
+  and 4) carry the A100's current volume in byte 6, plus a stored setting
+  (byte 5) and a runtime flag (byte 7) not yet identified.
+- **Service shell.** `D83 set-sub` writes the same structure (`0x20001B58`):
+  "volume" at +`0x1E`, crossover at +`0x1F`, phase at +`0x20` and a fourth
+  value at +`0x1D`. It rejects values of 64 and above. The network path
+  accepts crossover up to 100, so the shell's 0–63 is a separate, older
+  limit. `setB100name` renames the B100 (type-1 sub 7). `subinfo`,
+  `get-sub` and `subclearcoco` read or clear the stored sub.
+- **Distance (delay)** exists only on the S100 path. The A100 never sends it.
+
+### B100 firmware (V15)
+
+Revox's B100 updater for Windows (V15) is a PyInstaller-packed Python 2.7
+program. It carries the subwoofer's MCU image as a 46 120-byte file. It was
+extracted statically and never run. Firmware and dumps stay private.
+
+**Updater protocol.** The updater talks to the B100's Micro-USB service
+port at 115200 baud:
+
+1. It sends `?` and waits for `Description` (the shell's help text).
+2. It waits for `Detect: 1`, which the B100 prints while the Pairing button
+   is held.
+3. It sends `reboot`, answers the bootloader's `Download` prompt with `1`,
+   waits for `CCC` and sends the image by YMODEM (1 KiB blocks, CRC-16).
+4. It sends `3` and expects `Version: V15`.
+
+Do not repeat this without a reason. It reflashes the subwoofer.
+
+**Hardware.** The image is Cortex-M0 code linked at `0x08004000`, behind a
+16 KiB bootloader. GPIO ports at `0x48000000` point to an STM32F0-class
+MCU. The DSP sits at I²C address `0x68`. Coefficients go through registers
+`0x0810`–`0x0814` (data), `0x0815`–`0x0819` (address) and `0x081C` (core
+control, value `0x003C`). Those are the safeload registers of an Analog
+Devices **ADAU1701** SigmaDSP. The parameters are 5.23 fixed point (1.0 =
+`0x00800000`). This identification is inferred from the register map. The
+chip was not seen.
+
+**Two signal paths.** Each path has its own DSP parameters:
+
+| Setting | Wireless (D83) path | Line-input (AUX) path | Source of the value |
+|---|---|---|---|
+| Crossover | biquads at `0x37` and `0x3D` | biquads at `0x16` and `0x1C` | partner message / Frequency knob |
+| Phase | all-pass `0x47`, selector `0x4A` | all-pass `0x33`, selector `0x3C` | partner message / Phase knob |
+| Volume | `0x57`, loudness path `0x52`, switch `0x54`/`0x55` | `0x44` (plus `0x45`) | A100 volume / Volume knob |
+| Gain trim | `0x59` | — | partner message |
+
+The knobs act only on the AUX path. That is why they do nothing in
+wireless mode.
+
+**Crossover.** The handlers at `0x08006044` (wireless) and `0x08005D7C`
+(knob) clamp the code to 0–100 and call the coefficient generator at
+`0x0800A16C`:
+
+- f = floor(40.0 × 1.0162^code + 0.5) Hz
+- K = tan(π f / 48000), Q = 0.707
+- b0 = b2 = K² / (1 + K/Q + K²), b1 = 2 b0
+- a1 = 2 (K² − 1) / (1 + K/Q + K²), a2 = (1 − K/Q + K²) / (1 + K/Q + K²)
+
+This is a 2nd-order Butterworth low-pass at 48 kHz. The same five
+coefficients are written to both biquads of the path. In series that makes
+a 24 dB/octave Linkwitz–Riley low-pass, −6 dB at f. The series order is an
+inference: the DSP program itself was not decoded. The base 1.0162 is
+5^(1/100) rounded, so 0–100 spans 40–200 Hz on a logarithmic scale.
+
+| Code | 0 | 10 | 14 | 25 | 42 | 50 | 70 | 75 | 90 | 100 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Hz | 40 | 47 | 50 | 60 | 79 | 89 | 123 | 134 | 170 | 200 |
+
+The knob is read by the ADC and averaged over 10 samples. Changes under 13
+counts are ignored. The 12-bit reading becomes one of 64 steps and then
+code = step × 100 / 64. So the knob covers codes 0–98, or 40–193 Hz.
+
+**Phase.** The handlers at `0x08006130` (wireless) and `0x08005E68` (knob)
+move the applied value towards the target in steps of 2 per call. That
+avoids clicks. Code 0 selects the direct path (selector 0). Codes 1–99
+select a first-order all-pass (selector 1). Its coefficient comes from
+`0x0800A2B0`:
+
+- x = 0.014 × code + π/36 (radians)
+- p = exp(−2π × f × tan(x) / 48000), with f from the crossover formula
+
+The all-pass is tied to the current crossover frequency f. Its phase shift
+at f is about 2x: 12° at code 1, 50° at 25, 90° at 50, 130° at 75 and 169°
+at 99. The app's linear 1.8° per step agrees at the midpoint and within
+about 5° at 25 and 75. The sign convention of the DSP cell is inferred.
+On the knob path, code 100 selects a plain polarity inversion (selector 2,
+180°). The wireless path checks for 180 instead but clamps to 100 first,
+so it never inverts. Code 100 there uses the all-pass, about 170°.
+
+**Gain.** The routine at `0x08008D88` reads the byte as sign and
+magnitude: bit 7 is the sign and the low 7 bits are decibels. A magnitude
+above 12 resets the stored value to 0. The routine writes
+10^(dB/20) × 0.17 to `0x59` and logs `D83 Gain:%f`. The A100 forwards
+Studioart's 0–12 unchanged. So the app's −6 to +6 dB is relative: raw 6
+(app 0 dB) is +6 dB on the B100's own scale. The firmware accepts negative
+values (`0x81`–`0x8C`), but no A100 path sends them.
+
+**Volume.** Both volume handlers use a 101-entry table at `0x0800EBB0`
+holding 50·log10(v). The applied level is 50·log10(v/100) dB, which is an
+amplitude of (v/100)^2.5. Volume 50 gives −15 dB, volume 10 gives −50 dB
+and volume 0 writes 0 (mute). The wireless path follows the A100's volume
+from the partner messages. With the loudness flag set (`0x20000304`), the
+firmware treats volumes whose table value is 30–80 (−70 to −20 dB)
+differently. It holds the main gain at −20 dB and moves the rest of the
+attenuation to a second path at `0x52`, switched in with `0x54`/`0x55`.
+That path is presumably a loudness contour. The B100 parser logs
+`loudness_flag` from the partner messages. The likely source is the A100's
+own [Loudness](#a100-tone-and-bass-controls) setting, perhaps the
+unidentified stored byte 5 of the mute and unmute messages. This is
+untested.
+
+**Bass Boost** does not exist in the B100. The A100 switches the crossover
+code between 14 and 70 (50 Hz and 123 Hz).
+
+**Other behaviour.**
+
+- **Master type.** Partner messages carry 1 or 2, matching the shell help
+  `mastertype value(1:A100;2:S100)`. On a change, the B100 writes 0 (A100)
+  or 1 (S100) straight to DSP word `0x1B`, probably to pick a tuning per
+  main speaker.
+- **Power.** `ac plug` and `ac unplug` come from a mains-sense input on
+  port B. A configurable timer switches the amplifier off after a quiet
+  period (`auto power off`). An input on port B or a wake flag switches it
+  on again (`auto power on`).
+- **Boot defaults.** At power-on the B100 reapplies its saved volume, gain
+  and crossover. A stored gain above 12 becomes 0 and a stored
+  crossover above 100 becomes 70.
+
+**Service shell.** The Micro-USB port offers these commands, with values in
+hex. The `?` output is what the updater looks for.
+
+| Command | Help text | Note |
+|---|---|---|
+| `?`, `HELP` | Print this message | |
+| `D83CROSSOVER`, `D83PHASE`, `D83VOLUME` | Set D83 … 0–100 | wireless path |
+| `AUXCROSSOVER`, `AUXPHASE`, `AUXVOLUME` | Set AUX … 0–100 | line-input path |
+| `D83STATE` | 0/1 | |
+| `STDTIME` | Set auto power off time (max ff, 1 s) | values above 200 rejected |
+| `MCUVER`, `D83VER` | Get MCU / D83 version | |
+| `D83PAIR` | Set D83 pair | changes pairing |
+| `D83LOG` | D83 log output | |
+| `setvalue`, `getvalue` | `volumedb`, `D83_Gain`, `mastertype` | |
+| `MCU`, `D83`, `cmd` | MCU set, D83 info, cmd command | `setD83 volume crossover phase` |
+| `SETDSP` | Transparent transmission (raw DSP write) | **do not use** |
+| `RST` | Set factory rst | **destructive** |
+| `reboot` | reboot device | enters the bootloader path |
+
+None of these was run. `SETDSP`, `RST`, `D83PAIR` and `reboot` change the
+device.
 
 ## LS9 module inventory
 
@@ -1211,7 +1392,7 @@ compatible with stock partners.
 
 - `DSP delay value(1-3841)`, `DSP stereo value(0-1)`, `DSP LR value(0-1)`,
   `DSP 2_1` / `DSP 2_0`, `DSP Tone:%d`
-- `D83 set-sub volume(0-63) crossover(0-63) phase(0-63)`, `D83 fre (0:5258;…)`,
+- `D83 set-sub volume(0-63) crossover(0-63) phase(0-63)` (shell-only limit, see [paired B100 controls](#paired-b100-controls)), `D83 fre (0:5258;…)`,
   `position`, `download`, `reset`
 - `test amp`, `test en_speaker`, `test watchdog`, `test clearpara`
 - `setvalue SN`, `setvalue name`, `setvalue batfull (float:8.0-14.0)`
