@@ -1344,7 +1344,8 @@ run next to the stock renderers. Checked on 2026-12-20:
 | Volume and partner | The controller sets the volume; the LS9's ALSA level is fixed. A Kleernet partner follows automatically because all audio passes through the controller's DSP |
 | Start at boot | `/system` is read-only, so the player must be started after each boot unless a writable boot hook is found |
 
-**Test client for the focus service.** A static ARM program (`ssclient`, about
+**Test client for the focus service.** A static ARM program
+([`tools/ssclient`](../tools/ssclient/README.md), about
 240 KB, musl) was built from AOSP's Android 4.0 servicemanager `binder.c`
 (Apache-2.0). It was patched to handle calls that arrive during its own call,
 to send no reply for one-way calls, and to acknowledge reference counts. It
