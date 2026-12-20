@@ -38,9 +38,10 @@ UTF-8 JSON object.
 | 2 | `0x28`* | `0x29` | `0x2A` | **Volume** ✓ | 0-100; `0x29` is pushed on every change, and the speaker echoes a console frame (`group 0x00FF`, cmd `0xFF`) with `{"cmd":"set volume:NN OK"}` |
 | 2 | `0x30` | `0x31` | — | Preset list(?) | returned `[]` (all presets empty on the test device) |
 | 2 | `0x34` | `0x35` | `0x36` | **Loudness** ✓ | `0/1` — verified on a live speaker |
-| 2 | `0x37` | `0x38` | — | **Device status** | JSON: `SSID, MAC, RSSI, IP, SN, LS9, Kleernet, Controler, Name, Battery, STBY, volume, Brightness, UpdateMode, UpdateState, mcuType, AutoPowerOn, PowerOnSrc, netstate`. `RSSI` is a quality code, higher = worse: `2` = Good, `3` = Bad, `4` = Very bad (device-verified; `1` = Very good inferred) |
+| 2 | `0x37` | `0x38` | — | **Device status** | JSON: `SSID, MAC, RSSI, IP, SN, LS9, Kleernet, Controler, Name, Battery, STBY, volume, Brightness, UpdateMode, UpdateState, mcuType, AutoPowerOn, PowerOnSrc, netstate`. `RSSI` is a quality code, higher = worse: `1` = Very good (−44 dBm or better), `2` = Good (−45 to −64), `3` = Bad (−65 to −79), `4` = Very bad (−80 or worse). Codes 2–4 seen on devices; thresholds from the [controller firmware](HARDWARE.md#what-the-controller-does-with-ls9-messages) |
 | 2 | — | — | `0x33` | **Wake controller** | Empty payload seen on app connect, no reply. V44 firmware calls the wake routine. LUCI event `0x33` separately reports play state. |
 | 2 | `0x3C` | `0x3D` | — | **Playback** | JSON: `{"source":4,"state":1,"volume":22,"url":"","title":"…","albumUrl":"https://…"}` — `state`: `0` = stopped, `1` = playing (paused also reports `0`; "paused" only exists in the event pushes). `title`/`albumUrl` are present while a track is loaded |
+| 2 | — | `0x3E` / `0x3F` | — | Previous / next key (push) | Firmware-derived. Not produced by double- or triple-taps in a live test. The controller pushes these when a previous/next touch arrives while its source is 2 or above 30, such as a `cmd url` stream. See the [hardware notes](HARDWARE.md#controller-firmware-image) |
 | 2 | `0x41` | `0x42` | `0x43` | **Aux-In high sensitivity** ✓ | `0/1` — verified on a live speaker |
 | 2 | `0x44` | `0x45` | `0x46`* | **Automatic firmware updates** | V44 read returned one byte `0`. The integration only reads the preference. |
 | 2 | `0x47` | `0x48` | `0x49`* | **Multi-room mode** | V44 read returned one byte `0`. The firmware logs it as `Mutiroom_Mode` and stores it in flash. |
@@ -48,7 +49,7 @@ UTF-8 JSON object.
 | 2 | `0x60`* | `0x61` | `0x62` | **Switch L/R channel** | `0/1`; state also in multi-room `LRreverse` |
 | 2 | `0x4B`* | `0x4E` | `0x4D` | **Power action** ✓ | value `2` = restart (ack `{"poweroff":1}`, speaker reboots); note: reply is `0x4E` = cmd+1 |
 | 2 | `0x56`* | `0x57` | `0x58` | **Power-on source** ✓ | ack `{"PowerOnSrc":n}`; `0` = Last played, `1-5` = Presets, `6` = Bluetooth, `7` = Analog IN — all confirmed by cycling the app menu |
-| 2 | — | `0x54` | — | Wi-Fi quality | Observed `{"RSSI":2}` and `{"RSSI":3}` without a corresponding request from the app |
+| 2 | — | `0x54` | — | Wi-Fi quality | Observed `{"RSSI":2}` and `{"RSSI":3}` without a corresponding request from the app. The controller pushes it whenever the rating from its 20 s LS9 `RSSI` poll changes |
 | 2 | `0x8D` | `0x8E` | `0x8F` | **Standby timer** | Two-byte delay in minutes, high byte first. `FF FF` cancels. |
 | 2 | `0x99`* | `0x9A` | `0x9B` | **Kleernet wireless band** ✓ | `0` = automatic, `1` = 2.4G, `2` = 5.2G, `3` = 5.8G (device-verified); state = `D83Fre` in the Kleernet JSON |
 | 2 | — | `0x9D` | `0x9E` | **Disable auto aux** ✓ | `1` = Aux-In trigger **off** (inverted!) — verified on a live speaker; state = `DisAutoAux` in the Kleernet JSON |
@@ -154,6 +155,32 @@ these words after `cmd `. Most are undocumented and untested.
 | **Destructive** | `factoryreset`, `update` (replies `cmd update start` and enters the update path), `OTAmode`, `usetesturl` (switches to a test update URL) |
 
 Do not send the destructive words to a speaker you want to keep working.
+
+**What the undocumented words do (A100 V44).** Decompiled handler bodies;
+"live" means tested on an A100 V44 pair. The reply is a group `0x00FF`,
+command `0xFF` console frame unless the row says otherwise.
+
+| Word | Kind | Behaviour |
+|---|---|---|
+| `playstate` | read, **live** | `get playstate:%d OK`. Returned `1` while AirPlay was playing |
+| `RSSI` | read, **live** | `get RSSI:%d OK`, the Wi-Fi signal in dBm from the last LUCI `0x97` answer, e.g. `-67`. Same value as the LUCI query |
+| `volume` (no argument) | read, **live** | `get volume:%d OK` |
+| `maxvolume` (no argument) | read, **live** | `Volume max get:%d OK`, `100` by default. With an argument it sets the volume limit (clamped to 100) and saves it |
+| `getpreset N` | read, **live** | Looks up preset slot N (1–6) and prints `get preset <name> OK` on the **service USB log only**. The network console frame is empty. Our slots are empty, so the name was blank |
+| `volumedb` | unclear | The decompiled branch is tangled with the `source preset` path. Not tested |
+| `testtimerstby N` | action | Arms the standby timer in mode 1 with value N. Unlike `timerstandby` it does not save to NV or tell the LS9 |
+| `multiroom N` | action | Sets the multiroom flag and pushes group 2 `0x48`, the same state as the `0x47`/`0x48` multiroom mode |
+| `keyvalue N` | action | Injects key code N into the button handler and forwards `keyvalue N` to the LS9 |
+| `spotifysave N` | action | N < 5: sends `FAV_SAVE:N` to the LS9 (LUCI `0x46`) and saves the current Spotify item to favourite N |
+| `spotifyplay N` | action | N < 5: plays Spotify favourite N |
+| `disableAutoSwitchAux 0\|1` | action | Turns automatic switching to Analog IN off or on and forwards the setting to the LS9 |
+| `dsp2plus1` / `dsp2plus0` | action | Sets a "2+1" flag and re-applies the Bass Boost DSP block. Probably a subwoofer mode |
+| `batpin N` | **never send** | Drives the battery charge-control pin: N ≥ 1 sets it, 0 floats it (`battery pin float`) |
+| `setwlan`, `telnet`, `D83master`, `D83slave`, `dect_speaker` | action | Network or Kleernet role changes. Not tested |
+
+`bassboost` and `auxhs` sent **without** an argument do not read the state.
+They parse the missing value as 0 and switch the feature **off**. Read Bass
+Boost with group 3 `0x10` instead.
 
 **Bass Boost on A100 V44** accepts `cmd bassboost 1\r\n` and
 `cmd bassboost 0\r\n`. The [Revox sheet](https://support-revox.de/download/240/studioart-tcp/1474/studioart-tcp-befehle-1-02.pdf)
@@ -533,7 +560,7 @@ is distinct from `0x52`, which can initiate an update and is never polled.
 | `sensor` Wi-Fi signal strength | LUCI `0x97`, type 1, signed dBm | Live LS9 V3957 |
 | `sensor` Last reported audio sample rate | LUCI `0xE6` push, decimal Hz | Captured `48000` |
 | `binary_sensor` Automatic firmware updates / Multi-room mode | group 2 reads `0x44` and `0x47` | V44, read-only |
-| `button` Wake / Standby now | group 2 `0x33` empty / `0x4D` value 0 | V44 firmware, power transitions unverified |
+| `button` Wake / Standby now | group 2 `0x33` empty / `0x4D` value 0 | **Verified on a live A100 V44 pair** |
 | `switch` Aux-In trigger | binary set `0x9E` **inverted** ("disable auto aux"), state = Kleernet `DisAutoAux` | **Verified on a live speaker** |
 | `binary_sensor` Partner speaker paired | `paired[]` from group 3 / `0x03` (**not** event `0x67`) | **Packet-capture verified** |
 | `button` Pair speaker | group 3 / `0x01` (enter Kleernet pairing mode) | **Verified on a live speaker** |
@@ -562,6 +589,12 @@ encoding is used for the partner in `paired[]`. Battery is **poll-only**: no
 push was seen in either charging capture (the LUCI `BatteryPower` op `0xE8`
 never appears on the wire), and after unplugging, the chief went straight from
 `254` to a real SoC (`49`, then `48`).
+
+The controller firmware confirms this encoding. `254` is its charging state
+and `255` its "full" state, in which charging has stopped on the adapter.
+On battery it reports a percentage computed linearly from the pack voltage.
+The [hardware notes](HARDWARE.md#controller-firmware-image) give the formula
+and the charge thresholds.
 
 The `STBY` flag in the device status is `1` even while actively playing, so
 it cannot indicate a power state — this is why the integration has no power
@@ -710,8 +743,6 @@ was a response to something you asked.
   running `watch` (look for mirrored `group=2 cmd=0x03` sets) and report back.
 - Group 2 `0x30→0x31` returns `[]` on a speaker with no presets. Check it
   with populated presets.
-- Check network reachability after group 2 `0x4D` value 0 and whether the
-  controller wakes on group 2 `0x33`.
 
 Findings are best reported as an
 [issue](https://github.com/JohnnyLeone/hass-studioart/issues) with the
