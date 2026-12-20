@@ -14,6 +14,8 @@ gives us a way to test an implementation against Home Assistant now.
 | `system/bin/startup.sh`, `sbin/unmute_audio.sh` | Separate LUCI, device and streaming services. The audio script uses ALSA mixer controls and playback. | The scripts do not identify the speaker's DAC or amplifier. |
 | A100 `/proc/mtd` snapshot | 256 MiB whole NAND device (`mv_nand`), 40 MiB rootfs, 125 MiB app, paired boot image partitions and device-specific storage | The whole device overlaps the partitions. Two boot partitions do not prove rollback works. |
 | Controller status, update path and LUCI host messages | Separate Atmel controller is the working model for the port 50007 controls. | Exact MCU, board revision and audio wiring are unconfirmed. |
+| Decompiled controller image (V44) | SAMD21-class peripherals and pins: LS9 link on SERCOM4 (PB12/PB13), service console on SERCOM5 (PA24/PA25), battery ADC on PA10, three bit-banged I²C buses (DSP, Kleernet, panel), MBR3 touch chip and IS31FL3218-class LED driver on the panel bus. See the [pin map](#controller-firmware-image). | Static. Chip markings and the leftover pins need the board. |
+| Live captures on an A100 V44 pair | Touch panel, swipe gestures, power actions, source handover and a third-party player taking the audio output all confirmed. See [touch keys](#controller-firmware-image) and [source handover](#source-handover). | One speaker pair, one firmware version. |
 | Decompiled `luci_service` UART code | LS9 and controller exchange LUCI frames with remote ID `0xAAAA` and CRC-16/XMODEM. See [the link section](#ls9-to-controller-link). | Physical pins are unmeasured. |
 | LS9 root shell, `/proc` and `/sys` | Controller link is UART0 (`/dev/ttyS0`, 16550A, 115200 baud). WM8904 codec, PMIC and crypto chip on I²C. Playback is 48 kHz, 32-bit stereo. See [the LS9 inventory](#ls9-module-inventory). | Says nothing about the controller board. |
 | Service USB log during unknown group 2 reads | The controller logs each forwarded request as `ID:02xx` and unhandled ones as `tunnel: default`. | The log is diagnostic text, not the link itself. |
@@ -1003,6 +1005,14 @@ client that started the stream can skip. Otherwise it sends LUCI
 `Play Control` `PREV` or `NEXT` to the LS9. **No other key press is sent to
 the network.** Clients only see its effect, such as a volume change.
 
+**Injected keys act like touches (live, 2026-12-20).** `cmd keyvalue N` puts
+code N into the same slot the touch scanner fills. With Spotify playing,
+`cmd keyvalue 31` logged `touch ext:31`, `TK A val:31` and `next song`. The
+controller sent LUCI `Play Control` `NEXT` and Spotify skipped. `keyvalue 30`
+did the same with `previous song` and `PREV`. One injected key gives exactly
+one key event. The Home Assistant integration uses this for the media
+player's next/previous buttons.
+
 **Sensor layout (live, 2026-12-20).** The panel has four round keys. The
 Play/Pause and music keys each have a swipe pad on either side. The preset numbers
 1–5 are LEDs, not keys. They show presets and, for 2 s after a volume change,
@@ -1582,30 +1592,43 @@ the network and wakes on `0x33`. That matches the firmware path: power action
 1. **Bass Boost below 125 Hz.** The in-room run found no change above
    125 Hz. Repeat with the microphone near-field at the woofer, or with a
    measurement microphone, to settle the 31–100 Hz region.
-2. **UART capture.** The LS9's log already shows the message flow. Find the
-   host UART on the board and confirm the bytes with a logic analyser at
-   115200 baud. The firmware says the controller's CRCs are zero.
-3. **Controller identity.** Record the markings of the controller, DSP,
-   amplifier and Kleernet module, and look for a programming header.
+2. **UART capture.** The firmware puts the link on the controller's PB12 (TX)
+   and PB13 (RX) at 115 200 baud and says the controller's CRCs are zero.
+   Confirm both with a logic analyser on the board.
+3. **Controller board.** Record the markings of the controller, DSP,
+   amplifier, touch and LED chips and the Kleernet module, and look for an
+   SWD header (the 10 KB bootloader is not in any update file). Trace the
+   pins the firmware leaves open: the PA11, PA19 and PA03 supply enables,
+   PA18, PB06, the PA23 wake input (the touch chip's interrupt line is the
+   candidate) and the inputs PB00, PB01 and PB05.
 4. **Power actions.** Done on 2026-12-20, see
    [Power actions on V44](#power-actions-on-v44). Still open: the same test
    on battery power, on Analog IN, and with the partner A100 as the target.
    On battery, the controller can enter deep sleep after 10 s idle (see
    battery management under [controller firmware image](#controller-firmware-image)).
-5. **DSP20E channel test.** Compare a left-only and a right-only test signal
+5. **Next/previous in other sources.** Verified with Spotify. Try AirPlay,
+   Bluetooth and Cast. In a `cmd url` stream (source 31) the swipe should push
+   group 2 `0x3F`/`0x3E` to network clients. Confirm that on the wire before
+   Home Assistant turns it into events.
+6. **DSP20E channel test.** Compare a left-only and a right-only test signal
    at low volume before and after the L/R switch. Keep the Wi-Fi multi-room
    setting constant during this test.
-6. **Group 3 app replies.** The app recognises group 3 replies `0x2F`–`0x64`
+7. **Group 3 app replies.** The app recognises group 3 replies `0x2F`–`0x64`
    that the A100 never sends. A B100 or S100 is needed to map them.
-7. **Open implementation.** Make a local speaker simulator from synthetic
+8. **Native Sendspin player.** The focus and output layer works
+   ([`tools/ssclient`](../tools/ssclient/README.md)). Next: add Sendspin's
+   network side (static ALSA-only build, `/dev/urandom` instead of
+   `getrandom` on kernel 3.8), feed decoded PCM to `hw:0,0` and pass the
+   play-control and volume callbacks on to the server.
+9. **Open implementation.** Make a local speaker simulator from synthetic
    status, playback and volume fixtures. A first milestone is volume sync in
    both directions with the physical speaker disconnected.
-8. **USB recovery.** Open the speaker, read the module's version marking,
-   find the boot button on the LS9 and tap J1 pins 17/21/23 (VBUS, D+, D−)
-   past the Exar hub. Hold the button at power-up and check, without
-   flashing, whether a PC sees `1286:8174`.
-9. **Recovery first.** Before any on-device firmware trial, establish a
-   documented recovery path and a restorable backup for that exact board. The
-   network image alone cannot restore the complete speaker. The controller
-   application is in hand from the update files, but its 10 KB bootloader
-   is not.
+10. **USB recovery.** Open the speaker, read the module's version marking,
+    find the boot button on the LS9 and tap J1 pins 17/21/23 (VBUS, D+, D−)
+    past the Exar hub. Hold the button at power-up and check, without
+    flashing, whether a PC sees `1286:8174`.
+11. **Recovery first.** Before any on-device firmware trial, establish a
+    documented recovery path and a restorable backup for that exact board.
+    The network image alone cannot restore the complete speaker. The
+    controller application is in hand from the update files, but its 10 KB
+    bootloader is not.
