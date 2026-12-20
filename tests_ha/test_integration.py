@@ -215,6 +215,85 @@ async def test_diagnostics_redact_signed_media_links(hass, client, entry):
     assert "PRIVATE" not in str(diagnostics)
 
 
+async def test_max_volume_readback_and_fallback(hass, client, entry):
+    await _setup(hass, entry)
+    entity_id = _entity_id(hass, "number", "maxvolume")
+    client.async_get_state.return_value = make_state(max_volume=42)
+    await entry.runtime_data.async_refresh()
+    assert "maxvolume" in client.async_get_state.await_args.kwargs["enabled"]
+    assert float(hass.states.get(entity_id).state) == 42
+    assert "assumed_state" not in hass.states.get(entity_id).attributes
+    client.async_get_state.return_value = make_state(max_volume=None)
+    await entry.runtime_data.async_refresh()
+    assert float(hass.states.get(entity_id).state) == 42
+    assert hass.states.get(entity_id).attributes["assumed_state"] is True
+    client.set_max_volume.assert_not_awaited()
+
+
+@pytest.mark.parametrize("already_paired", [False, True])
+async def test_b100_controls_follow_pairing(hass, client, entry, already_paired):
+    sub = {"type": "B100", "ID": "TESTSUB01", "gain": 4, "phase": 25, "boost": 0}
+    state = make_state(paired=[*make_state().paired, sub], bass_boost=False)
+    if already_paired:
+        client.async_get_state.return_value = state
+    await _setup(hass, entry)
+    client.async_get_state.return_value = state
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    gain = _entity_id(hass, "number", "b100_gain")
+    phase = _entity_id(hass, "number", "b100_phase")
+    boost = _entity_id(hass, "switch", "bassboost")
+    assert float(hass.states.get(gain).state) == -2
+    assert float(hass.states.get(phase).state) == 45
+    for entity, value, key, raw in ((gain, -1, "gain", 5), (phase, 90, "phase", 50)):
+        await hass.services.async_call(
+            "number", "set_value", {"entity_id": entity, "value": value}, blocking=True
+        )
+        client.set_b100.assert_awaited_with(state, key, raw)
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": boost}, blocking=True
+    )
+    client.set_b100.assert_awaited_with(state, "boost", 1)
+    client.set_bass_boost.assert_not_awaited()
+    client.async_get_state.return_value = make_state()
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(gain).state == STATE_UNAVAILABLE
+    assert hass.states.get(phase).state == STATE_UNAVAILABLE
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_b100_crossover_is_opt_in_and_tracks_readback(hass, client, entry):
+    sub = {"type": "B100", "ID": "TESTSUB01", "cross": 14, "boost": 0}
+    state = make_state(mcu_type=1, paired=[sub])
+    client.async_get_state.return_value = state
+    await _setup(hass, entry)
+    entity_id = _entity_id(hass, "number", "b100_cross")
+    registry = er.async_get(hass)
+    assert registry.async_get(entity_id).disabled
+    registry.async_update_entity(entity_id, disabled_by=None)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    reading = hass.states.get(entity_id)
+    assert float(reading.state) == 14
+    assert "unit_of_measurement" not in reading.attributes
+    assert reading.attributes["max"] == 100
+    client.set_b100.assert_not_awaited()
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": entity_id, "value": 42}, blocking=True
+    )
+    client.set_b100.assert_awaited_once_with(state, "cross", 42)
+    client.set_bass_boost.assert_not_awaited()
+    for raw in (42, 70, 14):
+        client.async_get_state.return_value = make_state(
+            mcu_type=1, paired=[{**sub, "cross": raw}]
+        )
+        await entry.runtime_data.async_refresh()
+        assert float(hass.states.get(entity_id).state) == raw
+    client.async_get_state.return_value = make_state(mcu_type=2, paired=[sub])
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+
+
 async def test_bass_boost_uses_device_readback(hass, client, entry):
     client.async_get_state.return_value = make_state(bass_boost=True)
     await _setup(hass, entry)

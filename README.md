@@ -29,6 +29,7 @@ picked up by the app just as fast.
 **Sound & behaviour controls**
 
 - Loudness (adaptive bass correction), Bass boost setting, Max volume limit
+- B100 gain (−6 to +6 dB) and phase (0–180°) when a subwoofer is paired
 - Aux-In trigger (auto-switch to Aux when a signal is present) and its high
   sensitivity option
 - Auto power on, Power-on source, Switch L/R channel
@@ -204,9 +205,19 @@ the speaker passes the skip on to the playing app.
   The A100 has no bass or treble command.
   The Studioart app's tone controls belong to the S100. See
   [the A100 tests](docs/HARDWARE.md#a100-tone-and-bass-controls).
-- Home Assistant uses the last saved value for **Max volume limit** and
-  falls back to an assumed state if **Bass boost** readback is unavailable.
-- **Paired speaker settings.** A Kleernet-paired client speaker cannot be
+- On A100 V44, Home Assistant reads **Max volume limit** about once a
+  minute and after changes. If the speaker doesn't report the limit or
+  **Bass boost** setting, Home Assistant marks the saved value as assumed.
+- **Paired B100.** Gain and Phase appear under Configuration when the
+  main speaker reports a single B100. The existing Bass boost switch
+  changes its crossover. All three controls work through the main speaker
+  while the subwoofer stays paired. [B100 test results](docs/HARDWARE.md#paired-b100-controls)
+- **B100 crossover (raw)** is disabled by default. On A100 V44, enable
+  this number on the main speaker to set a code from 0 to 100. Record
+  the original value first. The scale is uncalibrated. Changing Bass
+  Boost can replace a custom value with 14 (off) or 70 (on).
+  [Direct crossover test](docs/PROTOCOL.md#direct-b100-crossover)
+- **Paired A100 settings.** A Kleernet-paired A100 client cannot be
   configured over the network while paired. To change its own settings: unpair
   (the **Unpair speaker** button, or the `revox_studioart.unpair_speaker`
   service), configure it directly, then pair again. Volume and channel stay

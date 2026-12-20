@@ -245,6 +245,52 @@ def test_dispatch_event_syncs_toggle_cache(api):
     assert client._toggle_cache["loudness"] is True
 
 
+def test_b100_targeted_writes_and_state(api):
+    client = _client(api)
+    client._oneshot = AsyncMock()
+    sub = {"type": "B100", "ID": "TESTSUB01", "gain": 6, "phase": 0, "boost": 1}
+    speaker = {"type": "A100", "ID": "OTHER"}
+    client._toggle_cache["bass_boost"] = False
+    state = client._state_from_polls({}, {}, {"paired": [speaker, sub]}, {}, {})
+    assert state.b100 == sub and state.bass_boost is True
+    assert state.kleernet_partner is None
+    for key, cmd, raw in (("gain", 8, 4), ("phase", 14, 25), ("boost", 18, 1)):
+        asyncio.run(client.set_b100(state, key, raw))
+        body = b'{"ID":"TESTSUB01","value":' + str(raw).encode() + b"}"
+        frame = api._build_frame(3, cmd, body)
+        client._oneshot.assert_awaited_with(frame, read_ack_frame=True)
+        assert client._parse_event(0x70, frame) == {"_activity": True}
+    assert "bass_boost" not in client._toggle_cache
+    for key, raw in (("gain", 13), ("phase", -1), ("boost", 2), ("cross", 14)):
+        with pytest.raises(api.RevoxError):
+            asyncio.run(client.set_b100(state, key, raw))
+    for paired in ([speaker], [sub, sub], [{"type": "B100"}]):
+        state = api.RevoxState(paired=paired)
+        with pytest.raises(api.RevoxError):
+            asyncio.run(client.set_b100(state, "gain", 6))
+    assert client._oneshot.await_count == 3
+
+
+def test_direct_crossover_uses_raw_v44_codes(api):
+    client = _client(api)
+    client._oneshot = AsyncMock()
+    state = api.RevoxState(
+        mcu_type=1,
+        firmware_controller="V44",
+        paired=[{"type": "B100", "ID": "TESTSUB01", "cross": 14, "boost": 0}],
+    )
+    for raw in (0, 15, 42, 14, 100):
+        asyncio.run(client.set_b100(state, "cross", raw))
+        payload = b'{"ID":"TESTSUB01","value":%d}' % raw
+        client._oneshot.assert_awaited_with(
+            api._build_frame(3, 0x0B, payload), read_ack_frame=True
+        )
+    for invalid in (-1, 101, 42.5, True):
+        with pytest.raises(api.RevoxError):
+            asyncio.run(client.set_b100(state, "cross", invalid))
+    assert client._oneshot.await_count == 5
+
+
 def test_bass_boost_round_trip(api):
     client = _client(api)
     client._oneshot = AsyncMock()
@@ -369,6 +415,72 @@ def test_cancel_standby_timer_matches_app_frame(api):
     client._oneshot.assert_awaited_once_with(
         bytes.fromhex("000500028fffff"), read_ack_frame=True
     )
+
+
+def test_max_volume_readback_and_mirror(api):
+    client = _client(api)
+    writer = Mock(drain=AsyncMock())
+    enabled = frozenset({"maxvolume"})
+    callback = Mock()
+    client._event_callback = callback
+
+    async def poll(reader, keys=enabled, mcu=1):
+        state = client._state_from_polls({**DEV, "mcuType": mcu}, {}, {}, {}, {})
+        await client._read_diagnostics(reader, writer, state, keys)
+        return state.max_volume
+
+    async def exercise():
+        reader = asyncio.StreamReader()
+        reader.feed_data(api._build_frame(2, 0x38, b"{}"))
+        for value in (
+            b"[]",
+            b'{"cmd":"get volume:44 OK"}',
+            b'{"cmd":"Volume max get:100 OK\\r\\n"}',
+        ):
+            reader.feed_data(api._build_frame(255, 255, value))
+        assert await poll(reader, frozenset()) is None
+        assert await poll(reader, mcu=2) is None
+        writer.write.assert_not_called()
+        assert await poll(reader) == 100
+        client._dispatch_event(0x70, 0, b"cmd maxvolume\r\n")
+        callback.assert_not_called()
+        assert await poll(reader) == 100
+        writer.write.assert_called_once_with(b"cmd maxvolume\r\n")
+        client._dispatch_event(0x70, 0, b"cmd maxvolume 40\r\n")
+        callback.assert_called_once_with({"_activity": True})
+        reader.feed_data(api._build_frame(255, 255, b'{"cmd":"Volume max get:40 OK"}'))
+        assert await poll(reader) == 40
+        client.async_send_cmd = AsyncMock()
+        await client.set_max_volume(65)
+        client.async_send_cmd.assert_awaited_once_with("maxvolume 65")
+        reader.feed_data(api._build_frame(255, 255, b'{"cmd":"Volume max get:101 OK"}'))
+        assert await poll(reader) is None
+        reader.feed_eof()
+        assert await client._read_max_volume(reader, writer) is None
+
+    asyncio.run(exercise())
+
+
+def test_watch_keys_only_reads_playback(api, cli, monkeypatch, capsys):
+    listener, speaker = socket.socketpair()
+    with listener, speaker:
+        monkeypatch.setattr(cli.socket, "create_connection", lambda *a, **k: listener)
+        for group, cmd, payload in (
+            (2, 0x3D, b'{"source":31,"state":1,"url":"PRIVATE"}'),
+            (3, 0x3E, b"PRIVATE"),
+            (2, 0x3F, b""),
+            (2, 0x3E, b"PRIVATE"),
+            (2, 0x3E, b""),
+        ):
+            speaker.sendall(api._build_frame(group, cmd, payload))
+        speaker.shutdown(socket.SHUT_WR)
+        cli.watch_keys("192.0.2.1")
+        assert speaker.recv(1024) == api._build_frame(2, 0x3C)
+        assert speaker.recv(1024) == b""
+    output = capsys.readouterr().out
+    assert "source=31 state=1" in output
+    assert output.count("G2 0x3E") == output.count("G2 0x3F") == 1
+    assert "PRIVATE" not in output
 
 
 def test_controller_power_buttons_use_distinct_actions(api):
@@ -512,6 +624,19 @@ def test_merge_state_applies_fields(api):
     assert merged is not st
     assert merged.volume == 30
     assert merged.source == 19  # untouched fields survive
+
+
+def test_url_stream_survives_luci_radio_source(api):
+    client = _client(api)
+    state = api.RevoxState(source=31)
+    for op in (0x0A, 0x32):
+        push = client._parse_event(op, b"17")
+        assert push["_activity"]
+        assert api.merge_state(state, push) is state
+    payload = b'{"Window CONTENTS":{"Current Source":17,"PlayState":0}}'
+    merged = api.merge_state(state, client._parse_event(0x2A, payload))
+    assert merged.source == 31 and merged.play_state == 1
+    assert api.merge_state(merged, {"source": 4}).source == 4
 
 
 def test_merge_state_noop_returns_same_object(api):

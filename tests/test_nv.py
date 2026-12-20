@@ -80,6 +80,7 @@ def test_scan_blocklist_covers_known_destructive_commands(cli):
     empty payload could trigger an unknown power state.
     """
     assert 0x4D in cli.SCAN_BLOCKLIST[2], "power action must stay blocklisted"
+    assert {0x32, 0x3E, 0x3F} <= cli.SCAN_BLOCKLIST[2], "radio and track actions"
     for cmd in (0x03, 0x2A, 0x36, 0x43, 0x58, 0x5B, 0x62, 0x8F, 0x9B, 0x9E):
         assert cmd in cli.SCAN_BLOCKLIST[2], f"group 2 {cmd:#x} should be blocked"
     assert 0x0F in cli.SCAN_BLOCKLIST[3], "Check P100 is fire-and-forget"
