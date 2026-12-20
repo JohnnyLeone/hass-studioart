@@ -219,9 +219,12 @@ the speaker passes the skip on to the playing app.
   and its `code` attribute shows the raw 0–100 value. Note the original
   value first. The B100 firmware computes f = round(40 Hz × 1.0162^code).
   The steps are uneven, so Home Assistant sends the nearest code and then
-  shows the frequency the B100 actually uses. Changing Bass Boost can
-  replace a custom value with 50 Hz (off, code 14) or 123 Hz (on, code 70).
+  shows the cutoff for the code reported by the A100. Check it again after
+  reconnecting the B100 or changing Bass Boost. The A100 can restore its
+  preset of 50 Hz (code 14) or 123 Hz (code 70). Avoid repeatedly writing
+  the value in an automation because the B100 saves each write to flash.
   [B100 firmware](docs/HARDWARE.md#b100-firmware-v15) ·
+  [Offline DSP simulator](docs/HARDWARE.md#b100-software-simulation) ·
   [Direct crossover test](docs/PROTOCOL.md#direct-b100-crossover)
 - **Paired A100 settings.** A Kleernet-paired A100 client cannot be
   configured over the network while paired. To change its own settings: unpair

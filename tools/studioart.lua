@@ -39,6 +39,16 @@ local multi = {
     [0x12]="Set B100 Bass Boost",
     [0x56]="Get Kleernet", [0x57]="Kleernet",
 }
+-- S100 mcuV3200 uses one byte per setting, separate from the A100's ID-based JSON.
+local s100 = {
+    [0x2f]="A100 gain", [0x32]="A100 distance", [0x35]="external sub distance",
+    [0x38]="B100 distance", [0x3b]="B100 gain", [0x3e]="B100 enable",
+}
+for reply, name in pairs(s100) do
+    multi[reply-1] = "Get S100 " .. name
+    multi[reply] = "S100 " .. name
+    multi[reply+1] = "Set S100 " .. name
+end
 local audio_max = {[7]=12, [8]=12, [10]=100, [11]=100, [13]=100, [14]=100, [17]=1, [18]=1}
 local events = {
     [0x03]="Subscribe", [0x0a]="Source", [0x2a]="PlayView", [0x2d]="PlayView",
@@ -90,7 +100,16 @@ local function control(frame, tree, incoming)
     tree:add(f.length, frame(0,2), frame:len()-5)
     if frame:len() == 6 then
         tree:add(f.value, frame(5,1))
-        summary = summary .. "=" .. frame(5,1):uint()
+        local raw = frame(5,1):uint()
+        summary = summary .. "=" .. raw
+        if group == 3 then
+            local reply = s100[cmd] and cmd or (s100[cmd-1] and cmd-1)
+            if (reply == 0x32 or reply == 0x35 or reply == 0x38) and raw <= 100 then
+                summary = summary .. string.format(" (%g m)", raw / 10)
+            elseif (reply == 0x2f or reply == 0x3b) and raw >= 128 then
+                summary = summary .. string.format(" (signed %d)", frame(5,1):int())
+            end
+        end
     elseif group == 3 and audio_max[cmd] and frame:len() > 5 then
         local raw = tonumber(frame(5):string():match('"value"%s*:%s*(%d+)%s*[,}]'))
         if raw and raw <= audio_max[cmd] then
@@ -98,6 +117,8 @@ local function control(frame, tree, incoming)
             summary = summary .. "=" .. raw
             if cmd == 0x07 or cmd == 0x08 then
                 summary = summary .. string.format(" (%d dB)", raw - 6)
+            elseif cmd == 0x0a or cmd == 0x0b then
+                summary = summary .. string.format(" (%d Hz)", math.floor(40 * 1.0162^raw + 0.5))
             elseif cmd == 0x0d or cmd == 0x0e then
                 summary = summary .. string.format(" (%g deg)", raw * 1.8)
             end

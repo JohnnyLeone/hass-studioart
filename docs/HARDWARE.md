@@ -172,7 +172,9 @@ the B100 crossover to 70 or 14:
 2. Otherwise, if a B100 is stored (`0x20001B74`) and the Bass Boost flag is
    set (`0x3D8A8`), the controller selects mode 1.
 3. Otherwise it selects mode 0, unless the current source (`0x20001324` +
-   `0x31`) is 30. In that case the previous mode stays.
+   `0x31`) is 30. In that case the previous mode stays. Source 30 is audio
+   received over the Kleernet radio, so a secondary speaker keeps the
+   program the chief chose.
 
 The chosen mode is kept at `0x20000150` + 17. When it changes, the main
 loop (`0x30F66`) calls `0x3A334`. That routine logs `DSPA mode:%d %d`,
@@ -192,24 +194,103 @@ stores a mode of 0–2 from an incoming message (`0x2ABF4`), so a secondary
 probably follows the chief. Byte 7 of the B100
 mute and unmute messages carries it too, but the B100 ignores it.
 
-**Filters in the programs (static, 2026-12-20).** Parameter RAM holds 28-bit
-5.23 values in 4 bytes. Values of 16 and above are negative. A scan for
-biquads (b0, b1, b2, a1, a2, SigmaStudio sign convention) found these
-filters. Their order in the signal path was not traced, so no combined
-response is claimed.
+**Inputs, radio feed and outputs (static, 2026-12-20).** The start of
+both programs (PC 34–232) and their end are the same:
 
-| Filter | `DSP20E` (stereo) | `DSP21E` (2.1) |
+| PC | Signal | Meaning |
 |---|---|---|
-| 2nd-order high-pass | −3 dB at 42 Hz, peaking +3.3 dB near 57 Hz (Q ≈ 1.5) | −3 dB at **85 Hz**, −6 dB at 71 Hz, almost flat above (Q ≈ 1.1) |
-| Bass EQ | Cut near 160 Hz, cut near 95 Hz, +5.4 dB near 76 Hz, gentle low cut | Cuts near 150 Hz (−7 dB), 50 Hz (−15 dB) and 135 Hz (−12 dB) |
-| Mid and treble EQ | Six cuts of 2–5 dB at about 0.8, 1.4, 2.6, 3.4, 4.8 and 7.7 kHz | Identical to `DSP20E` |
-| Band filters (probably a level detector) | Two band-passes at 50 Hz and two at 95 Hz | Two band-passes at 135 Hz and two identical 2nd-order low-passes (each −3 dB at 254 Hz) |
+| 34–41 | D1FB4/D1FB5 → D0/D1, D1FA4/D1FA5 → D2/D3 | Two stereo input pairs |
+| 145–156 | D0/D1 × 2.51 (+8 dB) or D2/D3, chosen by `ch` (P41/P42) | Analog IN uses the first pair, every other source the second |
+| 170–204 | × per-source gain (P51/P52), then × 1, 3.16 or 10.6 (P60–P62) | GainAdjust |
+| 205–208 | × 0.316 (−10 dB) → D1FAD/D1FAC | **Feed to the Kleernet radio**, taken before EQ and volume |
+| 209–232 | delay P63, L/R swap P65/P66, mono P67/P68 | Into the main EQ |
+| 935–953 | channel A + beep (P9 oscillator, D6); channel B × −1 (P385); both × Mute (P386) → D1FB6/D1FB7 | Outputs, one in inverted polarity |
 
-So the 2.1 program keeps the A100's voicing above about 500 Hz. It raises
-the A100's high-pass from about 42 Hz to about 85 Hz and re-tunes the bass
-EQ. The B100 then runs its 123 Hz low-pass. The two filters do not form a
-textbook matched pair. How they sum depends on the drivers, distance and
-the B100 phase setting, and was not measured.
+The DSP init (`0x37098` → `0x3A38C`) routes the input per source:
+
+| Source | `ch` | PB09 | PA04 | Delay |
+|---|---|---|---|---|
+| Analog IN (25) | 0 (first pair, +8 dB) | low | high | 912 samples |
+| Network sources | 1 (second pair) | high | low | 912 samples |
+| Radio audio (30, shell `selectchannel:D83`) | 1 (second pair) | low | low | 0 |
+
+So the second pair carries either the LS9's I²S or the radio's audio,
+probably through an external switch driven by PB09/PA04. The chief sends
+its selected input to the radio at −10 dB, before EQ, volume and the bass
+stages. Partners get the volume as a number and apply it themselves, which
+matches the B100 taking volume from the partner messages. A secondary A100
+plays that feed as source 30 with +10 dB makeup and no delay. The chief
+delays its own output by 912 samples (19 ms), which presumably matches the
+radio link's latency so both speakers stay in step. The opposite polarity
+of the two outputs probably suits the amplifier wiring, which was not
+inspected. Outputs D1FC6/D1FC7 (PC 12, 967) were not identified.
+
+**Filters and bass dynamics (static, 2026-12-20).** Parameter RAM holds
+28-bit 5.23 values in 4 bytes. Values of 16 and above are negative. The
+A100 programs use the same 40-bit instruction layout as the
+[B100 program](#b100-sigmadsp-program), with two differences. Parameter
+operands are plain indices (`P9`, the beep, appears as operand 9), not
+`0x200 + n`. A filter section is nine words, with single-precision
+operations (`0x2000`, `0x2200`, `0x3400`, `0x2200` ×4, `0xE200`,
+`0xF200`). Data indices show how the sections chain. Run the
+[offline decoder](../tools/a100_dsp.py) against the carved controller image:
+
+```sh
+python3 tools/a100_dsp.py fw/host-images/A100_ATMEL_host.bin
+```
+
+**Main EQ.** Each program runs one series chain per channel, left and
+right interleaved: PC 233–440 in `DSP20E` (12 sections, D80C → … → D896
+and D80F → … → D89C) and PC 233–422 in `DSP21E` (11 sections).
+
+| Section | `DSP20E` (stereo) | `DSP21E` (2.1) |
+|---|---|---|
+| Bass | Cuts near 164 Hz (−5 dB) and 94 Hz (broad, −14 dB), +5.4 dB near 74 Hz, a broad −25 dB cut centred on 50 Hz, then a resonant 2nd-order high-pass (−3 dB at 42 Hz, +3.3 dB near 57 Hz) | Cuts near 152 Hz (−7 dB), 50 Hz (−15 dB) and 136 Hz (−12 dB), then a 2nd-order high-pass (−3 dB at **85 Hz**) |
+| Mid and treble | Cuts of 2–5 dB at 0.8, 1.33, 2.5, 3.35, 4.8 and 7.5 kHz, and a +4 dB lift around 16 kHz | Identical |
+
+On its own this chain is 13–23 dB lower below 160 Hz than at 1 kHz. Two
+more stages explain why.
+
+**Dynamic bass bands.** After loudness and volume (PC 470–590, with the
+same ×1.18/×1.14 constants as the [B100 Loudness](#b100-loudness)), each
+channel splits off narrow bass bands. Each band has a level-dependent
+gain from a 33-entry table with a peak detector, the SigmaStudio peak
+block the B100 also uses. The program then mixes `x − w·band +
+gain·w·band`. In `DSP20E` the 50 Hz weight `w` = 0.631 (P286–P291)
+cancels the band filter's +4 dB peak, so unity gain leaves the signal
+unchanged.
+
+| Program | Band | Low-level gain | Knee | Above the knee | Hold, decay |
+|---|---|---|---|---|---|
+| `DSP20E` | 50 Hz band-pass, Q ≈ 3.5 (P194, P199) | +20 dB | ≈ −47 dB | band output held near −27 dB | 30 ms, ≈121 dB/s |
+| `DSP20E` | 94 Hz band-pass, Q ≈ 1.8 (P292, P297) | +15 dB | ≈ −27 dB | band output held near −12 dB | 30 ms, ≈121 dB/s |
+| `DSP21E` | 136 Hz band-pass into a 180 Hz low-pass (P189/P194, P199/P204) | +12 dB | ≈ −21 dB | band output held near −9 dB | 30 ms, ≈121 dB/s |
+
+A further table (P155–P187 in `DSP20E`, P150–P182 in `DSP21E`) gives +10 dB
+below about −40 dB and falls steeply above. Its input and role were not
+traced.
+
+**Resulting responses (model).** The decoder combines the main chain with
+the band stages at a settled detector level. "Quiet" uses each table's
+low-level gain, "loud" its gain at 0 dB. dB relative to 1 kHz:
+
+| Hz | 30 | 40 | 50 | 63 | 80 | 100 | 125 | 160 | 200 |
+|---|---|---|---|---|---|---|---|---|---|
+| `DSP20E` quiet | −9 | −2 | +4 | +7 | +7 | +5 | +1 | −2 | −1 |
+| `DSP20E` loud | −21 | −23 | −51 | −20 | −21 | −26 | −18 | −14 | −9 |
+| `DSP21E` quiet | −22 | −22 | −24 | −14 | −6 | −1 | 0 | −2 | −7 |
+| `DSP21E` loud | −24 | −25 | −29 | −21 | −17 | −20 | −20 | −10 | −6 |
+
+So in stereo the A100 has a lifted bass down to about 40 Hz at low levels.
+As the bass bands get louder they are held back, which presumably
+protects the woofer and the battery supply. The 2.1 program gives up
+everything below about 80 Hz to the B100 (123 Hz low-pass with Bass
+Boost) and keeps one dynamic band around 136 Hz.
+
+These figures assume settled detectors, a band level equal to the table
+input and the inferred mix. They leave out the broadband table and the
+loudness contour. Timing, the detector's exact input and the acoustic
+result were not verified.
 
 **Parameter map.** Every DSP setting has one writer per program. The
 controller calls the one for the active program. The writers go through
@@ -218,10 +299,10 @@ controller calls the one for the active program. The writers go through
 | Setting (log) | `DSP20E` words | `DSP21E` words | Writers |
 |---|---|---|---|
 | `tone` (status beep) | 9 | 9 | `0x389DC` / `0x38A50` |
-| `ch` (channel) | 41, 42 | 41, 42 | `0x37F34` / `0x38034` |
+| `ch`: input select (0 = Analog IN, 1 = serial input) | 41, 42 | 41, 42 | `0x37F34` / `0x38034` |
 | `GainAdjust` by source: `BT` ×3.0 (+9.5 dB), `LINE` ×2.2 (+6.9 dB), other ×1.0 | 51, 52 | 51, 52 | `0x35EB8` / `0x35F74` |
 | `GainAdjust` dB: one-hot select of 0, 10 or 20.5 dB | 60–62 | 60–62 | `0x3511C` / `0x34CD4` |
-| `delay` (samples, 912 for network sources) | 63 | 63 | `0x37FB4` / `0x380B4` |
+| `delay` (samples: 912 normally, 0 for radio audio) | 63 | 63 | `0x37FB4` / `0x380B4` |
 | `LR` / `RL` | 65, 66 | 65, 66 | `0x36478` / `0x36F60` |
 | `Stereo` / `Mono` | 67, 68 | 67, 68 | `0x36E28` / `0x36EC4` |
 | `Volume dB` | 8, 136, 139–142 | 8, 131, 134–137 | `0x2E76C` / `0x2E9C8` |
@@ -251,10 +332,10 @@ up to 3840 samples) and volume at word 24 with word 23 as the ramp
 - **Extra makeup (words 60–62).** These three words select one of three
   paths (0, 10 or 20.5 dB). Any source change resets the choice to 0 dB
   (`0x2F760`). Only source 30 selects 10 dB, or 20.5 dB when a byte of
-  the partner record (`0x20001BBC`) is 2 (`0x2B098`). Source 30 also gets
-  zero delay and keeps the previous DSP program (see above). It is not yet
-  identified. A stream received from the Kleernet partner would fit these
-  rules, but that is a guess.
+  the partner record (`0x20001BBC`) is 2 (`0x2B098`). Source 30 is audio
+  received over the Kleernet radio (see the input table below). The chief
+  sends its feed at −10 dB, so the +10 dB makeup restores unity. Why
+  type 2 gets 20.5 dB was not traced.
 
 The delay word's stored default is 912 / 2^23, which confirms that `delay`
 counts samples (19 ms at 48 kHz). **Volume** is split over two gain words
@@ -472,6 +553,23 @@ subcommand 5. Even a rejected value takes the reply path, so check the
 returned value. This changes the B100 crossover code. The test did not
 establish a corresponding change to the A100's own high-pass filter.
 
+**Why a custom crossover can change on reconnect (static).** The B100 saves
+the code, but the A100 decides what to send when the link comes back.
+
+1. B100 V15 sends a full info report on radio events `? A3 02` and
+   `? A4 02` (`0x08006944`, `0x08006976`) and on a type-1 info request.
+2. A100 V44 requests info at `0x2B406` and retries at `0x2B3D4` while the
+   B100 is present and info is missing. On accepting a report it copies
+   the crossover, phase and gain into RAM at `0x2A956`–`0x2A968`.
+3. At `0x2A9E4`–`0x2A9FC` it immediately replaces the crossover with
+   **70 for DSP mode 1, 14 otherwise** and sends subcommand 5. This
+   happens even if the mode has stayed the same. It keeps phase. It
+   sends a gain correction of zero only if the magnitude exceeds 12.
+
+An ordinary settings acknowledgement lacks the full report and skips
+this path. A live power cycle has yet to confirm the sequence. Check
+the reported code after a relink before reapplying a custom cutoff.
+
 **Where the crossover frequency is decided (static, 2026-12-20).** The
 A100 side passes the code through unchanged:
 
@@ -487,9 +585,9 @@ A100 side passes the code through unchanged:
   256-byte chunks. One image serves both roles, chief (CU) and partner (MU).
   A scan for monotonic tables of 14 or more 8-, 16- or 32-bit values found
   none, so the module passes the settings on without filtering.
-- **S100 controller (V63), Studioart app, update server.** None of them
-  has a hertz scale. The S100 sends B100 gain and distance but no
-  crossover. The app has phase and gain functions but no crossover control.
+- **S100 controller, Studioart app, update server.** The S100 has its
+  own [two crossover presets](#s100-control-of-the-b100). The app has
+  phase and gain functions but no crossover control.
   The update manifests list no B100 image.
 
 The conversion happens in the B100's own MCU. Its firmware ships inside
@@ -516,7 +614,11 @@ manual's nominal 52 Hz and 120 Hz.
   accepts crossover up to 100, so the shell's 0–63 is a separate, older
   limit. `setB100name` renames the B100 (type-1 sub 7). `subinfo`,
   `get-sub` and `subclearcoco` read or clear the stored sub.
-- **Distance (delay)** exists only on the S100 path. The A100 never sends it.
+- **Distance (delay)** is an S100 setting. See the [S100 commands](PROTOCOL.md#s100-partner-settings).
+- **Factory test mode** calls `0x3C04C` on entry (`0x2D45C`). It sends
+  crossover 100 (200 Hz), phase 0 and radio gain 6 (+6 dB). This last
+  value is already in sign and magnitude. The app's neutral 6 would
+  translate to radio gain 0. Entering test mode can change saved settings.
 
 ### B100 firmware (V15)
 
@@ -555,7 +657,8 @@ chip was not seen.
 | Gain trim | `0x59` | — | partner message |
 
 The knobs act only on the AUX path. That is why they do nothing in
-wireless mode.
+wireless mode. The [DSP program trace](#b100-sigmadsp-program) follows
+both paths through the mixer and output processing.
 
 **Crossover.** The handlers at `0x08006044` (wireless) and `0x08005D7C`
 (knob) clamp the code to 0–100 and call the coefficient generator at
@@ -567,9 +670,9 @@ wireless mode.
 - a1 = 2 (K² − 1) / (1 + K/Q + K²), a2 = (1 − K/Q + K²) / (1 + K/Q + K²)
 
 This is a 2nd-order Butterworth low-pass at 48 kHz. The same five
-coefficients are written to both biquads of the path. In series that makes
-a 24 dB/octave Linkwitz–Riley low-pass, −6 dB at f. The series order is an
-inference: the DSP program itself was not decoded. The base 1.0162 is
+coefficients are written to both biquads of the path. The DSP program
+connects them in series, giving a 24 dB/octave Linkwitz–Riley low-pass,
+about −6 dB at f for the crossover alone. The base 1.0162 is
 5^(1/100) rounded, so 0–100 spans 40–200 Hz on a logarithmic scale.
 
 | Code | 0 | 10 | 14 | 25 | 42 | 50 | 70 | 75 | 90 | 100 |
@@ -586,7 +689,7 @@ avoids clicks. Code 0 selects the direct path (selector 0). Codes 1–99
 select a first-order all-pass (selector 1). Its coefficient comes from
 `0x0800A2B0`:
 
-- x = 0.014 × code + π/36 (radians)
+- x = 0.014 × code + 0.0873 (radians, offset ≈ π/36)
 - p = exp(−2π × f × tan(x) / 48000), with f from the crossover formula
 
 The all-pass is tied to the current crossover frequency f. Its phase shift
@@ -596,10 +699,16 @@ about 5° at 25 and 75. The sign convention of the DSP cell is inferred.
 On the knob path, code 100 selects a plain polarity inversion (selector 2,
 180°). The wireless path checks for 180 instead but clamps to 100 first,
 so it never inverts. Code 100 there uses the all-pass, about 170°.
+Changing wireless crossover sets a flag at `0x20000179` (`0x080060F0`).
+The main loop calls the phase handler at `0x0800A770`. The flag forces
+it to refresh the filter even if the phase code is unchanged, then it
+clears the flag at `0x08006206`. No second phase command is needed.
 
 **Gain.** The routine at `0x08008D88` reads the byte as sign and
 magnitude: bit 7 is the sign and the low 7 bits are decibels. A magnitude
-above 12 resets the stored value to 0. The routine writes
+above 12 is applied as 0 dB. The routine saves the original byte before
+this check. The power-on path clears invalid magnitudes at `0x08008144`.
+The routine writes
 10^(dB/20) × 0.17 to `0x59` and logs `D83 Gain:%f`. The A100 converts
 Studioart's 0–12 before storing it. Its group 3 `0x0308` handler
 (`0x22CEC`) stores 6–12 as +0…+6 and 0–5 as `0x80` | (6 − value), i.e.
@@ -607,20 +716,12 @@ Studioart's 0–12 before storing it. Its group 3 `0x0308` handler
 applies, on top of the fixed ×0.17. An earlier version of this section
 said the A100 forwarded 0–12 unchanged. That was wrong.
 
-**Volume.** Both volume handlers use a 101-entry table at `0x0800EBB0`
-holding 50·log10(v). The applied level is 50·log10(v/100) dB, which is an
-amplitude of (v/100)^2.5. Volume 50 gives −15 dB, volume 10 gives −50 dB
-and volume 0 writes 0 (mute). The wireless path follows the A100's volume
-from the partner messages. With the loudness flag set (`0x20000304`), the
-firmware treats volumes whose table value is 30–80 (−70 to −20 dB)
-differently. It holds the main gain at −20 dB and moves the rest of the
-attenuation to a second path at `0x52`, switched in with `0x54`/`0x55`.
-That path is presumably a loudness contour. The flag is the A100's own
-[Loudness](#a100-tone-and-bass-controls) setting. Both firmwares agree:
-the A100 puts it in byte 5 of every mute and unmute message, and the
-B100 stores that byte as `loudness_flag`. So switching Loudness on the
-A100 also changes the B100's volume curve, from the next play or pause
-on. This is static analysis only. It was not measured.
+**Volume.** Both volume handlers use a 101-entry table at `0x0800EBB0`.
+For nonzero volume v the nominal level is 50·log10(v/100) dB, equivalent
+to amplitude (v/100)^2.5. Volume 50 gives −15.05 dB, volume 10 gives
+−50 dB and volume 0 mutes. The A100 sends its [Loudness](#a100-tone-and-bass-controls)
+setting in byte 5 of mute and unmute messages. The B100 stores it at
+`0x20000304` and uses it to [split the attenuation](#b100-loudness).
 
 **Bass Boost** does not exist in the B100. The A100 switches the crossover
 code between 14 and 70 (50 Hz and 123 Hz).
@@ -634,35 +735,69 @@ A100's "byte 5" is offset 3 here.
 | `?` `0xA1` 1 / 2 | Logs `D83 MU` / `D83 CU` (radio role) |
 | `?` `0xA2` *v* | Stores and logs the radio version (`D83 software Version: V%d`) |
 | `?` `0xA3`, `0xA4` | Pairing and link state. They update a link byte, switch the mute and call `0x080058E8` |
-| `0x0F 0x01 0x01` | Info request (A100 `get all info`). Calls `0x080058E8`, probably the info reply |
+| `0x0F 0x01 0x01` | Info request. Calls the reply builder at `0x080058E8` |
 | `0x0F 0x01 0x02` + ID | `remove link`: if the ID matches, the B100 forgets the pairing |
 | `0x0F 0x01 0x03` / `0x04` | Mute or unmute the wireless path (DSP word `0x42`). Offset 3 → loudness flag, offset 4 → volume (ignored above 100) |
-| `0x0F 0x01 0x05` + ID + *v* | Crossover code (rejected above 100) |
+| `0x0F 0x01 0x05` + ID + *v* | Crossover code (rejected above 100), saved |
 | `0x0F 0x01 0x06` + ID + *v* | Phase code (rejected above 100), saved |
 | `0x0F 0x01 0x07` + ID + name | Stores a 12-byte name and saves it |
 | `0x0F 0x01 0x08` + ID + *v* | Gain byte, saved |
-| `0x0F 0x10` *type* · *cross* *phase* *gain* | One sync frame with master type (1 or 2), crossover, phase and gain. A100 V44 has no builder for this type, so it probably comes from the S100 |
+| `0x0F 0x10` *type* · *cross* *phase* *gain* | Sync frame with master type (1 or 2), crossover, phase and gain. [S100 builder](#s100-control-of-the-b100) sends type 2 |
 
 The ID-carrying messages compare 9 bytes at offset 3 with the stored
 partner before acting. That matches the A100 builders, which put the
 B100's ID before the value.
 
+**Replies.** The builder at `0x080058E8` prefixes the payload with
+`0x10` and a length. Counting from `0x0F` as above, the 29-byte info
+payload starts with `0F 01 01`, then MCU version (+3), radio version
+(+4), crossover (+5), target phase (+6), signed-magnitude gain (+7),
+ID (+8…16) and name (+17…28). Subcommands 2–8 return only the three
+header bytes and nine-byte ID. Even a rejected crossover above 100
+branches through `0x08006AAE` to this short reply. It proves neither
+the applied value nor successful storage.
+
+**Saved settings.** V15 calls the block EEPROM in its log. It copies 11
+32-bit words from flash `0x0800FC00` to RAM `0x200002E0` at startup
+(`0x08006D00`). The save routine at `0x08006D70` calls `0x08006FC4` to
+erase one page and program all 44 bytes. The direct crossover handler
+calls it at `0x080060E8` even for a repeated value. Avoid periodic writes.
+
+| Byte offset (decimal) | Contents |
+|---|---|
+| 0, 1 | AUX and wireless volume |
+| 2, 3 | AUX and wireless crossover |
+| 4, 5 | AUX and wireless phase targets |
+| 7 | Validity marker `0x3F`. If missing, `0x08006C98` seeds wireless crossover 69 (121 Hz). A valid record with crossover above 100 falls back to 70 instead. |
+| 8–23 | Name buffer. The radio carries the first 12 bytes |
+| 24–32 | Nine-byte ID |
+| 36, 37 | Loudness flag and gain. Initialization clears the in-memory flag at `0x0800868A` |
+| 40–43 | Counter incremented on repeated short radio reads at `0x080068B6` |
+
 **Other behaviour.**
 
 - **Master type.** Partner messages carry 1 or 2, matching the shell help
   `mastertype value(1:A100;2:S100)`. On a change, the B100 writes 0 (A100)
-  or 1 (S100) straight to DSP word `0x1B`, probably to pick a tuning per
-  main speaker.
+  or 1 (S100) straight to DSP word `0x1B`, which controls the
+  [wireless input gain selector](#b100-sigmadsp-program).
 - **Power.** `ac plug` and `ac unplug` come from a mains-sense input on
-  port B. A configurable timer switches the amplifier off after a quiet
-  period (`auto power off`). An input on port B or a wake flag switches it
-  on again (`auto power on`).
+  port B. The B100 has its own **600-second** idle timer, independent
+  of the A100 sleep timer. Initialization stores 75 × 8 at `0x200001C8`
+  (`0x08008678`). Each millisecond, `0x08007F60` clears the idle counter
+  if the radio link byte equals 1 or PB10 is high. Otherwise it counts
+  towards the timeout. The power check at `0x08005640` compares the
+  counter with seconds × 1000. A linked sub can therefore stay awake
+  during silence. The service override is in RAM and initialization
+  restores 600, including on the wake path at `0x0800567C`.
 - **Boot defaults.** At power-on the B100 reapplies its saved volume, gain
-  and crossover. A stored gain above 12 becomes 0 and a stored
+  and crossover. A stored gain magnitude above 12 becomes 0 and a stored
   crossover above 100 becomes 70.
 
-**Service shell.** The Micro-USB port offers these commands, with values in
-hex. The `?` output is what the updater looks for.
+**Service shell.** The updater looks for the Micro-USB port's `?` output.
+The six volume, phase and crossover handlers and `STDTIME` read up to
+two hex digits (`0x08005580`), then compute 10 × high nibble + low nibble.
+For example, `42` means 42, while `0x2A` gives 30. This conversion is
+specific to these shell handlers. The radio carries plain bytes.
 
 | Command | Help text | Note |
 |---|---|---|
@@ -670,7 +805,7 @@ hex. The `?` output is what the updater looks for.
 | `D83CROSSOVER`, `D83PHASE`, `D83VOLUME` | Set D83 … 0–100 | wireless path |
 | `AUXCROSSOVER`, `AUXPHASE`, `AUXVOLUME` | Set AUX … 0–100 | line-input path |
 | `D83STATE` | 0/1 | |
-| `STDTIME` | Set auto power off time (max ff, 1 s) | values above 200 rejected |
+| `STDTIME` | Set auto power off time (max ff, 1 s) | `0x0800BCAC` checks against 200 after conversion. Even `ff` gives only 165 seconds. Zero meets the off threshold immediately |
 | `MCUVER`, `D83VER` | Get MCU / D83 version | |
 | `D83PAIR` | Set D83 pair | changes pairing |
 | `D83LOG` | D83 log output | |
@@ -682,6 +817,354 @@ hex. The `?` output is what the updater looks for.
 
 None of these was run. `SETDSP`, `RST`, `D83PAIR` and `reboot` change the
 device.
+
+### B100 SigmaDSP program
+
+V15 loads **one program**. The master type selects between two wireless
+input gains upstream of a shared filter chain. The crossover is a
+separate control. These are digital settings inferred from firmware.
+The wireless source level, amplifier and driver also affect output.
+
+Run the [offline decoder](../tools/b100_dsp.py) against the extracted
+MCU file. Omit `--trace` for just the biquads, gain paths and volume split.
+
+```sh
+python3 tools/b100_dsp.py fw/b100/B100_V15_firmware.bin --trace
+```
+
+The loader at `0x0800A5A8` sends 5120 bytes from `0x0800C798` to DSP
+address `0x0400`, then 4096 bytes from `0x0800DB98` to address 0.
+This matches the [ADAU1701 RAM map, p. 30](https://www.analog.com/static/imported-files/data_sheets/ADAU1701.pdf#page=30).
+PC counts 40-bit words from zero in decimal. D and P are hexadecimal
+data and parameter indices. The last output write is at PC 559. The
+remaining 464 words are padding. The boot coefficients give 200 Hz for
+all four crossover sections before the MCU applies runtime settings.
+
+**Decoding method.** The [core instruction set is unpublished](https://ez.analog.com/dsp/sigmadsp/f/q-a/66518/adau1701-core-instruction-set).
+For this program, splitting a big-endian word into 13, 11 and 16 bits
+exposes a data index, an operand and an operation pattern. Operands
+`0x200 + n` line up with MCU writes to P[n]. The decoder recognizes
+11 sections by their repeated operation sequence, two feedback pairs,
+three consecutive input samples and output stores. It leaves unfamiliar
+operations as numbers. The series connections follow matching data
+indices, even where instructions for the other path intervene.
+
+| Stage | AUX | Wireless |
+|---|---|---|
+| Average two inputs | PC 8–11, P00 → D06 | PC 12–15, P01 → D04 |
+| Master gain | — | PC 53–57 and 69–124, P14/P15 selected via P1B → D3F |
+| First-order high-pass, ~42.7 Hz | PC 16–22, P02 → D0B | PC 136–142, P21 → D44 |
+| ~33 Hz cut, −3.5 dB | P05 → D0E | P24 → D47 |
+| ~33 Hz boost, +3 dB | P0A → D14 | P29 → D4D |
+| ~58 Hz cut, −1.8 dB | P0F → D1A | P2E → D53 |
+| Crossover stage 1 | PC 59–68, P16 → D22 | PC 182–191, P37 → D5E |
+| Crossover stage 2 | PC 126–135, P1C reads D22 → D3A | PC 251–260, P3D reads D5E → D78 |
+| Phase and level | Phase selector → D62, volume → D81 | Mute → D89, phase selector → D8E, Loudness, polarity, volume and gain → DC6 |
+
+The two 33 Hz sections have different bandwidths (pole Q ≈ 2.44 and
+1.25), so they do more than cancel. The 58 Hz section has pole Q ≈ 0.57.
+The AUX and wireless paths differ slightly in the first 33 Hz section.
+The two master types both use the same wireless sections.
+
+**A100 versus S100.** At PC 69, P1B feeds a selector with the same
+indexed-read pattern as the phase selectors. PC 71–74 place P15 × D04
+in D26 and P14 × D04 in D27. PC 110 and 118 read from base D26. With
+the direct-first indexing seen in the phase paths, the likely mapping is
+
+| Master | P1B | Inferred input | Digital gain | Crossover presets |
+|---|---|---|---|---|
+| A100 V44 | 0 | D26 via P15 | ×1.620 (+4.19 dB) | 50 / 123 Hz |
+| S100 mcuV3200 | 1 | D27 via P14 | ×7.499 (+17.50 dB) | 46 / 103 Hz |
+
+The coefficients differ by 13.31 dB. The selector order is inferred.
+The difference may compensate for different input levels. It does not
+predict a 13.31 dB difference in listening level. The B100 initializes
+master type 1 at `0x08005458` and updates it at `0x080069DC`.
+
+**Shared output.** PC 447–450 sum AUX × P5A (+18 dB) and wireless × P5B
+(unity) into DC7. Two similar level-dependent blocks use 33-entry tables
+P5C–P7C and P84–PA4. The first scales DC7 to DD6. Between them PC 495–504
+extract a ~33 Hz band (P7F, Q ≈ 3.49) into DD9. PC 549–553 combine
+`DD6 − DD9 + DDD`, where DDD is the second block's scaled band. Thus
+the second block replaces just that band. PC 554–559 send opposite
+polarities to two outputs. Their physical wiring is unknown.
+
+#### B100 peak compression and 33 Hz protection
+
+The second block **boosts quiet bass and limits strong peaks** around
+33 Hz. This is consistent with reducing woofer excursion at high levels.
+The firmware establishes a level-dependent EQ function. It cannot tell
+us the driver's excursion, a safe input level or the designer's intent.
+Both master types feed the same two blocks after the mixer.
+
+```sh
+python3 tools/b100_dsp.py fw/b100/B100_V15_firmware.bin --dynamics
+```
+
+**Identification.** PC 451–494 and 505–548 have the same 44 operation
+fields. Their input, state and parameter addresses differ. Each reads
+two adjacent table entries, interpolates a gain and multiplies its input
+by that gain. The layout matches the [SigmaStudio mono peak block without post gain](https://wiki.analog.com/resources/tools-software/sigmastudio/toolbox/dynamicsprocessors/monopeaknogain).
+The [33 linear gain values](https://ez.analog.com/dsp/sigmadsp/f/q-a/67112/calculate-compressor-gain-table)
+are 5.23 numbers at 3 dB steps from −90 to +6 dB. The decoder uses
+linear gain interpolation between those points. DSP rounding and the
+precise detector indexing remain unverified.
+
+| Feature | Broadband | 33 Hz band |
+|---|---|---|
+| Input → output | DC7 → DD6 | DD9 → DDD |
+| Table and indexed reads | P5C–P7C, PC 483/485 | P84–PA4, PC 537/539 |
+| Hold and decay | P7D/P7E, PC 471/466 | PA5/PA6, PC 525/520 |
+| Low-level gain | +20.1 to +20.3 dB | +8.2 to +8.3 dB |
+| Estimated knee | −19.98 dB, gradual | −14.18 dB, sharp |
+| High-level output at table points | +0.42 dB | −5.93 dB |
+
+**Level reference.** All levels are peak dB relative to digital unity
+at the input or output of the named block. The band detector sees the
+filtered **output** of the broadband stage. Neither knee is a speaker
+volume setting. Internal processing can exceed unity. The table values
+do not establish the final clipping level.
+
+**Thresholds.** There is no separate threshold word. The decoder estimates
+each knee by extending the line through the −90 and −60 dB output points
+to the final output plateau. The broadband gain peaks at −33 dB input
+and falls by 1.23 dB by −24 dB. Its output comes within 0.1 dB of the
+plateau by −6 dB input. The band table is nearly linear through −15 dB
+and reaches its plateau at −12 dB. The two tables below share an input
+scale for comparison. Each column uses its own detector.
+
+| Local input (dB) | Broadband gain | Broadband output | Band gain | Band output |
+|---:|---:|---:|---:|---:|
+| −30 | +20.26 | −9.74 | +8.26 | −21.74 |
+| −21 | +17.88 | −3.12 | +8.26 | −12.74 |
+| −15 | +14.14 | −0.86 | +8.25 | −6.75 |
+| −12 | +11.77 | −0.23 | +6.07 | −5.93 |
+| −6 | +6.35 | +0.35 | +0.07 | −5.93 |
+| 0 | +0.42 | +0.42 | −5.93 | −5.93 |
+
+**Timing.** Both blocks have a raw hold count of 2400 and decay word
+273. At 48 kHz, the [peak timing equations](https://wiki.analog.com/resources/tools-software/sigmastudio/toolbox/dynamicsprocessors/peakrmscombonogain)
+give 50 ms hold and 273 × 96 × 48000 / 2²³ ≈ 149.96 dB/s decay.
+With no new peak, a 12 dB detector drop takes about 130 ms including
+hold. The gain change depends on the local curve. The [peak detector](https://ez.analog.com/dsp/sigmadsp/f/q-a/519746/rms-and-peak-limiters-latency-look-ahead/382909)
+is expected to react on the rising sample. No independent attack
+parameter appears in either block. Exact retrigger behaviour is unknown.
+
+**Band and recombination.** The filter at P7F–P83 peaks at 32.95 Hz.
+Its half-power points are 28.57 and 38.01 Hz. Its poles give a 33.74 ms
+ring-down time constant, separate from the detector hold. At a fixed
+band gain g and complex band-pass response H, the output relative to
+DD6 is `1 + (g − 1) H`. Unity gain cancels the subtraction exactly.
+At band center H ≈ 1, so a steady tone reaches the band knee around
+−34.5 dB at DC7, well before the broadband knee. At −45 dB at DC7,
+the model gives −24.72 dB after the first stage and −16.46 dB after
+the second. At −18 dB the corresponding levels are −1.80 and −5.81 dB.
+Linear gain interpolation can put the result slightly above the plateau
+between knots. These examples assume a settled peak. For transients and
+multiple tones, use the [time-domain model](#b100-software-simulation).
+
+#### B100 Loudness
+
+The A100's flag switches between two wireless signals at PC 428–430.
+The volume routine at `0x08006248` writes P54/P55 as 1/0 for direct D8E
+and 0/1 for processed DBD. P56 then reverses polarity, P57 sets the main
+level and P59 applies the gain trim. Volume zero clears both P57 and P52.
+
+| Flag and volume | P57 main | P52 Loudness control |
+|---|---|---|
+| Off, 1–100 | Nominal | Zero amplitude, branch bypassed |
+| On, 1–3 or 40–100 | Nominal | Unity |
+| On, 4–39 | −20 dB | Nominal + 20 dB |
+
+For example, at volume 10 the two controls are −20 and −30 dB. These
+are control values. Adding them does not give the processed spectrum.
+The MCU compares the table value with 30 inclusive and 80 exclusive.
+The processed branch stays selected even outside that interval.
+
+PC 353–373 smooth P52 and derive mixing weights. PC 374–401 feed the
+same mono signal to two copies of a low-pass (×1.18, pole ≈20 Hz)
+and a high-pass (×1.14, pole ≈16 kHz). The pole estimates use
+−48000·ln(p)/(2π) for P51 and P4F. PC 402–427 mix each filtered sum
+with the direct signal and average the two results using P53 = 0.5.
+This resembles [SigmaStudio's low and high Loudness block](https://wiki.analog.com/resources/tools-software/sigmastudio/toolbox/adialgorithms/loudnesslowandhigh).
+The exact weighting operations remain unresolved. The pole frequencies
+alone cannot tell us the bass boost in dB.
+
+#### B100 software simulation
+
+The [Python simulator](../tools/b100_sim.py) runs the two digital input
+paths and shared output sample by sample at 48 kHz. It reads the local
+46,120-byte V15 image from `fw/b100/B100_V15_firmware.bin` or `--image`
+and checks its SHA-256. It needs only the Python standard library.
+It never plays audio or contacts a speaker.
+
+```sh
+python3 tools/b100_sim.py --csv burst.csv
+python3 tools/b100_sim.py --volume 20 --loudness --wav loud.wav
+python3 tools/b100_sim.py --master S100 --cross 59 --wireless music.wav --aux line.wav --events changes.json --tail 0.5 --wav mixed.wav
+```
+
+By default a 33 Hz sine rises from −41 to −1 dBFS at 250 ms and returns
+at 550 ms in a one-second run. Use `--stimulus impulse`, `tone` or
+`sweep` (10–300 Hz) for other tests. Either WAV input can run alone.
+Supply mono or stereo 16/24/32-bit integer PCM at 48 kHz. The shorter
+input continues with zeros. CSV includes both inputs, filter outputs,
+detector levels in dB, linear gains and both output polarities. Only
+the 24-bit mono WAV clips to PCM range. Output files must be new.
+
+Controls start settled with empty audio histories. The default is A100,
+crossover 14, phase 0, volume 60, trim 0 dB and Loudness off. AUX starts
+at crossover 70, phase 0 and volume 50. Select master and crossover
+independently. Phase and crossover take raw codes 0–100. For example,
+`changes.json` can change settings before specific zero-based samples
+while preserving the filter and detector histories.
+
+```json
+[
+  {"sample": 12000, "volume": 20, "loudness": true},
+  {"sample": 24000, "cross": 70, "phase": 50},
+  {"sample": 36000, "muted": true}
+]
+```
+
+**Model assumptions**
+
+- The simulator uses the inferred master mapping and all-pass polarity
+  above. It replaces crossover coefficients immediately and moves phase
+  two codes every `--tick` samples (default 48, assumed 1 ms). Volume
+  and mute use one-pole smoothing with P45/P58 and P43 respectively.
+- Loudness is experimental. PC 353–373 suggest a smoothed P52 value
+  `g` and an estimate `r` of its square root. The model updates
+  `g += (P52 − g) / 4096` and `r += (g − r²) / 32` each sample, then
+  mixes `g × input + r × (1 − g) × (low + high)`. The ROM constants
+  and weight calculation are inferred. Use `--loudness --flat` to
+  keep the volume split and smoothing while omitting the filtered term.
+- Both peak detectors capture on the rising sample, retrigger their
+  hold on equal or higher peaks and interpolate linear gain. The model
+  uses floating-point audio by default and approximates 5.23 parameter rounding.
+  Internal saturation, exact instruction timing, the amplifier and
+  acoustic response remain unverified.
+
+**V15 simulation results.** The default burst peaks at −4.38 dB relative
+to digital unity and reaches −5.79 dB over 450–550 ms. At volume 20,
+the estimated Loudness boost in that interval is 5.63 dB. In a separate
+A100 run at volume 85 and crossover 70, adding an 80 Hz sine of peak
+amplitude 0.8 to a 33 Hz sine of amplitude 0.04 reduced the 33 Hz output
+from −20.13 to −23.20 dB. This compares one second of Fourier amplitudes
+after 500 ms of warm-up. These are digital predictions only.
+
+#### B100 fixed-point emulation
+
+The [experimental integer backend](../tools/b100_fixed.py) runs the V15
+Loudness mix and both detector timing sequences from the actual DSP words.
+The surrounding filters, selectors and logarithm use equivalent equations
+under the assumptions below. The MCU image contains the program and
+parameters. It lacks the DSP's internal ROM and instruction definitions.
+**Bit-exact agreement with silicon is unverified.**
+
+```sh
+python3 tools/b100_sim.py --fixed --csv baseline.csv
+python3 tools/b100_sim.py --fixed --strict-peak --csv strict.csv
+python3 tools/b100_sim.py --fixed --nearest --csv rounded.csv
+python3 tools/b100_sim.py --fixed --volume 20 --loudness --csv contour.csv
+```
+
+In fixed mode `output` and `inverted` remain the internal signals.
+`pcm` and `pcm_inverted` are signed integer port words. The CSV also
+includes the estimated square root, filtered weight before any `--flat`
+override, both remaining hold counters and cumulative data store overflows.
+
+**Control words.** At MCU addresses `0x08006322`, `0x08006350`,
+`0x08005FB8` and `0x08006620`, V15 calls `0x0800471C`. This routine
+shifts the single-precision significand to discard fractional bits.
+Volume 20 with Loudness off gives P57 = 150059 in this model, one count
+below round-to-nearest. The crossover conversion at `0x0800A604` adds
+0.5 before flooring. The host power function may differ from MCU
+`0x0800B184` by a last bit. Runtime writes for P45 and P58 both use
+`00 00 08 00` from `0x0800C78C`, confirming the boot smoothing step.
+
+**Loudness.** The trace supports the following interpretation of the
+[low and high Loudness block](https://wiki.analog.com/resources/tools-software/sigmastudio/toolbox/adialgorithms/loudnesslowandhigh).
+The evidence for each factor is separate.
+
+| PC | Candidate operation |
+|---|---|
+| 353–361 | Smooth P52 into DB9 using ROM 114. Assume 1/4096. |
+| 362–369 | Keep DB9 in accumulator A and DA4. Subtract DB6 squared, store the error at DA5, then add the error times ROM 10D to DB6 to form DB7. Assume 1/32. |
+| 370–373 | Load unity into B. Interpret `2449` and `2027` as a subtraction and conditional zero, producing max(0, 1 − DA4) at DA7. |
+| 374–401 | Process both mono copies through the low and high filters. |
+| 402–427 | A holds the direct product. B forms DB7 × DA7 via two `E401` stores. Add this weight times DB4 or DB5 to A, then average the two branches. |
+| 428–430 | Select the direct or processed signal with P54/P55. |
+
+At volume 20 with Loudness on and controls initialized settled, the model
+gives P57 = 838860, P52 = 1500599 and filtered weight = 2913272
+(0.347289 in 5.23). A step to volume 40 gives weights 2912603 after one
+sample and 2114671 after 4096 samples. These values depend on the assumed
+ROM constants, store semantics and initial state.
+
+**Peak timing.** PC 463–476 and 517–530 use matching operations. The
+candidate interpretation tests the old counter, subtracts decay if it
+has expired, then compares this candidate level with the new log level.
+Two `E227` stores share the comparison and update the envelope and hold
+together. The counter test and conditional decrement follow the reload.
+With a new peak at sample 0 the counter ends that sample at 2399. The
+first decrease is at sample 2400. Inject an equal peak directly into
+the detector at sample 1200 and the first decrease moves to 3600.
+`--strict-peak` changes only the equality rule and predicts 2400 instead.
+This is a detector test. Input filtering changes the peaks of a WAV file.
+
+The integer logarithm estimates log₂ of squared amplitude divided by four.
+It uses the [lower-range table convention](https://ez.analog.com/dsp/sigmadsp/f/q-a/65577/is-there-any-documentation-for-the-adau170x-s-log-lookup-table)
+of 32 power doublings, clamped to rows 0–32. This puts unity at row 30.
+Using 3.0103 dB per row gives 150.48 dB/s for 273 counts per sample,
+versus the nominal 150 dB/s. The `8201` log approximation, equality
+flags and low-word layout still require reference data.
+
+**Clipping and rounding.** The [ADAU1701 datasheet, Figure 29](https://www.analog.com/media/en/technical-documentation/data-sheets/adau1701.pdf#page=29)
+specifies independent 24-bit output clipping to −8388608…8388607.
+Internally the model uses wide integer sums, retains low feedback bits,
+shifts right by 23 and saturates signed 28-bit data stores. `--nearest`
+adds half a unit before the store shift. `--wrap` wraps overflowing
+stores instead. Neither option changes the output clipper. Accumulator
+overflow, selector crossfades and sample timing of MCU writes are unmodeled.
+
+For the default burst, changing only the tie rule changes 10,781 of
+48,000 PCM words, with a maximum difference of 22 counts. With
+`--master S100 --cross 59 --loudness` at volume 60, 231 samples exceed
+the PCM range with zero internal store overflows. These are regression
+checks against the model. Distinguishing the candidates requires a
+sample-aligned digital reference or internal DSP readback with known
+inputs and state. A microphone cannot resolve individual data words.
+
+### S100 control of the B100
+
+Static analysis of the S100 `mcuV3200` image shows a different pair of
+presets. The [S100 enable setting](PROTOCOL.md#s100-partner-settings)
+selects **code 9 when off and 59 when on**. B100 V15 converts these to
+**46 and 103 Hz**. A preset in the off state says nothing about whether
+the sub is audible. These values do not apply to the A100.
+
+Offsets here count from the start of `S100_host.bin`. The MIPS16 routine
+at `0x61458` reads the enable byte via `0x71620`, puts the code at +31
+in two partner records and conditionally sends type 1, subcommand 5 at
+`0x61496` and `0x614C4`. The builder at `0x48080` dispatches to `0x48128`
+and appends the code after the nine-byte ID. A second path at `0x26A0A`
+compares a partner's settings with the preset, phase 0 and radio gain 0,
+and issues corrections through the same builder at `0x26B12`.
+
+The S100 separately applies B100 distance in its own audio processing.
+The change handler at `0x2C112` calls `0x6C498`, which sends
+`(100 − distance) × 167772` to parameter 1355 through the four-byte
+writer at `0x6A6CC`. The B100 V15 partner parser has no distance field.
+The delay in samples and the behaviour on physical S100 hardware remain
+unverified.
+
+The S100 also builds a sync frame at file offset `0x69618`, called from
+`0x26B32`. It sends `10 07 0F 10 02 00` followed by crossover, phase
+and gain from record offsets 31–33. The B100 parser at `0x080069CE`
+recognizes the inner `0F 10`, reads master type 2 and passes it to
+`0x080065C0` on a change. This connects the S100 sender directly to
+the master selector without relying on the shell command names.
 
 ## LS9 module inventory
 
@@ -1206,7 +1689,16 @@ Behind the two container regions, each file carries a tail:
 |---|---|---|---|---|
 | A100 Atmel | 243 028 bytes, CRC32 `8D5C3F4D` | **`0x2800`** | `0x20007FF0` | `0x3B0ED` |
 | A100 STM32 | 211 544 bytes, CRC32 `F9C5D662` | probably `0x08005000` | `0x20006180` | `0x080050CD` |
-| S100 | 2 821 584 bytes, header `mcuV3200` | unknown | | |
+| S100 | 2 821 584 bytes, header `mcuV3200` | MCU payload at `0x9D00B000` (inferred) | | |
+
+The S100 file has five sections. Each starts with an eight-byte label,
+a big-endian payload length and four more header bytes. The headers are
+at `0x0` (MCU), `0x74C10` (OSD), `0x96C20` (DSP), `0x1D0C30` (D83)
+and `0x1F0C40` (Bluetooth), followed after the last payload by 2048 ASCII
+zeros. For MCU code, add `0x9D00AFF0` to the file offset and clear the
+MIPS16 mode bit when resolving function pointers. For example, the
+pointer at `0x481D0` resolves to `D83 B100 cross` at file offset
+`0x2B7A0`, and the case-5 pointer at `0x480C4` resolves to `0x48128`.
 
 Findings for the Atmel image:
 
@@ -1288,7 +1780,7 @@ them.
 | PB07 | Speaker enable (`EN_SPEAK`) | `test en_speaker` |
 | PA08 | Amplifier enable | `test amp` |
 | PB16 | Probably amplifier mute (`DSPD amp mute`) | Switched at the end of DSP init and around the beep mute sequence |
-| PB09, PA04 | Analog IN path selection | Set by the line-channel function (`DSP aux`, source 25) |
+| PB09, PA04 | Audio input routing: PB09 high for network sources, PA04 high for Analog IN, both low for audio from the Kleernet radio (`selectchannel:D83`) | `0x3A38C`, called from the DSP init per source. Probably an external switch in front of the DSP's serial input. See [inputs and radio feed](#a100-dsp-chip-and-programs) |
 | PB14 | Battery charger control: driven low stops charging (`set bat output`), released (input, floating) allows charging (`set bat charge`) | `FUN_0003c9e0`, battery manager |
 | PB23 | Power adapter plugged in (`plug`), input | Battery manager at `0x2D570` |
 | PB22 | Adapter voltage present (`plug vol`), input. This one decides charging | Battery manager at `0x2D570` |
@@ -1591,7 +2083,7 @@ RAM, which fits the [ADAU1761-family](#a100-dsp-chip-and-programs) register map.
 only after capping the volume at 20, consistent with status beeps. The DSP
 initialisation (`FUN_00037098`) sets tone 0, applies the stored L/R and stereo
 settings and volume. It then sets the **912-sample delay for network
-sources**, 0 for source 30, and switches the line channel for Analog IN
+sources**, 0 for source 30 (audio from the Kleernet radio), and switches the line channel for Analog IN
 (source 25). The A100 has no bass or treble stage in its stock control path.
 The network protocol exposes no tone
 command. The shell is the only stock way to change it.
