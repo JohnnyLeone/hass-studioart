@@ -41,7 +41,7 @@ UTF-8 JSON object.
 | 2 | `0x37` | `0x38` | — | **Device status** | JSON: `SSID, MAC, RSSI, IP, SN, LS9, Kleernet, Controler, Name, Battery, STBY, volume, Brightness, UpdateMode, UpdateState, mcuType, AutoPowerOn, PowerOnSrc, netstate`. `RSSI` is a quality code, higher = worse: `1` = Very good (−44 dBm or better), `2` = Good (−45 to −64), `3` = Bad (−65 to −79), `4` = Very bad (−80 or worse). Codes 2–4 seen on devices; thresholds from the [controller firmware](HARDWARE.md#what-the-controller-does-with-ls9-messages) |
 | 2 | — | — | `0x33` | **Wake controller** | Empty payload seen on app connect, no reply. V44 firmware calls the wake routine. LUCI event `0x33` separately reports play state. |
 | 2 | `0x3C` | `0x3D` | — | **Playback** | JSON: `{"source":4,"state":1,"volume":22,"url":"","title":"…","albumUrl":"https://…"}` — `state`: `0` = stopped, `1` = playing (paused also reports `0`; "paused" only exists in the event pushes). `title`/`albumUrl` are present while a track is loaded |
-| 2 | — | `0x3E` / `0x3F` | — | Previous / next key (push) | Firmware-derived. Not produced by double- or triple-taps in a live test. The controller pushes these when a previous/next touch arrives while its source is 2 or above 30, such as a `cmd url` stream. See the [hardware notes](HARDWARE.md#controller-firmware-image) |
+| 2 | — | `0x3E` / `0x3F` | — | Previous / next key (push) | Firmware-derived. The key is a sideways swipe across Play/Pause (live-verified); the push itself is not yet seen on the wire. The controller pushes these when a previous/next touch arrives while its source is 2 or above 30, such as a `cmd url` stream. See the [hardware notes](HARDWARE.md#controller-firmware-image) |
 | 2 | `0x41` | `0x42` | `0x43` | **Aux-In high sensitivity** ✓ | `0/1` — verified on a live speaker |
 | 2 | `0x44` | `0x45` | `0x46`* | **Automatic firmware updates** | V44 read returned one byte `0`. The integration only reads the preference. |
 | 2 | `0x47` | `0x48` | `0x49`* | **Multi-room mode** | V44 read returned one byte `0`. The firmware logs it as `Mutiroom_Mode` and stores it in flash. |
@@ -60,7 +60,7 @@ UTF-8 JSON object.
 | 3 | `0x0C` | `0x0D` | `0x0E`* | B100 cross | Same USB label and value as `0x09`. Individual roles unknown |
 | 3 | `0x10` | `0x11` | ASCII | **Bass Boost** ✓ | `{"value":1,"ID":""}` when on, `value` is 0 when off. Use `cmd bassboost 0` or `cmd bassboost 1` |
 | 3 | `0x56` | `0x57` | — | **Kleernet config** | JSON: `{"D83Fre":0,"DisAutoAux":0}` — `D83Fre` = wireless band, `DisAutoAux` = inverted Aux-In trigger. NB: same cmd numbers as the *group 2* power-on-source triplet — the group disambiguates |
-| 3 | `0x0F` | — | — | **Check P100** ✓ | fire-and-forget probe for a *wired* P100 partner speaker (independent of Kleernet pairing); confirmed to send no reply |
+| 3 | `0x0F` | — | — | **Check P100** ✓ | fire-and-forget probe for a *wired* P100 partner speaker (independent of Kleernet pairing); confirmed to send no reply. The controller senses the wired P100 on pin PA09 with the amplifier enabled ([hardware notes](HARDWARE.md#controller-firmware-image)) |
 
 `*` = inferred from the triplet pattern, not yet observed on the wire.
 
