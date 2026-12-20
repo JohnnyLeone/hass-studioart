@@ -56,9 +56,9 @@ UTF-8 JSON object.
 | 2 | — | `0x9D` | `0x9E` | **Disable auto aux** ✓ | `1` = Aux-In trigger **off** (inverted!) — verified on a live speaker; state = `DisAutoAux` in the Kleernet JSON |
 | 3 | `0x01` | — | — | **Enter Kleernet pairing mode** (probable) | empty payload, never answers. Sent by the app after an unpair; the partner reappeared ~11 s later with no further network traffic |
 | 3 | `0x03` | `0x04` | `0x05` | **Multi-room state / UNPAIR a speaker** ✓ | get returns JSON `{"state":2,"LRreverse":0,"paired":[{"type":"A100","name":"…","ID":"…","volume":48,"channel":1,"battery":255}]}`. The **set `0x05` UNPAIRS** the partner whose **serial number** is given as bare ASCII (e.g. `SAAD11958`) — packet-capture verified, `paired[]` empties ~4 s later. It does *not* pair. A partner's `volume` follows the chief's volume (it lags by one poll during a ramp) |
-| 3 | `0x06` | `0x07` | `0x08` | **B100 gain** ✓ | Raw 0–12 maps to −6 to +6 dB |
-| 3 | `0x09` | `0x0A` | `0x0B` | **B100 crossover** ✓ | Raw 0–100. Direct writes verified at 15, 42 and 14. Toggling Bass Boost selects 14 or 70 |
-| 3 | `0x0C` | `0x0D` | `0x0E` | **B100 phase** ✓ | Raw 0–100 maps to 0–180°. USB calls this `D83 B100 cross` |
+| 3 | `0x06` | `0x07` | `0x08` | **B100 gain** ✓ | Raw 0–12 maps to −6 to +6 dB, relative. The B100 applies raw dB × 0.17 ([firmware](HARDWARE.md#b100-firmware-v15)) |
+| 3 | `0x09` | `0x0A` | `0x0B` | **B100 crossover** ✓ | Raw 0–100, f = round(40 Hz × 1.0162^code), 40–200 Hz. Direct writes verified at 15, 42 and 14. Toggling Bass Boost selects 14 (50 Hz) or 70 (123 Hz) |
+| 3 | `0x0C` | `0x0D` | `0x0E` | **B100 phase** ✓ | Raw 0–100 maps to roughly 0–170°: a first-order all-pass at the crossover frequency. USB calls this `D83 B100 cross` |
 | 3 | `0x10` | `0x11` | `0x12` | **Bass Boost** ✓ | Paired B100 uses JSON with ID and value 0 or 1. Without a B100 the integration uses `cmd bassboost 0` or `cmd bassboost 1` |
 | 3 | `0x56` | `0x57` | — | **Kleernet config** | JSON: `{"D83Fre":0,"DisAutoAux":0}` — `D83Fre` = wireless band, `DisAutoAux` = inverted Aux-In trigger. NB: same cmd numbers as the *group 2* power-on-source triplet — the group disambiguates |
 | 3 | `0x0F` | — | — | **Check P100** ✓ | fire-and-forget probe for a *wired* P100 partner speaker (independent of Kleernet pairing); confirmed to send no reply. The controller senses the wired P100 on pin PA09 with the amplifier enabled ([hardware notes](HARDWARE.md#controller-firmware-image)) |
@@ -629,7 +629,7 @@ is distinct from `0x52`, which can initiate an update and is never polled.
 | `switch` Auto power on | binary set `0x5B` | **Confirmed on the wire** |
 | `switch` Bass boost | B100 group 3 `0x12` or ASCII `cmd bassboost 0/1` without a subwoofer | Verified on A100 V44 with and without a B100 |
 | `number` B100 gain / phase | Group 3 `0x08` / `0x0E`, read from `paired[]` | Studioart capture and controller readback |
-| `number` B100 crossover (raw) | Group 3 `0x0B`, read from `paired[].cross` | Opt-in on V44. Direct TCP and USB verification |
+| `number` B100 crossover (Hz) | Group 3 `0x0B`, read from `paired[].cross`. Shown as round(40 × 1.0162^code) Hz, with the code as an attribute | Opt-in on V44. Direct TCP and USB verification. Formula from B100 firmware |
 | `select` Multi-room speaker setting | `SETSTEREO/SETLEFT/SETRIGHT` via event channel | **Confirmed on the wire**, state pushed back |
 | `select` Power-on source | binary set `0x58`, state = `PowerOnSrc` | **Verified on a live speaker** (all indices) |
 | `select` Kleernet wireless band | binary set `0x9B`, state = Kleernet `D83Fre` | **Verified on a live speaker** |

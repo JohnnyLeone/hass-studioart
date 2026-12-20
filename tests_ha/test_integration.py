@@ -274,21 +274,23 @@ async def test_b100_crossover_is_opt_in_and_tracks_readback(hass, client, entry)
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     reading = hass.states.get(entity_id)
-    assert float(reading.state) == 14
-    assert "unit_of_measurement" not in reading.attributes
-    assert reading.attributes["max"] == 100
+    assert float(reading.state) == 50
+    assert reading.attributes["unit_of_measurement"] == "Hz"
+    assert reading.attributes["code"] == 14
+    assert (reading.attributes["min"], reading.attributes["max"]) == (40, 200)
     client.set_b100.assert_not_awaited()
     await hass.services.async_call(
-        "number", "set_value", {"entity_id": entity_id, "value": 42}, blocking=True
+        "number", "set_value", {"entity_id": entity_id, "value": 79}, blocking=True
     )
     client.set_b100.assert_awaited_once_with(state, "cross", 42)
     client.set_bass_boost.assert_not_awaited()
-    for raw in (42, 70, 14):
+    for raw, hz in ((42, 79), (70, 123), (14, 50)):
         client.async_get_state.return_value = make_state(
             mcu_type=1, paired=[{**sub, "cross": raw}]
         )
         await entry.runtime_data.async_refresh()
-        assert float(hass.states.get(entity_id).state) == raw
+        reading = hass.states.get(entity_id)
+        assert (float(reading.state), reading.attributes["code"]) == (hz, raw)
     client.async_get_state.return_value = make_state(mcu_type=2, paired=[sub])
     await entry.runtime_data.async_refresh()
     assert hass.states.get(entity_id).state == STATE_UNAVAILABLE

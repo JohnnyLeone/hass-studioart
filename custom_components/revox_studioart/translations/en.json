@@ -99,7 +99,7 @@
     },
     "number": {
       "b100_cross": {
-        "name": "B100 crossover (raw)"
+        "name": "B100 crossover"
       },
       "b100_gain": {
         "name": "B100 gain"

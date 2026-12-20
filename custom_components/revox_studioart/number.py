@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
-from homeassistant.components.number import NumberEntity, NumberMode, RestoreNumber
-from homeassistant.const import EntityCategory
+from typing import Any
+
+from homeassistant.components.number import (
+    NumberDeviceClass,
+    NumberEntity,
+    NumberMode,
+    RestoreNumber,
+)
+from homeassistant.const import EntityCategory, UnitOfFrequency
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import b100_crossover_code, b100_crossover_hz
 from .coordinator import RevoxConfigEntry, RevoxCoordinator
 from .entity import RevoxEntity
 
@@ -39,7 +47,7 @@ async def async_setup_entry(
 
 
 class RevoxB100Number(RevoxEntity, NumberEntity):
-    """Translate gain and phase, preserving the uncalibrated crossover code."""
+    """Translate gain, phase and crossover codes into the units they set."""
 
     _attr_mode = NumberMode.SLIDER
     _attr_entity_category = EntityCategory.CONFIG
@@ -48,18 +56,24 @@ class RevoxB100Number(RevoxEntity, NumberEntity):
         super().__init__(coordinator, f"b100_{key}")
         self._key = key
         self._attr_translation_key = f"b100_{key}"
-        self._attr_native_unit_of_measurement = {"gain": "dB", "phase": "°"}.get(key)
-        self._attr_native_min_value = -6 if key == "gain" else 0
-        self._attr_native_max_value = {"gain": 6, "phase": 180, "cross": 100}[key]
+        self._attr_native_unit_of_measurement = {
+            "gain": "dB",
+            "phase": "°",
+            "cross": UnitOfFrequency.HERTZ,
+        }[key]
+        self._attr_native_min_value = {"gain": -6, "phase": 0, "cross": 40}[key]
+        self._attr_native_max_value = {"gain": 6, "phase": 180, "cross": 200}[key]
         self._attr_native_step = 1.8 if key == "phase" else 1
-        self._attr_entity_registry_enabled_default = key != "cross"
+        if key == "cross":
+            self._attr_device_class = NumberDeviceClass.FREQUENCY
+            self._attr_entity_registry_enabled_default = False
 
     @property
     def available(self) -> bool:
         return super().available and self.native_value is not None
 
     @property
-    def native_value(self) -> float | None:
+    def _raw(self) -> int | None:
         st = self.coordinator.data
         if self._key == "cross" and not (st and st.has_v44_controller):
             return None
@@ -67,10 +81,29 @@ class RevoxB100Number(RevoxEntity, NumberEntity):
         raw = sub.get(self._key) if sub else None
         if type(raw) is not int or not 0 <= raw <= (12 if self._key == "gain" else 100):
             return None
+        return raw
+
+    @property
+    def native_value(self) -> float | None:
+        raw = self._raw
+        if raw is None:
+            return None
+        if self._key == "cross":
+            return b100_crossover_hz(raw)
         return self.native_min_value + round(raw * self.native_step, 1)
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        # The raw code is what Studioart and the protocol docs talk about.
+        if self._key != "cross" or self._raw is None:
+            return None
+        return {"code": self._raw}
+
     async def async_set_native_value(self, value: float) -> None:
-        raw = round((value - self.native_min_value) / self.native_step)
+        if self._key == "cross":
+            raw = b100_crossover_code(value)
+        else:
+            raw = round((value - self.native_min_value) / self.native_step)
         await self.coordinator.async_command(
             self.coordinator.client.set_b100(self.coordinator.data, self._key, raw)
         )

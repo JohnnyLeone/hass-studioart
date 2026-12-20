@@ -212,10 +212,14 @@ the speaker passes the skip on to the playing app.
   main speaker reports a single B100. The existing Bass boost switch
   changes its crossover. All three controls work through the main speaker
   while the subwoofer stays paired. [B100 test results](docs/HARDWARE.md#paired-b100-controls)
-- **B100 crossover (raw)** is disabled by default. On A100 V44, enable
-  this number on the main speaker to set a code from 0 to 100. Record
-  the original value first. The scale is uncalibrated. Changing Bass
-  Boost can replace a custom value with 14 (off) or 70 (on).
+- **B100 crossover** is disabled by default. On A100 V44, enable this
+  number on the main speaker. It shows the cutoff in hertz (40–200 Hz),
+  and its `code` attribute shows the raw 0–100 value. Note the original
+  value first. The B100 firmware computes f = round(40 Hz × 1.0162^code).
+  The steps are uneven, so Home Assistant sends the nearest code and then
+  shows the frequency the B100 actually uses. Changing Bass Boost can
+  replace a custom value with 50 Hz (off, code 14) or 123 Hz (on, code 70).
+  [B100 firmware](docs/HARDWARE.md#b100-firmware-v15) ·
   [Direct crossover test](docs/PROTOCOL.md#direct-b100-crossover)
 - **Paired A100 settings.** A Kleernet-paired A100 client cannot be
   configured over the network while paired. To change its own settings: unpair

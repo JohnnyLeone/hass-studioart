@@ -271,6 +271,25 @@ def test_b100_targeted_writes_and_state(api):
     assert client._oneshot.await_count == 3
 
 
+def test_b100_crossover_hz_matches_firmware_formula(api):
+    b100_crossover_code, b100_crossover_hz = (
+        api.b100_crossover_code,
+        api.b100_crossover_hz,
+    )
+    expected = {0: 40, 10: 47, 14: 50, 25: 60, 42: 79, 50: 89, 70: 123, 100: 200}
+    assert {code: b100_crossover_hz(code) for code in expected} == expected
+    hz = [b100_crossover_hz(code) for code in range(101)]
+    assert hz == sorted(hz)
+    for code in range(101):
+        # Each code's own frequency selects it again, or a lower code that
+        # rounds to the same hertz.
+        back = b100_crossover_code(hz[code])
+        assert back <= code and hz[back] == hz[code]
+    assert b100_crossover_code(10) == 0
+    assert b100_crossover_code(500) == 100
+    assert b100_crossover_code(199) == 100
+
+
 def test_direct_crossover_uses_raw_v44_codes(api):
     client = _client(api)
     client._oneshot = AsyncMock()
