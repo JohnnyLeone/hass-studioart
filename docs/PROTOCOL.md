@@ -241,9 +241,12 @@ the B100's `cross` in the `0x04` paired status.
 These are frame numbers in the separate direct crossover capture. The
 speaker fanned out replies to multiple connections. Code 42 held for
 over 13 seconds across fresh connections. Gain remained 6, phase 0 and
-boost 0. AirPlay stayed active at volume 50. Persistence across a power
-cycle and the [acoustic response](HARDWARE.md#paired-b100-controls) remain
-untested. Changing Bass Boost can overwrite the crossover code.
+boost 0. AirPlay stayed active at volume 50. The TCP replies report
+the A100's state. V44 builds its reply before sending the radio command.
+The [firmware trace](HARDWARE.md#paired-b100-controls) shows that the
+B100 saves the code, but an A100 accepting a fresh B100 info report
+can overwrite it, as can changing Bass Boost. A power cycle and acoustic
+response remain untested.
 
 ## Port 7777 — event/push channel
 
@@ -578,9 +581,34 @@ B100. The app's method names (`sendBass`, `sendTreble`, `sendCenterGain`,
 `sendTvBoost`, `sendHDMI1Boost`, `sendWidenEffect`, `sendXStereo`,
 `sendAllGainA100`, `sendAllDistA100`, `sendAllSubGain`, `sendD83Phase`, …)
 suggest what they are. The paired B100 settings page used the lower IDs
-documented above. The higher IDs still need an S100 capture or a Dart
-snapshot decompiler. The app does not handle group 3
+documented above. The S100 firmware now identifies six more group 3
+replies below. The app does not handle group 3
 `0x0A`, although the A100 answers get `0x09`.
+
+### S100 partner settings
+
+These six group 3 triplets are from the S100 controller image
+(`mcuV3200`). They use a single value byte for sets and replies.
+They still need a live S100 capture. Keep them separate from the
+[A100's ID-based JSON](#paired-b100-settings).
+
+| Get | Reply | Set | S100 setting | Value | Setter file offset |
+|---|---|---|---|---|---|
+| `0x2E` | `0x2F` | `0x30` | A100 gain | Signed byte | `0x6A128` |
+| `0x31` | `0x32` | `0x33` | A100 distance | 0–100 in 0.1 m steps | `0x6F60C` |
+| `0x34` | `0x35` | `0x36` | External sub distance | 0–100 in 0.1 m steps | `0x6F5E0` |
+| `0x37` | `0x38` | `0x39` | B100 distance | 0–100 in 0.1 m steps | `0x6F5B4` |
+| `0x3A` | `0x3B` | `0x3C` | B100 gain | Signed byte | `0x6D704` |
+| `0x3D` | `0x3E` | `0x3F` | Enable B100 | 0 or 1 | `0x6F588` |
+
+In `S100_host.bin`, the command comparisons at `0x18A90`–`0x18B74`
+lead to the same setters as the named console commands at
+`0x14824`–`0x149A0`. The reply dispatcher at `0x30520`–`0x30560`
+selects the corresponding getters and sends one byte at `0x30714`.
+Both gain setters clamp to −12…12 internally, while console help labels
+0…12 as −6…+6 dB. The [Wireshark dissector](../tools/studioart.lua)
+preserves raw bytes and shows negative signed values without assuming
+a dB scale. See [S100 crossover and distance](HARDWARE.md#s100-control-of-the-b100).
 
 ## Discovery
 

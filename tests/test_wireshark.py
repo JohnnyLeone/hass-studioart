@@ -87,12 +87,36 @@ def test_b100_settings_hide_serial(api, tmp_path):
     )
     output = decode(tmp_path, "59422,50007", writes)
     assert "B100 gain=4 (-2 dB)" in output
-    assert "Set B100 crossover=42" in output
+    assert "Set B100 crossover=42 (79 Hz)" in output
     assert "B100 phase=25 (45 deg)" in output
     assert "B100 Bass Boost=1" in output
     assert "PRIVATE" not in output
     reply = api._build_frame(3, 10, b'{"value":70,"ID":"PRIVATE"}')
-    assert "B100 crossover=70" in decode(tmp_path, "50007,59422", reply)
+    assert "B100 crossover=70 (123 Hz)" in decode(tmp_path, "50007,59422", reply)
+
+
+def test_s100_partner_settings(api, tmp_path):
+    settings = (
+        (0x2F, "A100 gain", 6),
+        (0x32, "A100 distance", 17),
+        (0x35, "external sub distance", 20),
+        (0x38, "B100 distance", 42),
+        (0x3B, "B100 gain", 254),
+        (0x3E, "B100 enable", 1),
+    )
+    requests, replies = [], []
+    for cmd, _, value in settings:
+        requests.append(api._build_frame(3, cmd - 1, b""))
+        requests.append(api._build_frame(3, cmd + 1, bytes([value])))
+        replies.append(api._build_frame(3, cmd, bytes([value])))
+    sent = decode(tmp_path, "59422,50007", *requests)
+    received = decode(tmp_path, "50007,59422", *replies)
+    for cmd, name, value in settings:
+        assert f"G3 0x{cmd - 1:02X} Get S100 {name}" in sent
+        assert f"G3 0x{cmd + 1:02X} Set S100 {name}={value}" in sent
+        assert f"G3 0x{cmd:02X} S100 {name}={value}" in received
+    assert "B100 distance=42 (4.2 m)" in received
+    assert "B100 gain=254 (signed -2)" in received
 
 
 def test_standby_timer_readback(api, tmp_path):
