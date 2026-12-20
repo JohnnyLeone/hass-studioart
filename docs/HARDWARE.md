@@ -192,9 +192,79 @@ stores a mode of 0–2 from an incoming message (`0x2ABF4`), so a secondary
 probably follows the chief. Byte 7 of the B100
 mute and unmute messages carries it too, but the B100 ignores it.
 
-Each program is a SigmaStudio export embedded in the image. Decoding the
-parameter maps is the next step for a replacement controller: the
-existing tone parameter 9 (below) is one entry of the `DSP20E` map.
+**Filters in the programs (static, 2026-12-20).** Parameter RAM holds 28-bit
+5.23 values in 4 bytes. Values of 16 and above are negative. A scan for
+biquads (b0, b1, b2, a1, a2, SigmaStudio sign convention) found these
+filters. Their order in the signal path was not traced, so no combined
+response is claimed.
+
+| Filter | `DSP20E` (stereo) | `DSP21E` (2.1) |
+|---|---|---|
+| 2nd-order high-pass | −3 dB at 42 Hz, peaking +3.3 dB near 57 Hz (Q ≈ 1.5) | −3 dB at **85 Hz**, −6 dB at 71 Hz, almost flat above (Q ≈ 1.1) |
+| Bass EQ | Cut near 160 Hz, cut near 95 Hz, +5.4 dB near 76 Hz, gentle low cut | Cuts near 150 Hz (−7 dB), 50 Hz (−15 dB) and 135 Hz (−12 dB) |
+| Mid and treble EQ | Six cuts of 2–5 dB at about 0.8, 1.4, 2.6, 3.4, 4.8 and 7.7 kHz | Identical to `DSP20E` |
+| Band filters (probably a level detector) | Two band-passes at 50 Hz and two at 95 Hz | Two band-passes at 135 Hz and two identical 2nd-order low-passes (each −3 dB at 254 Hz) |
+
+So the 2.1 program keeps the A100's voicing above about 500 Hz. It raises
+the A100's high-pass from about 42 Hz to about 85 Hz and re-tunes the bass
+EQ. The B100 then runs its 123 Hz low-pass. The two filters do not form a
+textbook matched pair. How they sum depends on the drivers, distance and
+the B100 phase setting, and was not measured.
+
+**Parameter map.** Every DSP setting has one writer per program. The
+controller calls the one for the active program. The writers go through
+`0x3AE10` (I²C `0x70`, 4-byte words):
+
+| Setting (log) | `DSP20E` words | `DSP21E` words | Writers |
+|---|---|---|---|
+| `tone` (status beep) | 9 | 9 | `0x389DC` / `0x38A50` |
+| `ch` (channel) | 41, 42 | 41, 42 | `0x37F34` / `0x38034` |
+| `GainAdjust` by source: `BT` ×3.0 (+9.5 dB), `LINE` ×2.2 (+6.9 dB), other ×1.0 | 51, 52 | 51, 52 | `0x35EB8` / `0x35F74` |
+| `GainAdjust` dB: one-hot select of 0, 10 or 20.5 dB | 60–62 | 60–62 | `0x3511C` / `0x34CD4` |
+| `delay` (samples, 912 for network sources) | 63 | 63 | `0x37FB4` / `0x380B4` |
+| `LR` / `RL` | 65, 66 | 65, 66 | `0x36478` / `0x36F60` |
+| `Stereo` / `Mono` | 67, 68 | 67, 68 | `0x36E28` / `0x36EC4` |
+| `Volume dB` | 8, 136, 139–142 | 8, 131, 134–137 | `0x2E76C` / `0x2E9C8` |
+| `loudness` | 137, 138 | 132, 133 | `0x37D20` / `0x37DA8` |
+| `Mute` | 386 (last word) | 293 (last word) | `0x3870C` / `0x38784` |
+
+Each setter has a dispatcher (`0x3C0FC` delay, `0x3C544` channel,
+`0x3A97C` volume, `0x3CD44`/`0x3CD64` GainAdjust and others) that picks the
+writer from the active mode. The test program `DSPTE` has its own small
+map: channel at words 11 and 12 (`0x3832C`), delay at word 22 (`0x387FC`,
+up to 3840 samples) and volume at word 24 with word 23 as the ramp
+(`0x34B14`). Its volume is linear in decibels between two stored limits.
+
+**GainAdjust** is two separate controls:
+
+- **Per source (words 51, 52).** `0x3B254` checks the current source.
+  Bluetooth (source 19) gets ×3.0 (+9.5 dB). Analog IN (source 25) gets
+  ×2.2 (+6.9 dB), but only with **Aux-In trigger High Sensitivity** on
+  (the flag at `0x20001748` that `auxhs` sets). Every other case gets
+  ×1.0. That matches the Studioart app's description of the setting,
+  "Boosts the analog input signal": it is a +6.9 dB digital gain on the
+  line input. The network command uses the same flag. The binary handler
+  sends set `0x0243` to the `auxhs` setter (`0x392DC`) and answers get
+  `0x0241` from its getter (`0x3D898`). No input-detection code reads the
+  flag itself. Whether the auto-aux detector sees the boosted signal was
+  not traced.
+- **Extra makeup (words 60–62).** These three words select one of three
+  paths (0, 10 or 20.5 dB). Any source change resets the choice to 0 dB
+  (`0x2F760`). Only source 30 selects 10 dB, or 20.5 dB when a byte of
+  the partner record (`0x20001BBC`) is 2 (`0x2B098`). Source 30 also gets
+  zero delay and keeps the previous DSP program (see above). It is not yet
+  identified. A stream received from the Kleernet partner would fit these
+  rules, but that is a guess.
+
+The delay word's stored default is 912 / 2^23, which confirms that `delay`
+counts samples (19 ms at 48 kHz). **Volume** is split over two gain words
+(140 and 142 in `DSP20E`), with 139 and 141 written as `0x00001000`
+(probably ramp steps). Word 136 is a third gain, 1.0 in most branches.
+Word 8 is set to 0 or 1.0 depending on the branch, probably a path switch. The
+split points are −10 dB without Loudness, and −70, −20 and −10 dB with it.
+That is the same idea as the B100's loudness split, but with different
+thresholds. Beyond this table, the DSP program contents were not decoded.
+The coefficients stay in the private firmware dump.
 
 ### DSP20E and the two A100 speakers
 
