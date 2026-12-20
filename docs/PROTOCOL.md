@@ -43,7 +43,7 @@ UTF-8 JSON object.
 | 2 | `0x3C` | `0x3D` | — | **Playback** | JSON: `{"source":4,"state":1,"volume":22,"url":"","title":"…","albumUrl":"https://…"}` — `state`: `0` = stopped, `1` = playing (paused also reports `0`; "paused" only exists in the event pushes). `title`/`albumUrl` are present while a track is loaded |
 | 2 | — | — | `0x32` | Play radio preset | V44 firmware reads a slot byte (0–4) and selects controller source 17 |
 | 2 | — | `0x3E` / `0x3F` | `0x3E` / `0x3F` | Previous / next | Empty push verified on a URL stream (31). V44 also routes source 2 and other sources above 30 here. Client-to-speaker actions are firmware-derived. See [Watching track keys](#watching-track-keys) |
-| 2 | `0x41` | `0x42` | `0x43` | **Aux-In high sensitivity** ✓ | `0/1` — verified on a live speaker |
+| 2 | `0x41` | `0x42` | `0x43` | **Aux-In high sensitivity** ✓ | `0/1` — verified on a live speaker. App label "Aux-In trigger High Sensitivity". In V44 firmware it adds +6.9 dB of DSP gain on Analog IN ([details](HARDWARE.md#a100-dsp-chip-and-programs)) |
 | 2 | `0x44` | `0x45` | `0x46`* | **Automatic firmware updates** | V44 read returned one byte `0`. The integration only reads the preference. |
 | 2 | `0x47` | `0x48` | `0x49`* | **Multi-room mode** | V44 read returned one byte `0`. The firmware logs it as `Mutiroom_Mode` and stores it in flash. |
 | 2 | `0x59`* | `0x5A` | `0x5B` | **Auto power on** | ack is JSON `{"AutoPowerOn":n}`; state also in device status |
