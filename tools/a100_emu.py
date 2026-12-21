@@ -74,6 +74,9 @@ class I2CBus:
     acked_read: bool = False
     master_ack: bool = False
     files: dict[int, bytearray] = field(default_factory=dict)
+    wide: set[int] = field(default_factory=set)  # 16-bit register addresses
+    wide_memory: dict[int, dict[int, int]] = field(default_factory=dict)
+    reads: dict[int, dict[int, int]] = field(default_factory=dict)
     log: list[tuple[int, list[int], bool]] = field(default_factory=list)
 
     def registers(self, address: int) -> bytearray:
@@ -128,19 +131,34 @@ class I2CBus:
                     self.drive_low = True  # ACK the address
                     self.reading = self.acked_read = bool(byte & 1)
             elif self.address in self.devices:
-                if len(self.frame) == 2:
-                    self.pointer = byte
-                else:
-                    self.registers(self.address)[self.pointer] = byte
-                    self.pointer = (self.pointer + 1) & 0xFF
+                self.store(byte)
                 self.drive_low = True  # ACK the data byte
         elif self.clock == 9:
             self.drive_low = False
             self.clock = 0
 
+    def store(self, byte: int) -> None:
+        """Set the register pointer from the first data byte(s), then store."""
+        header = 2 if self.address in self.wide else 1
+        index = len(self.frame) - 2  # data bytes after the address byte
+        if index < header:
+            self.pointer = (self.pointer << 8 | byte) if index else byte
+            return
+        if self.address in self.wide:
+            self.wide_memory.setdefault(self.address, {})[self.pointer] = byte
+            self.pointer = (self.pointer + 1) & 0xFFFF
+        else:
+            self.registers(self.address)[self.pointer] = byte
+            self.pointer = (self.pointer + 1) & 0xFF
+
     def load(self) -> None:
         """Present the next register byte, driving its first bit now."""
-        self.out = self.registers(self.address)[self.pointer]
+        if self.address in self.wide:
+            # Reads from 16-bit devices return 0: for the DSP that means a
+            # silent level readback, so the Aux-In trigger stays quiet.
+            self.out = self.reads.get(self.address, {}).get(self.pointer, 0)
+        else:
+            self.out = self.registers(self.address)[self.pointer]
         self.clock = 0
         self.drive_low = not (self.out >> 7) & 1
 
@@ -183,7 +201,9 @@ class Board:
         self.rcause = rcause  # PM.RCAUSE: 0x10 external reset starts the LS9
         self.ls9 = LS9(self)
         self.buses = [I2CBus(n, scl, sda, set(dev)) for n, scl, sda, dev in I2C_BUSES]
-        self.inputs = {0: 0xFFFFFFFF, 1: 0xFFFFFFFF}  # pull-ups by default
+        self.buses[0].wide = {0x38}  # the DSP uses 16-bit register addresses
+        # Pull-ups by default. PA09 (wired P100 sense) low: no P100 attached.
+        self.inputs = {0: 0xFFFFFFFF & ~(1 << 9), 1: 0xFFFFFFFF}
         self.ticks = 0
         self.in_handler = False
         for start in (0x40000000, 0x41000000, 0x42000000):
@@ -312,12 +332,17 @@ class Board:
         )
 
     def _exception_return(self, uc, address, size, user):
-        from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP
+        from unicorn.arm_const import (
+            UC_ARM_REG_PC,
+            UC_ARM_REG_SP,
+            UC_ARM_REG_XPSR,
+        )
 
         sp = uc.reg_read(UC_ARM_REG_SP)
         frame = struct.unpack("<8I", uc.mem_read(sp, 32))
         self._set_core(frame)
         uc.reg_write(UC_ARM_REG_SP, sp + 32)
+        uc.reg_write(UC_ARM_REG_XPSR, (frame[7] & 0xF8000000) | 0x01000000)
         uc.reg_write(UC_ARM_REG_PC, frame[6] | 1)
         self.in_handler = False
 
@@ -356,6 +381,7 @@ class Board:
             UC_ARM_REG_R3,
             UC_ARM_REG_R12,
             UC_ARM_REG_SP,
+            UC_ARM_REG_XPSR,
         )
 
         uc = self.uc
@@ -372,7 +398,10 @@ class Board:
             )
         ]
         sp = (uc.reg_read(UC_ARM_REG_SP) - 32) & ~3
-        uc.mem_write(sp, struct.pack("<8I", *regs, 0x01000000))
+        # Keep the condition flags: an interrupt can land between a compare
+        # and its branch. Losing them sends delay loops round 2^32 times.
+        apsr = uc.reg_read(UC_ARM_REG_XPSR) & 0xF8000000
+        uc.mem_write(sp, struct.pack("<8I", *regs, 0x01000000 | apsr))
         uc.reg_write(UC_ARM_REG_SP, sp)
         uc.reg_write(UC_ARM_REG_LR, RETURN_TRAP | 1)
         uc.reg_write(UC_ARM_REG_PC, self.vectors[number] | 1)

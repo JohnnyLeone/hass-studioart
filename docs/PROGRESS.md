@@ -18,7 +18,7 @@ The Home Assistant integration is the practical result along the way.
 | A100 DSP (programs, map, dynamics) | ✅ Reconstructed | [HARDWARE.md](HARDWARE.md#a100-dsp-chip-and-programs) |
 | Kleernet radio (commands, pairing, storage) | 🟡 Mostly reconstructed | [D83_RADIO.md](D83_RADIO.md) |
 | B100 subwoofer | ✅ Decoded, simulator | [HARDWARE.md](HARDWARE.md#b100-firmware-v15) |
-| Controller emulator | 🟡 Boots stock V44 to DSP setup | [Requirements](CONTROLLER_REQUIREMENTS.md#verification-in-the-emulator) |
+| Controller emulator | 🟡 Boots stock V44 through audio start-up and radio open | [Requirements](CONTROLLER_REQUIREMENTS.md#verification-in-the-emulator) |
 | Replacement controller requirements | 🟡 First version | [CONTROLLER_REQUIREMENTS.md](CONTROLLER_REQUIREMENTS.md) |
 | Recovery path (SWD or bootloader) | ⛔ Not started, needs the board | — |
 | Replacement controller firmware | ⬜ Not started | — |
@@ -26,7 +26,7 @@ The Home Assistant integration is the practical result along the way.
 ## Next steps
 
 1. Emulator: model the LS9 acknowledgements, touch input and radio reports,
-   then run the full stock start-up to steady playback.
+   then drive playback, pairing and standby scenarios.
 2. Open an A100 and locate the controller's SWD pads. Read out the
    bootloader without writing.
 3. Start the replacement firmware skeleton against the emulator.

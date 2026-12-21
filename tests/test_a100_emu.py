@@ -96,3 +96,22 @@ def test_luci_frames_round_trip():
     ]
     # An incomplete frame at the end waits for more bytes.
     assert len(list(emu["luci_frames_at"](data[:-2], 0))) == 1
+
+
+def test_i2c_wide_device_uses_16_bit_register_addresses():
+    bus = emu["I2CBus"]("dsp", (0, 20), (1, 17), {0x38}, wide={0x38})
+    m = Master(bus)
+    m.start()
+    for byte in (0x70, 0x40, 0x02, 0x00, 0x01):
+        assert m.write(byte)
+    m.stop()
+    assert bus.wide_memory[0x38] == {0x4002: 0x00, 0x4003: 0x01}
+    # Reads from a 16-bit device return 0 unless a value is planted.
+    bus.reads[0x38] = {0x0035: 0x5A}
+    m.start()
+    assert m.write(0x70) and m.write(0x00) and m.write(0x35)
+    m.start()
+    assert m.write(0x71)
+    assert m.read(last=False) == 0x5A
+    assert m.read(last=True) == 0x00
+    m.stop()

@@ -143,7 +143,8 @@ enables, interrupts injected between execution slices, a decoder and
 register-file devices on the three bit-banged I²C buses, and a minimal LS9
 that answers a few requests and sends `UART_READY` and `netstatus`.
 
-**What a stock boot shows (9 emulated seconds, about 80 s of wall time):**
+**What a stock boot shows (16 emulated seconds, about 2.5 minutes of wall
+time):**
 
 1. the V44 banner, LED and amplifier-mute set-up, factory defaults loaded
    from the erased settings page, battery and volume
@@ -152,22 +153,36 @@ that answers a few requests and sends `UART_READY` and `netstatus`.
    and `Open POWER...`
 4. after `UART_READY`, the handshake frames in the documented order:
    host version `44`, device name, `READ_netif`, version, MACs, volume `20`
-5. the volume and gain-trim parameter writes on the DSP bus, matching the
-   documented map (words 8, 140, 139, 142, 141, 136; 51/52 = 3.0 for
-   Bluetooth; −34.95 dB at volume 20)
-6. `LS9 Reboot OK`, `DSPD para init` and the ADAU1761 boot register writes,
+5. `LS9 Reboot OK`, `DSPD para init` and the ADAU1761 boot register writes,
    byte for byte as documented (`0x40EB` `7F`, `0x4000` `0F`, PLL
    `00 01 00 00 22 03`, …)
+6. the full audio start-up: DSP20E downloaded twice, then tone, mono, L/R,
+   loudness, volume, gain trim, mute, delay 912 and input select, matching
+   the documented map (words 8, 140, 139, 142, 141, 136; 51/52 = 3.0 for
+   Bluetooth; −34.95 dB at volume 20)
+7. amplifier mute released, `READY_FINISH`, then `WLS drv Open` 1.2 s
+   later, the same gap as the real capture
+8. the radio band write `CD 06` and the default source, Bluetooth
+   (`OPEN_BT`), followed by a settings save
 
 **Found with the emulator:** the SAM D20 identification, the radio bus
 clock and data roles (PB15 SCL, PA12 SDA), and that the stock firmware
 reads the factory calibration row and waits for the external crystal.
 
+**Modelling notes.** Injected interrupts must save the condition flags
+(xPSR). Without them a SysTick between a compare and its branch sends the
+I²C delay loop round 2³² times. UART bytes must arrive at least a dozen
+per millisecond or the start-up handshake repeats. The DSP uses 16-bit
+register addresses, and its level readback returns 0 so the Aux-In trigger
+stays quiet. PA09 (P100 sense) is held low.
+
 **Not modelled yet:** the real LS9's per-frame acknowledgements (the
 dispatcher acts on any frame with a known ID, so the stand-in sends only
 replies), touch input, the radio's responses and reports, ADC channels
 other than a fixed battery reading, the RTC and EIC interrupts, deep sleep,
-and cycle-accurate timing (48,000 instructions per emulated millisecond).
+the real speed of the bit-banged buses (the DSP download takes about 0.5 s
+here against 0.76 s on the speaker) and cycle-accurate timing (48,000
+instructions per emulated millisecond).
 
 ## Open before implementation
 
