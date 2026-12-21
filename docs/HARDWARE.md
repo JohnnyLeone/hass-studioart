@@ -154,7 +154,7 @@ The I²C address is one of the four the ADAU1761 supports, and the program
 sizes fit its 1024-instruction RAM. The chip itself was not inspected, and
 the related ADAU1781 uses a similar register layout. So read this as
 "ADAU1761 family". The B100 uses a different chip, an ADAU1701-style part
-at `0x68` (see [B100 firmware (V15)](#b100-firmware-v15)).
+at 7-bit address `0x34` (see [B100 firmware (V15)](#b100-firmware-v15)).
 
 **Three programs.** The selector at `0x3A73C` loads one of three complete
 downloads, each twice with 100 ms in between:
@@ -688,7 +688,8 @@ Do not repeat this without a reason. It reflashes the subwoofer.
 
 **Hardware.** The image is Cortex-M0 code linked at `0x08004000`, behind a
 16 KiB bootloader. GPIO ports at `0x48000000` point to an STM32F0-class
-MCU. The DSP sits at I²C address `0x68`. Coefficients go through registers
+MCU. The DSP uses 7-bit I²C address `0x34` (write byte `0x68`).
+Coefficients go through registers
 `0x0810`–`0x0814` (data), `0x0815`–`0x0819` (address) and `0x081C` (core
 control, value `0x003C`). Those are the safeload registers of an Analog
 Devices **ADAU1701** SigmaDSP. The parameters are 5.23 fixed point (1.0 =
@@ -852,19 +853,166 @@ specific to these shell handlers. The radio carries plain bytes.
 | `?`, `HELP` | Print this message | |
 | `D83CROSSOVER`, `D83PHASE`, `D83VOLUME` | Set D83 … 0–100 | wireless path |
 | `AUXCROSSOVER`, `AUXPHASE`, `AUXVOLUME` | Set AUX … 0–100 | line-input path |
-| `D83STATE` | 0/1 | |
+| `D83STATE` | 0/1 | Closes or opens the radio |
 | `STDTIME` | Set auto power off time (max ff, 1 s) | `0x0800BCAC` checks against 200 after conversion. Even `ff` gives only 165 seconds. Zero meets the off threshold immediately |
 | `MCUVER`, `D83VER` | Get MCU / D83 version | |
 | `D83PAIR` | Set D83 pair | changes pairing |
 | `D83LOG` | D83 log output | |
-| `setvalue`, `getvalue` | `volumedb`, `D83_Gain`, `mastertype` | |
-| `MCU`, `D83`, `cmd` | MCU set, D83 info, cmd command | `setD83 volume crossover phase` |
-| `SETDSP` | Transparent transmission (raw DSP write) | **do not use** |
+| `getvalue` | Serial, name and D83 error count | Controller RAM |
+| `setvalue` | Serial or name | Saves to flash |
+| `MCU`, `D83` | Shared handler for settings and logging | Even `getvalue` here can save a replacement name |
+| `cmd` | `volumedb`, `D83_Gain`, `mastertype` | Changes processing |
+| `SETDSP` | DSP parameter safeload | Write only, **do not use** |
 | `RST` | Set factory rst | **destructive** |
 | `reboot` | reboot device | enters the bootloader path |
 
-None of these was run. `SETDSP`, `RST`, `D83PAIR` and `reboot` change the
-device.
+None of these commands was run during this analysis.
+
+#### B100 service port and DSP readback
+
+**No DSP readback path was found through the stock V15 service shell.**
+The application receives serial lines and dispatches them through the
+same table printed by `?` and `HELP`. The updater uses this shell for
+identification before switching to the separate bootloader.
+
+Reproduce the command list offline from the extracted application.
+The [decoder](../tools/b100_dsp.py) checks the image hash, compares the
+two table pointers and prints handler addresses with the Thumb bit cleared.
+
+```sh
+python3 tools/b100_dsp.py fw/b100/B100_V15_firmware.bin --service
+```
+
+**From the serial port to the handler**
+
+1. The setup at `0x08008B06` selects PA2/PA3 and loads 225 × 512 =
+   115200 baud. Vector 44 points to `0x08008BB4`. IRQ 28, base
+   `0x40004400` and receive offset `0x24` match USART2 in
+   [ST's STM32F030x8 register definitions](https://github.com/STMicroelectronics/cmsis-device-f0/blob/master/Include/stm32f030x8.h).
+   The exact MCU variant is unconfirmed.
+2. The interrupt reads a byte via `0x08008D78` and enqueues it via
+   `0x08006E62` using the queue at `0x200001D0`. The main loop calls
+   `0x080057A8` at `0x0800A774`. Both direct calls to the queue reader
+   `0x08006E34` are in this line parser. It echoes bytes, handles
+   backspace and dispatches a nonempty line on CR or LF.
+3. The dispatcher at `0x08005474` and help printer at `0x08007318`
+   load `0x0800C668` from literals at `0x08005540` and `0x080073B8`.
+   Both walk 12-byte entries (command, help and Thumb handler pointers)
+   until the null handler at entry 23. The dispatcher calls the selected
+   handler at `0x08005518`. An unknown command leads to a diagnostic.
+   The 22 entries include two aliases, giving 20 distinct handlers.
+
+**What the responses mean**
+
+- `MCUVER` at `0x0800C3A8` formats the byte at `0x0800C664` (15).
+  It identifies the application build. It does not query the DSP.
+- Standalone `getvalue` at `0x0800C4F0` prints fields at offsets 24, 8
+  and 40 from RAM base `0x200002E0`. It never queries the DSP.
+- `MCU getvalue` and `D83 getvalue` reach `0x0800C21C` via `0x0800C128`.
+  They print wireless volume, crossover, target phase, Loudness and
+  identity from RAM. At `0x0800C24A` the handler checks the first name
+  byte for printable ASCII and requires a zero at name byte 11.
+  If either check fails it replaces the name with `B100 Sub` via
+  `0x080056E4` and calls the flash save routine at `0x08006D70`.
+- `SETDSP` at `0x0800C41C` calls `0x08006724` → `0x08008414` for
+  safeload writes. The first parsed byte selects a parameter. The
+  safeload routine stages up to five words and triggers the transfer
+  even when the word count is zero. An address alone is unsafe as a
+  read probe. The handler prints `Setup OK!` at `0x0800C4AA` without
+  checking the transfer status or reading a result.
+  The bus routine `0x080075C8` sends the byte `0x68`, a two-byte
+  subaddress and payload. The only input here is acknowledgement.
+  The DSP byte sender at `0x08007564` clocks bit 7 first. It toggles
+  PB13 for clock and PB14 for data, inferred from the
+  [STM32F0 GPIOB map](https://www.st.com/resource/en/reference_manual/rm0360-stm32f0xxx-arm-based-mcus-stmicroelectronics.pdf#page=40).
+  The separate receive routine at `0x08007628` uses PB4/PB5. Its
+  callers in `0x0800B83C` read D83 radio messages on the other bus,
+  using wire bytes `0x80` and `0x81` and subaddress `0x3E`.
+
+The [ADAU1701 capture registers](https://www.analog.com/media/en/technical-documentation/data-sheets/adau1701.pdf#page=38)
+at `0x081A` and `0x081B` can sample selected internal signals. Reading
+them requires a DSP bus read after selecting a program step and core
+register. A passive trace of controller writes can verify parameters
+but cannot supply these internal values. The bootloader and physical
+board connections were outside this check.
+
+**Controller cross-check.** In the V15 application all four direct
+calls to the DSP byte sender come from the writer at `0x080075C8`.
+The loader's wrapper at `0x080083C8` also reaches this writer through
+`0x080066AC`. It always starts with wire byte `0x68` (7-bit address
+`0x34`, write). No instruction in the V15 DSP program uses the A100's
+`D1FFB` identifier described below.
+
+**A100 V44 has a different mechanism.** The stereo limiter repeats
+the AUX detector's `D1FFB / 0200` pattern three times. DSP20E PC
+644/646 follow unity loads of D8DB/D8DC, the high and low index words.
+PC 657 follows a load of D8D9, the gain. These are candidate telemetry
+slots P190–192 (decimal). DSP21E PC 626/628/639 use P185–187.
+All six parameter slots start at zero. The only direct calls found to
+the controller's DSP reader at `0x3D928` request four bytes from P53
+or factory P21 for [Analog IN detection](#a100-dsp-chip-and-programs).
+No route from the A100 service port to these limiter values or to
+the B100 capture registers was identified.
+
+#### Recovering the B100 envelope digitally
+
+The [ADAU1701 data sheet, tables 27–28 and 44](https://www.analog.com/media/en/technical-documentation/data-sheets/adau1701.pdf#page=38)
+describes two independent traps. Each takes a two-byte selector
+`(program_counter << 2) | register` and returns three bytes of signed
+5.19 data. Register 0/1 selects multiplier X/Y, 2 the MAC output and
+3 accumulator feedback. A data RAM address such as DC9 cannot be used
+as a selector. [ADI's readback example](https://ez.analog.com/dsp/sigmadsp/f/q-a/64734/adau1701-how-to-use-the-data-capture-registers/170947)
+uses compiler trap metadata. The V15 package lacks that mapping.
+Operand routing and pipeline timing still need independent validation.
+
+**Candidate observation points.** The level and fraction both pass
+through multiplier inputs. Check the operand feeding the index multiply
+and the latched fraction used in gain interpolation. The PCs below
+identify instructions in the image. They are unverified as trap counts.
+
+| Detector | Level × raw 32 | Index and fraction stores | Fraction load and multiply |
+|---|---|---|---|
+| Broadband | PC 477, DC9 | PC 479–480, DD0/DD1 | PC 488–489, DD1 |
+| 33 Hz | PC 531, DDF | PC 533–534, DE6/DE7 | PC 542–543, DE7 |
+
+Assume the low word holds the 5.23 interpolation fraction used by
+the model. For raw envelope L, the two 5.19 readings then satisfy
+`A = L >> 4` and `B = ((32 × L) mod 2²³) >> 4`. B carries the lowest
+18 bits of L shifted left once. Bits 4…1 restore the four bits lost
+in A. The other 14 overlapping bits must agree, and B must be even.
+These checks can reject some mismatched readings. They cannot guarantee
+that two reads came from the same peak. Use a stable hold before decay,
+since a release step can itself introduce low bits.
+
+**Offline test.** At default settings a −3.07 dBFS single-sample
+wireless impulse produces a modeled broadband peak magnitude of 425
+raw counts. All five candidates hold the values below from samples
+328 through 2648 (about 48 ms) for both store rounding and both
+retrigger options. The simulator writes a CSV only.
+
+```sh
+python3 tools/b100_sim.py --fixed --stimulus impulse --db -3.07 --seconds 0.06 --csv impulse.csv
+python3 tools/b100_readback.py 23963 242554
+```
+
+| Log model | wide_level_q19 | wide_fraction_q19 | Recovered 5.23 word |
+|---|---:|---:|---:|
+| ideal | 23963 | 242554 | 383421 |
+| q46 | 23963 | 242550 | 383419 |
+| q32 | 16384 | 0 | 262144 |
+| frac14 | 23963 | 242528 | 383408 |
+| linear | 22578 | 198212 | 361250 |
+
+The [offline decoder](../tools/b100_readback.py) accepts decimal or
+`0x` counts and searches all possible 5.23 input magnitudes for each
+[log candidate](#b100-logarithm-instruction). Each pair above matches
+only one candidate. For q32, inputs 363–443 all fit. The other four
+each require 425. An odd recovered peak before decay would rule out
+always clearing the lowest bit, assuming the fraction layout is correct.
+The decoder reports the minimum fractional bits needed to represent
+the observed row position exactly. Internal arithmetic may be wider.
+One match cannot establish the log algorithm across its entire range.
+These are simulated predictions. No capture selectors were written.
 
 ### B100 SigmaDSP program
 
@@ -1122,6 +1270,27 @@ In fixed mode `output` and `inverted` remain the internal signals.
 includes the estimated square root, filtered weight before any `--flat`
 override, both remaining hold counters and cumulative data store overflows.
 
+The `*_q19` columns predict the [capture format](#b100-service-port-and-dsp-readback).
+Each is a signed integer with four low bits discarded from the 5.23
+word. Divide by 524288 to recover its value. These are simultaneous
+model snapshots, with no assumed hardware pipeline offset. The level
+columns represent normalized log detector state before table lookup.
+`output_q19` is sampled before the 24-bit output clipper.
+
+| Candidate signal | V15 data word | Program use |
+|---|---|---|
+| Loudness control, root and weight | DA4, DB7, DA5 | PC 371, 404, 409–410 |
+| Broadband and band detector levels | DC9, DDF | PC 477, 531 |
+| Mixer and internal output | DC7, DEA | PC 452, 554 |
+
+For the default burst, compare `--fixed` with `--fixed --strict-peak`.
+The maximum differences in capture counts are 6706 at DC9, 6671 at
+DDF and only 2 at DEA. The detector levels therefore give a clearer
+test of the tie rule. With Loudness on at volume 20, both store rounding
+models predict the same initial weight (182079). A step to volume 40
+separates them by just one count after 4096 samples. These predictions
+cannot establish an exact match in the four discarded bits.
+
 **Control words.** At MCU addresses `0x08006322`, `0x08006350`,
 `0x08005FB8` and `0x08006620`, V15 calls `0x0800471C`. This routine
 shifts the single-precision significand to discard fractional bits.
@@ -1150,15 +1319,11 @@ gives P57 = 838860, P52 = 1500599 and filtered weight = 2913272
 sample and 2114671 after 4096 samples. These values depend on the assumed
 ROM constants, store semantics and initial state.
 
-**Cross-check against A100 V44.** After removing idle words and masking
-operation bit 0, the 68 operations at B100 PC 353–423 match DSP20E
-449–519 and DSP21E 431–501 in order. The A100 processes separate left
-and right signals where the B100 feeds both branches the same signal.
-The ROM operands 114 and 10D recur as 514 and 50D. This supports the
-same weighting algorithm across both chips without resolving the ROM
-values. The A100's sample counter at DSP20E PC 46–52 uses 51F as an
-increment, consistent with a power-of-two table from 508 (unity)
-to 51F (one 5.23 count).
+**Cross-check against A100 V44.** The 68 active Loudness operations at
+B100 PC 353–423 match DSP20E 449–519 and DSP21E 431–501 in order.
+The A100 processes separate left and right signals where the B100 feeds
+both branches the same signal. See the [constant ROM comparison](#sigmadsp-constant-rom)
+for the address mapping and a test that separates the two update rates.
 
 **Peak timing.** PC 463–476 and 517–530 use matching operations. The
 candidate interpretation tests the old counter, subtracts decay if it
@@ -1184,8 +1349,8 @@ The integer logarithm estimates log₂ of squared amplitude divided by four.
 It uses the [lower-range table convention](https://ez.analog.com/dsp/sigmadsp/f/q-a/65577/is-there-any-documentation-for-the-adau170x-s-log-lookup-table)
 of 32 power doublings, clamped to rows 0–32. This puts unity at row 30.
 Using 3.0103 dB per row gives 150.48 dB/s for 273 counts per sample,
-versus the nominal 150 dB/s. The `8201` log approximation, equality
-flags and low-word layout still require reference data.
+versus the nominal 150 dB/s. The [log approximation](#b100-logarithm-instruction),
+equality flags and low-word layout still require reference data.
 
 **Clipping and rounding.** The [ADAU1701 datasheet, Figure 29](https://www.analog.com/media/en/technical-documentation/data-sheets/adau1701.pdf#page=29)
 specifies independent 24-bit output clipping to −8388608…8388607.
@@ -1221,6 +1386,173 @@ baseline.wav`. Adding `--nearest` produces the first difference at sample
 44. Adding only `--strict-peak` produces it at 3771. This checks how
 well the test separates the hypotheses. A simulator-generated baseline
 cannot establish which one the hardware implements.
+
+#### B100 logarithm instruction
+
+**Observed sequence.** `python3 tools/sigma_rom.py` checks ten sites.
+At B100 PC 451–452 the same sample supplies both factors of a product.
+`E201/F201` store the pair at DD3/DD2. `2001/3401` read those slots
+in reverse order with the same ROM operand 10A (proposed ¼). After
+one idle word comes `8201` with operand 108 (proposed unity). The
+second detector repeats this sequence 54 words later.
+
+| Program | Log PCs (decimal) | First result store at PC + 3 |
+|---|---|---|
+| B100 V15 | 459, 513 | `F601` to DCF, DE5 respectively |
+| A100 DSP20E | 617, then 721, 770, 845, 894 | `F600` to D8E4, then D90E for each mono band |
+| A100 DSP21E | 599, then 709, 758 | `F600` to D8D8, then D906 for each mono band |
+
+The A100 uses `8200`, ROM 50A/508 and no idle word before the log.
+It fills the next two slots with a counter copy or stereo offset work.
+This establishes the store schedule in these images. The minimum
+latency of the hardware remains unknown. The B100 compares the stored
+result with the candidate envelope at PC 468/522, before table indexing.
+
+**Precision constraints.** For signed raw 5.23 input `x`, the candidate
+scaled power is `z = x² / 2⁴⁸`. The default model returns
+`floor(2¹⁸ × clamp(32 + log₂(z), 0, 32))`, with zero mapped to zero.
+The first boundary is |x| = 256 (−90.31 dBFS), where z = 2⁻³².
+Truncating z to 23 fractional bits would collapse rows 0 through 8
+to zero, with the first nonzero power at −63.22 dBFS. The paired
+operations are consistent with retaining more precision. A 5.23 result
+spanning 32 intervals can carry **at most 18 fractional bits per row**.
+The firmware does not tell us how many are significant.
+
+**Model comparison.** Use `--fixed --log-model` with the names below.
+Each alternative changes one assumption. `q46` and `q32` truncate z
+to that many fractional bits. `frac14` clears the four lowest bits of
+the fresh log result only. `linear` substitutes m − 1 for log₂(m) on
+the normalized mantissa 1 ≤ m < 2. The default `ideal` uses integer
+successive squaring. Fixed CSV traces include `wide_log_q23` and
+`band_log_q23` before peak hold.
+
+For static gain, feed each V15 detector directly with ascending
+`round(256 × 2^(i/512))` for i = 0…8192. The gain column gives the
+largest absolute dB difference across both tables. PCM columns compare
+the complete 48,000-sample default burst against the simulated baseline.
+
+| Model | Max gain difference (dB) | Changed PCM words | Max PCM difference (counts) |
+|---|---:|---:|---:|
+| q46 | 0.00000040 | 0 | 0 |
+| q32 | 0.01405 | 9,908 | 18 |
+| frac14 | 0.0002055 | 32,583 | 1,696 |
+| linear | 0.25632 | 45,380 | 126,789 |
+
+```sh
+python3 tools/b100_sim.py --fixed --wav baseline.wav
+python3 tools/b100_sim.py --fixed --log-model frac14 --reference baseline.wav
+```
+
+The second command reports differences and exits with status 1.
+At samples 16655–16656, broadband inputs −247369 and −247367 give
+5198999 and 5198993 in the default model. Both become 5198992 with
+`frac14`, reloading the inclusive hold counter. This explains how
+small static errors can also change the timing.
+
+**Two readings that separate the candidates.** Start either detector
+with empty history. Inject raw 257 directly at its input at sample 0,
+then zero for 2400 samples. Read the held envelope (DC9 or DDF) in
+5.19 at sample 0 and after the first 273-count decay at sample 2400.
+The subtraction happens before discarding the low four bits.
+
+| Model | Fresh log (5.23 raw) | Envelope at 0 (5.19 raw) | Envelope at 2400 (5.19 raw) |
+|---|---:|---:|---:|
+| ideal | 2948 | 184 | 167 |
+| q46 | 2943 | 183 | 166 |
+| q32 | 0 | 0 | 0 |
+| frac14 | 2944 | 184 | 166 |
+| linear | 2052 | 128 | 111 |
+
+For `q46`, even inputs are unchanged and odd squares lose one count
+because x² modulo 4 is always 0 or 1. The largest possible change
+above the floor is bounded by ⌈2¹⁸ log₂(66049/66048)⌉ = 6 counts.
+The two readings distinguish all five predictions under the assumed
+timing and capture format. Upstream filters prevent a WAV impulse of
+257 from reproducing this direct detector test. No chip readback was
+used to select a model.
+
+**Full signal path.** For the default one-second burst, the simulated
+`wide_level_q19` column also separates the models at samples 316 and
+3774. This [regression test](../tests/test_b100_fixed.py) runs the
+filters and detector together. The predictions are sensitive to exact
+sample alignment, startup state and filter arithmetic.
+
+| Model | DC9 at 316 | DC9 at 3774 |
+|---|---:|---:|
+| ideal | 4067 | 112903 |
+| q46 | 4066 | 112903 |
+| q32 | 0 | 112765 |
+| frac14 | 4067 | 112902 |
+| linear | 3076 | 112309 |
+
+#### SigmaDSP constant ROM
+
+Run the [offline comparison](../tools/sigma_rom.py) with
+`python3 tools/sigma_rom.py`. It checks the hashes of both local images
+and counts operands in B100 V15 and A100 V44 stereo, 2.1 and factory
+test programs. The test program starts at `0x2A608` in the ATMEL address
+space (loader literals at `0x2DFB0` and `0x2DFB4`).
+
+**Observed addresses.** Matching the Loudness and detector sequences
+gives 124 paired operand uses across five slots. Every A100 operand
+is the B100 operand plus `0x400`. The comparison skips idle slots and
+the separately scheduled log result store. It ignores bit 0 in ordinary
+operations but keeps it in conditional operations so that `E226` and
+`E227` remain distinct. The B100 broadband block is the template for
+six A100 mono bands. Only the common timing and index section is used
+for the two A100 stereo limiters. Counts include repeated template uses.
+
+**Candidate values.** A single rule fits the observed uses. For a slot
+`s` (low byte of the operand), the proposed raw 5.23 word is
+`1 << (31 − s)`. This assumes a power-of-two sequence halving at each
+successive slot. The images contain operand addresses, not ROM contents.
+The simulator uses only observed addresses. A dash means no use found
+in the examined programs.
+
+| B100 | A100 | Paired uses | Raw word | Candidate value | Evidence |
+|---|---|---:|---:|---:|---|
+| — | 507 | 0 | 16777216 | 2 | Stereo range comparison, DSP20E PC 609. Value inferred from spacing |
+| 108 | 508 | 100 | 8388608 | 1 | Signal copies and unity products |
+| 10A | 50A | 12 | 2097152 | 1/4 | Squared detector input and stereo log offset |
+| — | 50C | 0 | 524288 | 1/16 | Stereo pre-scaling, PC 590 and 594 |
+| 10D | 50D | 2 | 262144 | 1/32 | Root error update. Magnitude inferred from spacing |
+| 113 | — | 0 | 4096 | 1/2048 | Nine B100 selector comparisons. No paired operand |
+| 114 | 514 | 2 | 2048 | 1/4096 | Loudness slew. Same proposed rate as the known P45/P58 volume ramps |
+| — | 518 | 0 | 128 | 1/65536 | Oscillator phase increment |
+| 11A | 51A | 8 | 32 | 1/262144 | Gain table index scaling |
+| — | 51F | 0 | 1 | 1/8388608 | Counter increment, PC 46–52, and minimum volume step |
+
+**Checks on the spacing**
+
+- Both B100 tables and all six A100 band tables have 32 intervals.
+  Multiplication by raw 32 converts normalized unity to integer index 32.
+  The A100 stereo limiter uses the same scale with a wider log range.
+  Multiplying the signal by 1/16 before squaring removes eight doublings
+  of power. The proposed 1/4 offset at DSP20E PC 618–622 restores
+  exactly eight intervals. This checks the relationship between the
+  three constants under the log model.
+- At A100 PC 121–132, P36 is 255 and the code interpolates between
+  indexed reads based at 400 and 401. Assuming a 256-position phase
+  wrap, a raw scale of 128 advances half a cycle per sample at unity,
+  consistent with [ADI's oscillator convention](https://ez.analog.com/dsp/sigmadsp/f/q-a/66645/adau1701-tool-block-vco-frequency-resolution).
+  P26 = 307582 gives 879.9992 Hz at 48 kHz. This is the initial control
+  value, not a measured frequency.
+
+**Separating the Loudness rates.** Start the integer model at volume 20
+with Loudness on and one silent sample. Change volume to 40 and inspect
+the [5.19 predictions](#b100-fixed-point-emulation) after another 480
+samples (10 ms). All three models below start at weight 182079.
+
+| Candidate | Control DA4 | Root DB7 | Weight DA5 |
+|---|---:|---:|---:|
+| Proposed ROM | 141398 | 269495 | 196813 |
+| Halve 10D only | 141398 | 266401 | 194554 |
+| Halve 114 only | 118288 | 247287 | 191495 |
+
+DA4 isolates the slew rate. DB7 then tests the root update at that
+control value. The [regression test](../tests/test_sigma_rom.py)
+reproduces these predictions without audio playback. Actual internal
+samples or a verified ROM listing would be needed to confirm the values.
 
 ### S100 control of the B100
 

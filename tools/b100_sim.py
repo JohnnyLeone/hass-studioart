@@ -209,9 +209,12 @@ class B100:
         strict_peak=False,
         wrap=False,
         nearest=False,
+        log_model="ideal",
     ):
-        if (strict_peak or wrap or nearest) and not fixed:
-            raise ValueError("--strict-peak, --wrap and --nearest require --fixed")
+        if log_model not in fx.LOG_MODELS:
+            raise ValueError(f"Unknown log model {log_model}")
+        if (strict_peak or wrap or nearest or log_model != "ideal") and not fixed:
+            raise ValueError("Detector and arithmetic overrides require --fixed")
         self.fixed = None
         words, raw, self.volumes = dsp.read_image(image)
         self.p = p = [dsp.fixed(v) for v in raw]
@@ -236,7 +239,12 @@ class B100:
         self.loudness.root = math.sqrt(self.contour_target)
         if fixed:
             self.fixed = fx.Fixed(
-                self, words, strict=strict_peak, wrap=wrap, nearest=nearest
+                self,
+                words,
+                strict=strict_peak,
+                wrap=wrap,
+                nearest=nearest,
+                log_model=log_model,
             )
 
     def configure(self, **changes):
@@ -294,11 +302,17 @@ class B100:
 
 
 @contextmanager
-def wav_source(path):
+def wav_source(path, *, reference_length=None):
     if path is None:
         yield (), 0
         return
     with wave.open(str(path), "rb") as wav:
+        if reference_length is not None and (
+            wav.getsampwidth() != 3 or wav.getnframes() != reference_length
+        ):
+            raise ValueError(
+                f"{path}: expected {reference_length} frames of 24-bit PCM"
+            )
         yield wav_frames(wav, path), wav.getnframes()
 
 
@@ -324,6 +338,23 @@ def wav_frames(wav, path):
                 yield decoded if channels == 2 else decoded[0]
 
     return frames()
+
+
+@dataclass
+class Comparison:
+    """Compare one aligned output port in signed 24-bit units."""
+
+    mismatches: int = 0
+    largest: int = 0
+    first: int | None = None
+
+    def update(self, n, actual, expected):
+        error = abs(actual - fx.q(expected))
+        if error:
+            if self.first is None:
+                self.first = n
+            self.mismatches += 1
+            self.largest = max(self.largest, error)
 
 
 def stimulus(kind, hz, db, count):
@@ -375,6 +406,7 @@ def render(args):
         strict_peak=args.strict_peak,
         wrap=args.wrap,
         nearest=args.nearest,
+        log_model=args.log_model,
     )
     tail = round(args.tail * FS)
     with ExitStack() as stack:
@@ -392,6 +424,11 @@ def render(args):
             radio = stimulus(args.stimulus or "burst", args.hz, args.db, length)
             inputs = zip(radio, repeat(0.0), strict=False)
         events = schedule(args.events, settings, length + tail)
+        comparisons = []
+        if args.reference:
+            reference, _ = stack.enter_context(
+                wav_source(args.reference, reference_length=length + tail)
+            )
         writer = wav = None
         if args.csv:
             writer = csv.writer(stack.enter_context(args.csv.open("x", newline="")))
@@ -405,6 +442,11 @@ def render(args):
                     "wide_hold",
                     "band_hold",
                     "store_overflows",
+                    *fx.Capture._fields,
+                    "wide_log_q23",
+                    "band_log_q23",
+                    "wide_fraction_q19",
+                    "band_fraction_q19",
                 )
             writer.writerow(columns)
         if args.wav:
@@ -419,6 +461,14 @@ def render(args):
             if n in events:
                 sim.configure(**events[n])
             frame = sim.sample(wireless, aux)
+            if args.reference:
+                expected = next(reference)
+                ports = expected if isinstance(expected, tuple) else (expected,)
+                if not comparisons:
+                    comparisons = [Comparison() for _ in ports]
+                actual = frame.pcm
+                for i, value in enumerate(ports):
+                    comparisons[i].update(n, actual[i], value)
             if writer:
                 if isinstance(wireless, tuple):
                     wireless = sum(wireless) / 2
@@ -434,6 +484,11 @@ def render(args):
                         core.wide.remaining,
                         core.band.remaining,
                         core.alu.overflows,
+                        *core.capture(frame),
+                        core.wide.measured,
+                        core.band.measured,
+                        core.wide.fraction >> 4,
+                        core.band.fraction >> 4,
                     )
                 writer.writerow(row)
             peak = max(peak, abs(frame.output))
@@ -452,8 +507,19 @@ def render(args):
     )
     if sim.fixed:
         print(
-            f"Experimental fixed point, {sim.fixed.alu.overflows} data store overflows"
+            f"Experimental fixed point, log {args.log_model}, "
+            f"{sim.fixed.alu.overflows} data store overflows"
         )
+    for i, result in enumerate(comparisons):
+        print(
+            f"Port {i + 1} matched {sim.index - result.mismatches}/{sim.index} samples"
+        )
+        if result.first is not None:
+            print(
+                f"First mismatch at sample {result.first}, "
+                f"maximum error {result.largest} LSB"
+            )
+    return any(result.mismatches for result in comparisons)
 
 
 def main():
@@ -478,6 +544,12 @@ def main():
         "--strict-peak", action="store_true", help="ignore equal peaks in fixed mode"
     )
     parser.add_argument(
+        "--log-model",
+        choices=fx.LOG_MODELS,
+        default="ideal",
+        help="candidate log instruction in fixed mode (default ideal)",
+    )
+    parser.add_argument(
         "--nearest", action="store_true", help="round 5.23 data stores in fixed mode"
     )
     parser.add_argument(
@@ -493,6 +565,9 @@ def main():
     )
     parser.add_argument("--csv", type=Path, help="write sample trace")
     parser.add_argument("--wav", type=Path, help="write 24-bit mono PCM")
+    parser.add_argument(
+        "--reference", type=Path, help="check aligned 24-bit WAV, mono or both ports"
+    )
     for field in fields(Settings):
         name, default = field.name, field.default
         kwargs = (
@@ -510,7 +585,8 @@ def main():
     if not math.isfinite(args.tail) or args.tail < 0 or not math.isfinite(args.seconds):
         parser.error("tail must be nonnegative and durations finite")
     try:
-        render(args)
+        if render(args):
+            raise SystemExit(1)
     except (OSError, EOFError, ValueError, TypeError, wave.Error) as error:
         parser.error(str(error))
 

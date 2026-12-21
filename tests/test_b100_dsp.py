@@ -2,6 +2,7 @@
 
 import math
 import runpy
+import struct
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,33 @@ def test_word_and_parameter_formats():
     assert dsp["fixed"](0x0F800000) == dsp["fixed"](0xFF800000) == -1
     with pytest.raises(ValueError, match="B100 V15"):
         dsp["report"](bytes(46120), False)
+
+
+def test_service_table_matches_help_and_stops_at_null_handler():
+    image = bytearray(0x3400)
+    base = 0x08004000
+    image[12:19] = b"?\0HELP\0"
+    for offset in (0x1540, 0x33B8):
+        struct.pack_into("<I", image, offset, base + 64)
+    for offset, name in ((64, 12), (76, 14), (100, 14)):
+        struct.pack_into("<III", image, offset, base + name, 0, base + 33)
+    assert dsp["service_table"](image) == [("?", base + 32), ("HELP", base + 32)]
+    image[0x33B8] = 0
+    with pytest.raises(ValueError, match="tables differ"):
+        dsp["service_table"](image)
+
+
+def test_local_service_report(capsys):
+    image = Path(__file__).parents[1] / "fw/b100/B100_V15_firmware.bin"
+    if not image.is_file():
+        pytest.skip("Optional private V15 image absent")
+    dsp["report"](image.read_bytes(), False, service=True)
+    rows = capsys.readouterr().out.splitlines()
+    assert len(rows) == 23
+    assert rows[1:3] == ["0x08007318  ?", "0x08007318  HELP"]
+    assert "0x0800C41C  SETDSP" in rows
+    assert "0x0800C3A8  MCUVER" in rows
+    assert rows[-1] == "0x0800C3D8  reboot"
 
 
 def test_biquad_requires_matching_feedback_and_input_history():

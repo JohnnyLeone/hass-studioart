@@ -3,6 +3,7 @@
 import importlib
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,6 +38,17 @@ def test_output_clipper_is_separate_from_data_stores(sim):
     assert fx.level_word(0, 0.17) == 1426063
 
 
+def test_capture_discards_four_bits_before_pcm_clipping(sim):
+    fx = sim.fx
+    core = SimpleNamespace(
+        loud=SimpleNamespace(ram={0xA4: 15, 0xB7: 16}, weight=31),
+        wide=SimpleNamespace(level=32),
+        band=SimpleNamespace(level=47),
+    )
+    frame = SimpleNamespace(mixer=-17 / fx.ONE, output=1.5)
+    assert fx.Fixed.capture(core, frame) == (0, 1, 1, 2, 2, -2, 786432)
+
+
 def test_filter_keeps_low_word_and_slew_accumulates(sim):
     fx = sim.fx
     section = fx.Section(fx.Arithmetic(), sim.Filter((0.5, 0.5, 0, 0.5, 0)))
@@ -60,12 +72,29 @@ def test_log_knots_and_symmetry(sim):
         assert fx.log_level(-x) == fx.log_level(x) == max(0, target)
 
 
-@pytest.mark.parametrize("strict,first_drop", [(False, 6), (True, 4)])
-def test_detector_conditional_stores(sim, strict, first_drop):
-    # Synthetic timing program with a four-sample hold and a second equal peak.
+def test_log_precision_across_table(sim):
+    fx = sim.fx
+    for i in range(8193):
+        x = round(256 * 2 ** (i / 512))
+        target = math.floor((math.log2(x) - 8) * (1 << 19))
+        assert fx.log_level(x) == target
+        assert fx.log_level(x, "frac14") == target & ~15
+        assert 0 <= target - fx.log_level(x, "q46") <= 6
+    for model in fx.LOG_MODELS:
+        for n in range(17):
+            assert fx.log_level(-(256 << n), model) == n << 19
+        assert fx.log_level(0, model) == 0
+        assert fx.log_level(fx.LIMIT, model) == fx.ONE
+    with pytest.raises(ValueError, match="require --fixed"):
+        sim.B100(b"", log_model="q46")
+
+
+def detector_with_hold(sim, hold, strict=False, log_model="ideal"):
+    # Synthetic timing program with selectable hold and V15 decay.
     fx = sim.fx
     w = sim.dsp.Word
     program = [w(0, 0, 1)] * 44
+    program[11] = w(7, 0, 0xF601)
     program[12:26] = [
         w(2, 0x108, 0x2009),
         w(3, 0, 0xE201),
@@ -82,9 +111,16 @@ def test_detector_conditional_stores(sim, strict, first_drop):
         w(0x1FFF, 0x108, 0x2241),
         w(3, 0, 0xE226),
     ]
+    program[26] = w(1, 0x11A, 0x2001)
     program[34] = w(0, 0x200, 0xA101)
-    params = [fx.ONE] * 30 + [fx.ONE // 2] * 3 + [4, 273]
-    detector = fx.Peak(fx.Arithmetic(), program, params, 0, strict)
+    params = [fx.ONE] * 30 + [fx.ONE // 2] * 3 + [hold, 273]
+    return fx.Peak(fx.Arithmetic(), program, params, 0, strict, log_model)
+
+
+@pytest.mark.parametrize("strict,first_drop", [(False, 6), (True, 4)])
+def test_detector_conditional_stores(sim, strict, first_drop):
+    fx = sim.fx
+    detector = detector_with_hold(sim, 4, strict)
     for i in range(first_drop + 1):
         x = fx.ONE if i == 0 else -fx.ONE if i == 2 else 0
         assert detector.step(x) == x // 2
@@ -93,10 +129,36 @@ def test_detector_conditional_stores(sim, strict, first_drop):
     assert detector.remaining == 3 and detector.level == fx.ONE
 
 
+def test_log_precision_from_two_projected_envelope_reads(sim):
+    for model, expected in {
+        "ideal": (2948, 184, 167),
+        "q46": (2943, 183, 166),
+        "q32": (0, 0, 0),
+        "frac14": (2944, 184, 166),
+        "linear": (2052, 128, 111),
+    }.items():
+        detector = detector_with_hold(sim, 2400, log_model=model)
+        detector.step(257)
+        before = detector.measured, detector.level >> 4
+        for _ in range(2400):
+            detector.step(0)
+        assert (*before, detector.level >> 4) == expected
+
+
+def test_log_quantization_can_retrigger_hold(sim):
+    for model, remaining in (("ideal", 2398), ("frac14", 2399)):
+        detector = detector_with_hold(sim, 2400, log_model=model)
+        detector.step(-247369)
+        detector.step(-247367)
+        assert detector.remaining == remaining
+        assert (detector.measured == detector.level) == (model == "frac14")
+
+
 def test_loudness_multiply_and_complement(sim):
     fx = sim.fx
     w = sim.dsp.Word
     words = [w(0, 0, 1)] * 362
+    words[358] = w(0xBC, 0x114, 0x2201)
     # A reduced, single-branch mix with a unity contour filter.
     words.extend(
         [
@@ -134,13 +196,37 @@ def test_loudness_multiply_and_complement(sim):
     assert block.ram[0xB7] == fx.ONE // 2 + 48
 
 
+def test_local_log_models_in_default_burst(sim):
+    if not sim.IMAGE.is_file():
+        pytest.skip("Optional private V15 image absent")
+    image = sim.IMAGE.read_bytes()
+    for model, expected in {
+        "ideal": [4067, 112903],
+        "q46": [4066, 112903],
+        "q32": [0, 112765],
+        "frac14": [4067, 112902],
+        "linear": [3076, 112309],
+    }.items():
+        speaker = sim.B100(image, fixed=True, log_model=model)
+        readings = []
+        for i, x in enumerate(sim.stimulus("burst", 33, -1, sim.FS)):
+            frame = speaker.sample(x)
+            if i in (316, 3774):
+                readings.append(speaker.fixed.capture(frame).wide_level_q19)
+            if i == 3774:
+                break
+        assert readings == expected
+
+
 def test_local_v15_integer_regression(sim):
     if not sim.IMAGE.is_file():
         pytest.skip("Optional private V15 image absent")
     image = sim.IMAGE.read_bytes()
     model = sim.B100(image, sim.Settings(volume=20, loudness=True), fixed=True)
-    assert model.sample().pcm == (0, 0)
+    frame = model.sample()
+    assert frame.pcm == (0, 0)
     assert model.fixed.loud.weight == 2913272
+    assert model.fixed.capture(frame)[:3] == (93787, 221746, 182079)
     model.configure(volume=60, loudness=False, cross=59, master="S100")
     assert model.sample().main_gain > 0.1
     model = sim.B100(
