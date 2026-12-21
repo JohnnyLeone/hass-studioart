@@ -1,0 +1,546 @@
+"""Run the stock A100 V44 controller image in an emulator, offline.
+
+Boots the private ``A100_ATMEL_host.bin`` on a Cortex-M0+ model with enough
+SAMD20 peripherals to reach the main loop. It prints the service console,
+decodes LUCI frames sent to the LS9 and the transactions on the three
+bit-banged I2C buses (DSP, touch/LED panel, Kleernet radio). Nothing is
+sent to a real speaker. Needs the ``unicorn`` package (``pip install
+unicorn``). See docs/CONTROLLER_REQUIREMENTS.md and docs/A100_BOOT.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import struct
+from dataclasses import dataclass, field
+from pathlib import Path
+
+V44 = "21ed2460b3a6e0258c3a24fc7980bb83f867990a52a4449470bb93ee1aa51803"
+BASE = 0x2800
+FLASH_SIZE = 0x40000
+RAM, RAM_SIZE = 0x20000000, 0x8000
+RETURN_TRAP = 0x3FFF0  # unused flash: injected handlers return here
+
+SYSCTRL, GCLK, NVMCTRL, PORT = 0x40000800, 0x40000C00, 0x41004000, 0x41004400
+SERCOM = {n: 0x42000800 + n * 0x400 for n in range(6)}
+SYSTICK = 0xE000E010
+VECTOR_SYSTICK = 15
+
+# Fixed reads that report "ready" or "not busy" for polled status registers.
+STATUS = {
+    SYSCTRL + 0x0C: 0x000002DF,  # PCLKSR: oscillators, DFLL and BOD33 ready
+    SYSCTRL + 0x4C: 0x0000000F,  # DPLLSTATUS: locked and clock ready
+    GCLK + 0x01: 0x00,  # STATUS.SYNCBUSY clear
+    0x40000400 + 0x18: 0x01,  # PM INTFLAG.CKRDY
+    0x40001000 + 0x07: 0x00,  # WDT STATUS
+    0x40001400 + 0x0A: 0x00,  # RTC STATUS
+    0x40001800 + 0x01: 0x00,  # EIC STATUS
+    NVMCTRL + 0x14: 0x01,  # INTFLAG.READY
+    0x42004000 + 0x19: 0x00,  # ADC STATUS
+    0x42004000 + 0x18: 0x01,  # ADC INTFLAG.RESRDY
+}
+
+# (name, SCL (group, pin), SDA (group, pin), responding 7-bit addresses)
+I2C_BUSES = (
+    ("dsp", (0, 20), (1, 17), {0x38}),
+    ("panel", (0, 27), (0, 28), {0x37, 0x54}),
+    ("radio", (1, 15), (0, 12), {0x40}),  # SCL PB15, SDA PA12
+)
+
+
+@dataclass
+class I2CBus:
+    """Decode a bit-banged open-drain bus and act as simple register devices.
+
+    Each listed 7-bit address ACKs and keeps a 256-byte register file. A write
+    sets the register pointer from its first data byte and stores the rest.
+    A read returns bytes from the pointer onwards.
+    """
+
+    name: str
+    scl: tuple[int, int]
+    sda: tuple[int, int]
+    devices: set[int]
+    level: tuple[int, int] = (1, 1)
+    clock: int = 0  # clocks seen in the current byte, 1-9
+    shift: int = 0
+    frame: list[int] = field(default_factory=list)
+    drive_low: bool = False
+    reading: bool = False
+    address: int | None = None
+    pointer: int = 0
+    out: int = 0xFF
+    acked_read: bool = False
+    master_ack: bool = False
+    files: dict[int, bytearray] = field(default_factory=dict)
+    log: list[tuple[int, list[int], bool]] = field(default_factory=list)
+
+    def registers(self, address: int) -> bytearray:
+        return self.files.setdefault(address, bytearray(256))
+
+    def update(self, scl: int, sda_master: int) -> None:
+        old_scl, old_sda = self.level
+        sda = 0 if self.drive_low else sda_master
+        if scl and old_scl and old_sda and not sda:
+            self.finish()  # START or repeated START
+        elif scl and old_scl and not old_sda and sda:
+            self.finish()  # STOP
+        elif scl and not old_scl:
+            self.rising(sda)
+        elif not scl and old_scl:
+            self.falling()
+        self.level = (scl, 0 if self.drive_low else sda_master)
+
+    def rising(self, sda: int) -> None:
+        self.clock += 1
+        if self.clock <= 8 and not self.reading:
+            self.shift = (self.shift << 1) | sda
+        elif self.clock == 9 and self.reading:
+            self.master_ack = sda == 0
+
+    def falling(self) -> None:
+        if self.reading and self.acked_read:
+            if self.clock == 9:  # end of the address ACK: present byte 0
+                self.acked_read = False
+                self.load()
+            return
+        if self.reading:
+            if self.clock == 9:  # end of a data byte and the master's ACK
+                self.frame.append(self.out)
+                self.pointer = (self.pointer + 1) & 0xFF
+                if self.master_ack:
+                    self.load()
+                else:  # NACK: release SDA so the master can STOP
+                    self.drive_low = False
+                    self.clock = 0
+            elif self.clock == 8:
+                self.drive_low = False  # release for the master's ACK
+            elif self.clock >= 1:
+                self.drive_low = not (self.out >> (7 - self.clock)) & 1
+            return
+        if self.clock == 8:
+            byte, self.shift = self.shift & 0xFF, 0
+            self.frame.append(byte)
+            if len(self.frame) == 1:
+                self.address = byte >> 1
+                if self.address in self.devices:
+                    self.drive_low = True  # ACK the address
+                    self.reading = self.acked_read = bool(byte & 1)
+            elif self.address in self.devices:
+                if len(self.frame) == 2:
+                    self.pointer = byte
+                else:
+                    self.registers(self.address)[self.pointer] = byte
+                    self.pointer = (self.pointer + 1) & 0xFF
+                self.drive_low = True  # ACK the data byte
+        elif self.clock == 9:
+            self.drive_low = False
+            self.clock = 0
+
+    def load(self) -> None:
+        """Present the next register byte, driving its first bit now."""
+        self.out = self.registers(self.address)[self.pointer]
+        self.clock = 0
+        self.drive_low = not (self.out >> 7) & 1
+
+    def finish(self) -> None:
+        if self.frame:
+            self.log.append((self.frame[0] >> 1, self.frame[1:], self.reading))
+        self.frame, self.clock, self.shift = [], 0, 0
+        self.reading = self.drive_low = False
+
+
+class Board:
+    """Unicorn machine with memory, peripherals and SysTick injection."""
+
+    def __init__(self, image: bytes, settings: bytes | None = None, rcause: int = 0x10):
+        from unicorn import UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB, Uc
+
+        if hashlib.sha256(image).hexdigest() != V44:
+            raise ValueError(
+                "Expected the carved 243,028-byte A100 V44 controller image"
+            )
+        self.uc = uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+        uc.mem_map(0, FLASH_SIZE)
+        uc.mem_write(0, b"\xff" * FLASH_SIZE)
+        uc.mem_write(BASE, image)
+        if settings:
+            uc.mem_write(0x3E800, settings[:0x800])
+        uc.mem_map(0x00800000, 0x10000)  # NVM calibration and user rows
+        uc.mem_write(0x00800000, b"\xff" * 0x10000)
+        uc.mem_map(RAM, RAM_SIZE)
+        uc.mem_map(0xE0000000, 0xE000)
+        uc.mmio_map(0xE000E000, 0x1000, self._scs_read, None, self._scs_write, None)
+        uc.mem_map(0xE000F000, 0xF1000)
+        self.scs: dict[int, int] = {}
+        self.nvic_enabled = 0
+        self.regs: dict[int, int] = {}
+        self.port = {0: {"dir": 0, "out": 0}, 1: {"dir": 0, "out": 0}}
+        self.uart: dict[int, bytearray] = {n: bytearray() for n in SERCOM}
+        self.rx: dict[int, list[int]] = {n: [] for n in SERCOM}
+        self.inten: dict[int, int] = dict.fromkeys(SERCOM, 0)
+        self.rcause = rcause  # PM.RCAUSE: 0x10 external reset starts the LS9
+        self.ls9 = LS9(self)
+        self.buses = [I2CBus(n, scl, sda, set(dev)) for n, scl, sda, dev in I2C_BUSES]
+        self.inputs = {0: 0xFFFFFFFF, 1: 0xFFFFFFFF}  # pull-ups by default
+        self.ticks = 0
+        self.in_handler = False
+        for start in (0x40000000, 0x41000000, 0x42000000):
+            uc.mmio_map(start, 0x10000, self._read, None, self._write, None)
+        self._install_exception_return()
+        self.vectors = struct.unpack_from("<48I", image, 0)
+        install_region_tracking(self)
+
+    # --- memory-mapped peripherals ---------------------------------------
+    def _read(self, uc, offset, size, user):
+        address = self._base(offset)
+        if address in STATUS:
+            return STATUS[address]
+        if address == 0x40000438:  # PM.RCAUSE on the SAMD20
+            return self.rcause
+        group, reg = self._port_reg(address)
+        if reg == 0x20:  # PORT IN
+            return self._port_in(group)
+        if group is None and (sercom := self._sercom(address)) is not None:
+            reg = address - SERCOM[sercom]
+            # SAMD20 USART layout: INTFLAG 0x0E, STATUS 0x10, DATA 0x18
+            if reg == 0x0E:  # DRE and TXC, plus RXC while input is queued
+                return 0x03 | (0x04 if self.rx[sercom] else 0)
+            if reg == 0x10:  # STATUS, SYNCBUSY (bit 15) clear
+                return 0
+            if reg == 0x18 and self.rx[sercom]:
+                return self.rx[sercom].pop(0)
+        if 0x42002000 <= address < 0x42003C00 and address & 0x3FF in (0x08, 0x0F):
+            return 0  # TCC SYNCBUSY / TC STATUS
+        if address == 0x42004000 + 0x1A:  # ADC RESULT
+            return 0x0BB8
+        return self.regs.get(address, 0)
+
+    def _write(self, uc, offset, size, value, user):
+        address = self._base(offset)
+        group, reg = self._port_reg(address)
+        if group is not None:
+            state = self.port[group]
+            mask = value & 0xFFFFFFFF
+            if reg == 0x00:
+                state["dir"] = mask
+            elif reg == 0x04:
+                state["dir"] &= ~mask
+            elif reg == 0x08:
+                state["dir"] |= mask
+            elif reg == 0x10:
+                state["out"] = mask
+            elif reg == 0x14:
+                state["out"] &= ~mask
+            elif reg == 0x18:
+                state["out"] |= mask
+            elif reg == 0x1C:
+                state["out"] ^= mask
+            self._update_buses()
+        elif (sercom := self._sercom(address)) is not None:
+            reg = address - SERCOM[sercom]
+            if reg == 0x18:  # DATA
+                self.uart[sercom].append(value & 0xFF)
+            elif reg == 0x0D:  # INTENSET
+                self.inten[sercom] |= value & 0xFF
+            elif reg == 0x0C:  # INTENCLR
+                self.inten[sercom] &= ~value & 0xFF
+        self.regs[address] = value
+
+    def _base(self, offset: int) -> int:
+        # mmio callbacks receive offsets relative to their region. Recover the
+        # absolute address from the region the CPU is using.
+        return self._region + offset
+
+    @property
+    def _region(self) -> int:
+        return self.__dict__.get("_current_region", 0x40000000)
+
+    def _port_reg(self, address):
+        if PORT <= address < PORT + 0x100:
+            return (address - PORT) // 0x80, (address - PORT) % 0x80
+        return None, None
+
+    @staticmethod
+    def _sercom(address):
+        for n, start in SERCOM.items():
+            if start <= address < start + 0x40:
+                return n
+        return None
+
+    def _line(self, pin: tuple[int, int]) -> int:
+        group, bit = pin
+        state = self.port[group]
+        if (state["dir"] >> bit) & 1 and not (state["out"] >> bit) & 1:
+            return 0
+        return 1
+
+    def _update_buses(self) -> None:
+        for bus in self.buses:
+            bus.update(self._line(bus.scl), self._line(bus.sda))
+
+    def _port_in(self, group: int) -> int:
+        state = self.port[group]
+        value = (state["out"] & state["dir"]) | (self.inputs[group] & ~state["dir"])
+        for bus in self.buses:
+            for pin, level in ((bus.scl, bus.level[0]), (bus.sda, bus.level[1])):
+                if pin[0] == group and not level:
+                    value &= ~(1 << pin[1])
+        return value & 0xFFFFFFFF
+
+    # --- system control space: SysTick, NVIC and SCB ---------------------
+    def _scs_read(self, uc, offset, size, user):
+        if offset in (0x100, 0x180):  # ISER and ICER read back the enable mask
+            return self.nvic_enabled
+        return self.scs.get(offset, 0)
+
+    def _scs_write(self, uc, offset, size, value, user):
+        if offset == 0x100:
+            self.nvic_enabled |= value
+        elif offset == 0x180:
+            self.nvic_enabled &= ~value
+        else:
+            self.scs[offset] = value
+
+    # --- exceptions ---------------------------------------------------------
+    def _install_exception_return(self) -> None:
+        from unicorn import UC_HOOK_CODE
+
+        self.uc.hook_add(
+            UC_HOOK_CODE, self._exception_return, begin=RETURN_TRAP, end=RETURN_TRAP + 1
+        )
+
+    def _exception_return(self, uc, address, size, user):
+        from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP
+
+        sp = uc.reg_read(UC_ARM_REG_SP)
+        frame = struct.unpack("<8I", uc.mem_read(sp, 32))
+        self._set_core(frame)
+        uc.reg_write(UC_ARM_REG_SP, sp + 32)
+        uc.reg_write(UC_ARM_REG_PC, frame[6] | 1)
+        self.in_handler = False
+
+    def _set_core(self, frame):
+        from unicorn.arm_const import (
+            UC_ARM_REG_LR,
+            UC_ARM_REG_R0,
+            UC_ARM_REG_R1,
+            UC_ARM_REG_R2,
+            UC_ARM_REG_R3,
+            UC_ARM_REG_R12,
+        )
+
+        for reg, value in zip(
+            (
+                UC_ARM_REG_R0,
+                UC_ARM_REG_R1,
+                UC_ARM_REG_R2,
+                UC_ARM_REG_R3,
+                UC_ARM_REG_R12,
+            ),
+            frame[:5],
+            strict=True,
+        ):
+            self.uc.reg_write(reg, value)
+        self.uc.reg_write(UC_ARM_REG_LR, frame[5])
+
+    def take_exception(self, number: int) -> None:
+        """Stack a basic frame and jump to a vector, as the core would."""
+        from unicorn.arm_const import (
+            UC_ARM_REG_LR,
+            UC_ARM_REG_PC,
+            UC_ARM_REG_R0,
+            UC_ARM_REG_R1,
+            UC_ARM_REG_R2,
+            UC_ARM_REG_R3,
+            UC_ARM_REG_R12,
+            UC_ARM_REG_SP,
+        )
+
+        uc = self.uc
+        regs = [
+            uc.reg_read(r)
+            for r in (
+                UC_ARM_REG_R0,
+                UC_ARM_REG_R1,
+                UC_ARM_REG_R2,
+                UC_ARM_REG_R3,
+                UC_ARM_REG_R12,
+                UC_ARM_REG_LR,
+                UC_ARM_REG_PC,
+            )
+        ]
+        sp = (uc.reg_read(UC_ARM_REG_SP) - 32) & ~3
+        uc.mem_write(sp, struct.pack("<8I", *regs, 0x01000000))
+        uc.reg_write(UC_ARM_REG_SP, sp)
+        uc.reg_write(UC_ARM_REG_LR, RETURN_TRAP | 1)
+        uc.reg_write(UC_ARM_REG_PC, self.vectors[number] | 1)
+        self.in_handler = True
+
+    # --- running ----------------------------------------------------------
+    def systick_enabled(self) -> bool:
+        return self.scs.get(SYSTICK - 0xE000E000, 0) & 0b11 == 0b11
+
+    def run(self, milliseconds: int, per_ms: int = 48_000) -> None:
+        from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP
+
+        uc = self.uc
+        uc.reg_write(UC_ARM_REG_SP, self.vectors[0])
+        uc.reg_write(UC_ARM_REG_PC, self.vectors[1] | 1)
+        for _ in range(milliseconds):
+            # Up to 12 received bytes per millisecond (about 115,200 baud):
+            # the handler takes one byte per SERCOM4 interrupt.
+            budget = per_ms
+            for _chunk in range(12):
+                self.ls9.service()
+                waiting = self.rx[4] and self.inten[4] & 0x04 and self.irq_enabled(11)
+                if not waiting or budget <= 2000:
+                    break
+                if not self.in_handler:
+                    self.take_exception(16 + 11)  # SERCOM4, the LS9 link
+                self._step(uc.reg_read(UC_ARM_REG_PC), 2000)
+                budget -= 2000
+            self._step(uc.reg_read(UC_ARM_REG_PC), budget)
+            self.ticks += 1
+            if not self.in_handler and self.systick_enabled():
+                self.take_exception(VECTOR_SYSTICK)
+
+    def _step(self, pc: int, count: int) -> int:
+        from unicorn import UcError
+        from unicorn.arm_const import UC_ARM_REG_PC
+
+        try:
+            self.uc.emu_start(pc | 1, 0, count=count)
+        except UcError as error:
+            raise RuntimeError(
+                f"stopped at 0x{self.uc.reg_read(UC_ARM_REG_PC):08X}: {error}"
+            ) from error
+        return self.uc.reg_read(UC_ARM_REG_PC)
+
+    def irq_enabled(self, irq: int) -> bool:
+        return bool(self.nvic_enabled >> irq & 1)
+
+
+class LS9:
+    """Minimal stand-in for the LS9 side of the LUCI UART link.
+
+    Answers a few GET requests and sends ``UART_READY`` (message ID 0xAAAA)
+    and ``netstatus`` once the controller has logged ``Open POWER``. It does
+    not send the real LS9's empty per-frame acknowledgements (see service).
+    """
+
+    def __init__(self, board: Board, ready_delay_ms: int = 500):
+        self.board = board
+        self.parsed = 0
+        self.ready_at: int | None = None
+        self.ready_sent = False
+        self.ready_delay_ms = ready_delay_ms
+        self.received: list[tuple[int, int, bytes]] = []
+
+    @staticmethod
+    def frame(kind: int, msgid: int, payload: bytes = b"") -> bytes:
+        header = (
+            b"\xaa\xaa"
+            + bytes([kind])
+            + struct.pack(">HBHH", msgid, 0, 0, len(payload))
+        )
+        return header + payload
+
+    def send(self, data: bytes) -> None:
+        self.board.rx[4].extend(data)
+
+    # Replies to controller GET requests: message ID -> payload. Values are
+    # neutral placeholders, not data from any speaker.
+    REPLIES = {
+        0x5A: b"A100 Speaker",  # Device Name
+        0x05: b"3957",  # LS9 version
+        0xD0: b"netif:auto",  # NV read READ_netif
+    }
+
+    def service(self) -> None:
+        tx = bytes(self.board.uart[4])
+        for kind, msgid, payload, end in luci_frames_at(tx, self.parsed):
+            self.received.append((kind, msgid, payload))
+            self.parsed = end
+            # The real LS9 also acknowledges each frame with an empty frame
+            # of the same message ID. How the controller tells those apart
+            # from requests is not known, so the stand-in only replies.
+            if kind == 0x01 and msgid in self.REPLIES:
+                self.send(self.frame(0x02, msgid, self.REPLIES[msgid]))
+        if self.ready_at is None and b"Open POWER" in self.board.uart[5]:
+            self.ready_at = self.board.ticks + self.ready_delay_ms
+        if not self.ready_sent and self.ready_at and self.board.ticks >= self.ready_at:
+            self.send(self.frame(0x02, 0xAAAA, bytes(5)))  # UART_READY
+            self.send(self.frame(0x02, 0x7C, b"0#1,0#2,0#3,0#4,0"))  # netstatus
+            self.ready_sent = True
+
+
+def luci_frames_at(data: bytes, start: int):
+    """Yield (type, msgid, payload, end) for complete frames from ``start``."""
+    i = start
+    while (i := data.find(b"\xaa\xaa", i)) >= 0 and i + 10 <= len(data):
+        length = struct.unpack_from(">H", data, i + 8)[0]
+        if i + 10 + length > len(data):
+            return
+        kind, msgid = data[i + 2], struct.unpack_from(">H", data, i + 3)[0]
+        yield kind, msgid, data[i + 10 : i + 10 + length], i + 10 + length
+        i += 10 + length
+
+
+def install_region_tracking(board: Board) -> None:
+    """Give the mmio callbacks their absolute base address."""
+    from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+
+    def track(uc, access, address, size, value, user):
+        board._current_region = address & 0xFFFF0000
+
+    board.uc.hook_add(
+        UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, track, begin=0x40000000, end=0x42FFFFFF
+    )
+
+
+def luci_frames(data: bytes):
+    """Yield (type, msgid, payload) for LUCI frames with remote ID 0xAAAA."""
+    i = 0
+    while (i := data.find(b"\xaa\xaa", i)) >= 0 and i + 10 <= len(data):
+        kind, msgid = data[i + 2], struct.unpack_from(">H", data, i + 3)[0]
+        length = struct.unpack_from(">H", data, i + 8)[0]
+        yield kind, msgid, data[i + 10 : i + 10 + length]
+        i += 10 + length
+
+
+def report(board: Board) -> None:
+    console = board.uart[5].decode("latin1")
+    print(f"Emulated {board.ticks} ms")
+    print("--- service console (SERCOM5) ---")
+    print(console[-4000:])
+    print("--- LUCI frames to the LS9 (SERCOM4) ---")
+    for kind, msgid, payload in luci_frames(bytes(board.uart[4])):
+        print(f"type 0x{kind:02X}  id 0x{msgid:04X}  {payload[:40]!r}")
+    for bus in board.buses:
+        print(f"--- I2C {bus.name}: {len(bus.log)} transactions ---")
+        for address, data, read in bus.log[:40]:
+            mode = "R" if read else "W"
+            print(f"0x{address:02X} {mode} {bytes(data[:16]).hex(' ')}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    default = Path(__file__).resolve().parents[1] / "fw/host-images/A100_ATMEL_host.bin"
+    parser.add_argument("--image", type=Path, default=default)
+    parser.add_argument("--ms", type=int, default=3000, help="emulated milliseconds")
+    args = parser.parse_args()
+    try:
+        board = Board(args.image.read_bytes())
+    except (OSError, ValueError, ImportError) as error:
+        parser.error(str(error))
+    try:
+        board.run(args.ms)
+    except RuntimeError as error:
+        print(error)
+    report(board)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,180 @@
+# Replacement A100 controller: requirements
+
+This page collects what an open replacement for the A100's controller
+firmware has to do to work with the stock LS9, the stock DSP programs, the
+stock Kleernet radio and stock partner speakers. Each requirement links to
+the research it rests on. "Must" marks behaviour the stock system depends
+on. "Should" marks behaviour users or the app rely on. Progress is tracked
+in [PROGRESS.md](PROGRESS.md).
+
+Everything here is derived from the Atmel V44 image unless stated. The
+STM32 controller variant follows the same logic at different addresses.
+
+## Scope
+
+- **Replace:** the controller application at flash `0x2800`.
+- **Keep:** the LS9 Linux system (AirPlay 2, Cast, official Spotify
+  Connect), the DSP programs, the radio firmware and the controller's
+  bootloader at `0x0000`–`0x27FF`.
+- **Do not ship** Revox code or data. The DSP programs, parameter images and
+  radio firmware are extracted at install time from the owner's own update
+  file, with hash checks, as the offline tools already do.
+
+## Hardware target
+
+| Item | Requirement | Source |
+|---|---|---|
+| MCU | Must run on the SAM D20-class part (very probably ATSAMD20J18: 256 KB flash, 32 KB RAM, Cortex-M0+) with an external crystal | [MCU family](HARDWARE.md#controller-firmware-image) |
+| Memory map | Must link at `0x2800` with its vector table there. SP `0x20007FF0` in stock | [Boot](A100_BOOT.md#from-reset-to-the-main-loop) |
+| Bootloader | Must leave `0x0000`–`0x27FF` untouched. Its update protocol is not known yet | [Firmware update](HARDWARE.md#controller-firmware-update) |
+| Settings pages | Should keep the stock layout at `0x3E800` (settings) and `0x3F000` (presets), so a return to stock keeps the user's settings | [Settings](A100_SETTINGS.md#storage-map) |
+| Variant check | Must refuse to run on the STM32 board variant | [Boot](A100_BOOT.md) |
+
+## Interfaces
+
+### LS9 link (must)
+
+- SERCOM4 UART on PB12/PB13, 115,200 baud, 8N1, interrupt-driven receive
+  ([link](HARDWARE.md#ls9-to-controller-link)).
+- LUCI framing `AA AA [type] [id u16] 00 00 00 [len u16] [payload]` with
+  zero status and CRC ([what the controller sends](HARDWARE.md#what-the-controller-sends-to-the-ls9)).
+- On `UART_READY` (`0xAAAA`): send host version, device name request,
+  `READ_netif`, version request, MACs and volume, in that order, then wait
+  more than 2 s before audio setup ([handshake](A100_BOOT.md#ls9-handshake-and-audio-startup)).
+- Handle every message ID in the [receive table](HARDWARE.md#what-the-controller-does-with-ls9-messages),
+  in particular `0x40` volume (AirPlay and Cast volume), `0x0A`
+  `IsAllowedRequest` with an immediate `IsAllowed 1`, `0x33` play status and
+  `0x72` reboot request ([source handover](HARDWARE.md#source-handover)).
+- Open the port 50007 tunnel (`Tunnel Start` `50007`) and answer `Tunnel
+  Data` requests with the binary and ASCII protocol in
+  [PROTOCOL.md](PROTOCOL.md#port-50007--control). This keeps the Studioart
+  app and Home Assistant working.
+
+### DSP (must)
+
+- Bit-banged I²C on PA20 (SCL) and PB17 (SDA), 7-bit address `0x38`, 16-bit
+  register addresses ([DSP chip](HARDWARE.md#a100-dsp-chip-and-programs)).
+- Boot: the ADAU1761 register sequence, then program RAM from `0x0800` and
+  parameter RAM from `0x0000`, twice with 100 ms between. Release amplifier
+  mute only afterwards ([action 3](A100_BOOT.md#ls9-handshake-and-audio-startup)).
+- Select DSP20E (stereo), DSP21E (2.1, B100 paired and Bass Boost on) or
+  DSPTE (factory test) and use that program's
+  [parameter map](HARDWARE.md#a100-dsp-chip-and-programs) for volume,
+  loudness, tone, delay, input select, mono and mute.
+- Delay 912 samples for local sources, 0 for radio audio (source 30).
+- Poll parameter word 53 once a second for the Aux-In trigger and switch to
+  Analog IN above 2048 ([Analog IN detection](HARDWARE.md#a100-dsp-chip-and-programs)).
+
+### Panel (must)
+
+- Bit-banged I²C on PA27/PA28: MBR3 touch controller `0x37`, LED driver
+  `0x54` ([pin map](HARDWARE.md#controller-firmware-image)).
+- Map touch sensors to the stock key codes, including swipes for next and
+  previous ([touch keys](HARDWARE.md#controller-firmware-image)).
+
+### Kleernet radio (must for partners)
+
+- Bit-banged I²C with SCL on PB15 and SDA on PA12, 7-bit address `0x40`.
+  Read reports when PA05 goes low. Reset and boot strap on PB08 and PA16.
+- Registers `0xC1` pairing, `0xC2` unpair, `0xCA` role, `0xCD` band and
+  `0xCE` RF power ([radio host interface](D83_RADIO.md#host-interface)).
+- Partner messages on register `0x10` (type 1 B100, type 2 A100), including
+  the mute and unmute messages that carry Loudness, volume and DSP mode
+  ([partner messages](HARDWARE.md#controller-firmware-image),
+  [B100 parser](HARDWARE.md#b100-firmware-v15)).
+- Handle `?` reports `A1`–`A7`, including the `A3` pairing results
+  ([reports](D83_RADIO.md#reports-to-the-a100)).
+- Rebuild partner records from radio traffic after every start. They are not
+  stored in controller flash ([pairing records](A100_SETTINGS.md#pairing-records)).
+
+### Power and board (must)
+
+- Rails and enables: PA01 + PB30 (LS9), PA17 (radio), PA21 (LED driver),
+  PA08 (amplifier), PB07 (speaker enable), PB16 (amplifier mute), PB14
+  (charger), with the stock [output order](A100_BOOT.md#output-order).
+- Battery ADC on PA10, adapter sense PB22 (EXTINT6), wake PA23 (EXTINT7),
+  wired P100 sense PA09 ([pin map](HARDWARE.md#controller-firmware-image)).
+- Standby, deep sleep and shutdown as in [power transitions](A100_BOOT.md#power-transitions)
+  and [shutdown and wake](A100_BOOT.md#shutdown-and-wake).
+- Watchdog serviced in every blocking wait.
+
+### Service console (should)
+
+- SERCOM5 UART on PA24/PA25, 115,200 baud. Keep a read-only status command
+  for diagnostics. Do not expose destructive commands without a guard.
+
+## Behaviour
+
+| Area | Requirement | Source |
+|---|---|---|
+| Start-up | Reset-cause handling, panel check, settings load and repair, then the LS9 phase machine (states 20–23) | [Boot](A100_BOOT.md) |
+| Timers | The 19 stock timer jobs or equivalents: tunnel retry, playback watchdog, standby, battery | [Timers](HARDWARE.md#controller-timers-on-a100-v44) |
+| Volume | Same curve and dB values as stock, so partners and the app agree | [Volume](HARDWARE.md#a100-tone-and-bass-controls) |
+| Bass Boost with B100 | Switch DSP program and B100 crossover code (14 ↔ 70) together | [DSP programs](HARDWARE.md#a100-dsp-chip-and-programs) |
+| Partner sync | Send mute/unmute with Loudness and volume, follow the chief's volume on a secondary | [Partner messages](HARDWARE.md#controller-firmware-image) |
+| Pairing | Start with `C1 01 04`, stop with `C1 00`, unpair with `C2`, set roles with `CA` | [Radio](D83_RADIO.md#what-the-a100-sends) |
+| Settings | Delayed save (dirty flag 1 waits five seconds, 2 saves now), same defaults | [Settings](A100_SETTINGS.md) |
+
+## Safety
+
+- **Do not flash** a speaker until a recovery path is proven on an A100:
+  SWD access to the controller, or a confirmed bootloader update path.
+- Read and keep the bootloader and both flash pages before any write.
+- Mute the amplifier before every DSP reload and release it afterwards.
+- Never disable charging control or battery shutdown thresholds.
+
+## Verification in the emulator
+
+[`tools/a100_emu.py`](../tools/a100_emu.py) runs the stock Atmel V44 image
+on a Cortex-M0+ model (Unicorn) with enough SAM D20 peripherals to boot. It
+is the reference for differential testing: run stock and replacement images
+in the same harness and compare the console, LUCI frames and I²C traffic.
+It never contacts a speaker.
+
+```sh
+python3 -m venv /tmp/a100-emu && /tmp/a100-emu/bin/pip install unicorn
+/tmp/a100-emu/bin/python tools/a100_emu.py --ms 9000
+```
+
+**What it models:** flash with the image at `0x2800`, RAM, the calibration
+row, register files for SYSCTRL, GCLK, PM, NVMCTRL, PORT, SERCOM (D20
+layout), TC and ADC with ready bits, SysTick and NVIC with write-1-to-set
+enables, interrupts injected between execution slices, a decoder and
+register-file devices on the three bit-banged I²C buses, and a minimal LS9
+that answers a few requests and sends `UART_READY` and `netstatus`.
+
+**What a stock boot shows (9 emulated seconds, about 80 s of wall time):**
+
+1. the V44 banner, LED and amplifier-mute set-up, factory defaults loaded
+   from the erased settings page, battery and volume
+2. touch controller initialisation on the panel bus (`TK Drv Init finished!`)
+3. with reset cause "external", the synthesized power key, `LS9 dev Init`
+   and `Open POWER...`
+4. after `UART_READY`, the handshake frames in the documented order:
+   host version `44`, device name, `READ_netif`, version, MACs, volume `20`
+5. the volume and gain-trim parameter writes on the DSP bus, matching the
+   documented map (words 8, 140, 139, 142, 141, 136; 51/52 = 3.0 for
+   Bluetooth; −34.95 dB at volume 20)
+6. `LS9 Reboot OK`, `DSPD para init` and the ADAU1761 boot register writes,
+   byte for byte as documented (`0x40EB` `7F`, `0x4000` `0F`, PLL
+   `00 01 00 00 22 03`, …)
+
+**Found with the emulator:** the SAM D20 identification, the radio bus
+clock and data roles (PB15 SCL, PA12 SDA), and that the stock firmware
+reads the factory calibration row and waits for the external crystal.
+
+**Not modelled yet:** the real LS9's per-frame acknowledgements (the
+dispatcher acts on any frame with a known ID, so the stand-in sends only
+replies), touch input, the radio's responses and reports, ADC channels
+other than a fixed battery reading, the RTC and EIC interrupts, deep sleep,
+and cycle-accurate timing (48,000 instructions per emulated millisecond).
+
+## Open before implementation
+
+1. A proven recovery path (SWD pads or bootloader protocol). This is the
+   critical path.
+2. Board check: chip marking, pin continuity, I²C devices.
+3. The LS9 acknowledgement format, so the replacement and the emulator can
+   tell acknowledgements from requests.
+4. Unidentified radio registers and the radio's timer units
+   ([D83 open items](D83_RADIO.md#what-is-not-established)).

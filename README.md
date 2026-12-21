@@ -283,6 +283,10 @@ the [Wireshark decoder](tools/studioart.lua), see [Speaker research](docs/HARDWA
 The controller's boot and power states, its flash settings and the Kleernet
 radio firmware have their own pages: [A100 boot](docs/A100_BOOT.md),
 [A100 settings](docs/A100_SETTINGS.md) and [D83 radio](docs/D83_RADIO.md).
+Where the open-firmware work stands is summarized in
+[PROGRESS.md](docs/PROGRESS.md). The
+[replacement controller requirements](docs/CONTROLLER_REQUIREMENTS.md)
+collect what a new controller firmware must do.
 
 [`tools/revox_cli.py`](tools/revox_cli.py) is a dependency-free CLI that
 speaks the same protocol, useful for testing a speaker without Home Assistant

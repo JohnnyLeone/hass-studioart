@@ -14,7 +14,7 @@ gives us a way to test an implementation against Home Assistant now.
 | `system/bin/startup.sh`, `sbin/unmute_audio.sh` | Separate LUCI, device and streaming services. The audio script uses ALSA mixer controls and playback. | The scripts do not identify the speaker's DAC or amplifier. |
 | A100 `/proc/mtd` snapshot | 256 MiB whole NAND device (`mv_nand`), 40 MiB rootfs, 125 MiB app, paired boot image partitions and device-specific storage | The whole device overlaps the partitions. Two boot partitions do not prove rollback works. |
 | Controller status, update path and LUCI host messages | Separate Atmel controller is the working model for the port 50007 controls. | Exact MCU, board revision and audio wiring are unconfirmed. |
-| Decompiled controller image (V44) | SAMD21-class peripherals and pins: LS9 link on SERCOM4 (PB12/PB13), service console on SERCOM5 (PA24/PA25), battery ADC on PA10, three bit-banged I²C buses (DSP, Kleernet, panel), MBR3 touch chip and IS31FL3218-class LED driver on the panel bus. See the [pin map](#controller-firmware-image). | Static. Chip markings and the leftover pins need the board. |
+| Decompiled controller image (V44) | SAMD20-class peripherals and pins: LS9 link on SERCOM4 (PB12/PB13), service console on SERCOM5 (PA24/PA25), battery ADC on PA10, three bit-banged I²C buses (DSP, Kleernet, panel), MBR3 touch chip and IS31FL3218-class LED driver on the panel bus. See the [pin map](#controller-firmware-image). | Static. Chip markings and the leftover pins need the board. |
 | Live captures on an A100 V44 pair | Touch panel, swipe gestures, power actions, source handover and a third-party player taking the audio output all confirmed. See [touch keys](#controller-firmware-image) and [source handover](#source-handover). | One speaker pair, one firmware version. |
 | A100 V44 pair with B100 V15/3 | [Gain, phase and Bass Boost](#paired-b100-controls) verified with Studioart, TCP and service USB. Bass Boost selects crossover code 14 or 70. | No acoustic measurement of crossover frequency. |
 | Decompiled `luci_service` UART code | LS9 and controller exchange LUCI frames with remote ID `0xAAAA` and CRC-16/XMODEM. See [the link section](#ls9-to-controller-link). | Physical pins are unmeasured. |
@@ -2193,10 +2193,21 @@ Findings for the Atmel image:
 
 **MCU family.** Besides the vector table and the memory layout, the image
 references the SAM D2x peripheral map: PORT (40 times), NVMCTRL, ADC, RTC,
-WDT, EIC, PM, SYSCTRL, GCLK, **TCC0** and TC5, plus SERCOM4 and SERCOM5
-directly. TCC0 exists on the SAM D21 but not the SAM D20, so the controller
-is very probably an **ATSAMD21x18** (256 KB flash, 32 KB RAM). That remains an
-inference until the marking is read.
+WDT, EIC, PM, SYSCTRL, GCLK, the timer block at `0x42002000` and TC5, plus
+SERCOM4 and SERCOM5 directly. Two details identify a **SAM D20**, not a D21:
+
+- the vector table has handlers at IRQ11 and IRQ12. On the D20 those are
+  SERCOM4 and SERCOM5, the LS9 link and the service console. On the D21
+  they would be SERCOM2 and SERCOM3, which the firmware does not use
+- the UART code uses the D20 SERCOM register layout: BAUD at `0x0A`,
+  INTFLAG at `0x0E`, STATUS at `0x10` and DATA at `0x18`. The
+  [emulator](CONTROLLER_REQUIREMENTS.md#verification-in-the-emulator) only
+  prints the service console with that layout
+
+On the D20, `0x42002000` is TC0, not the D21's TCC0. With 256 KB flash and
+32 KB RAM that makes it very probably an **ATSAMD20J18**. The clock setup
+also waits for an external crystal (`XOSCRDY`). An earlier version of this
+section concluded SAMD21. The marking still has to be read.
 
 **DSP control interface.** `FUN_0003ae10` writes DSP parameters through
 `FUN_0003779c`, a **bit-banged I²C** master:
@@ -2242,7 +2253,7 @@ them.
 | Pin | Role | Evidence |
 |---|---|---|
 | PA20 / PB17 | DSP I²C SCL / SDA, bit-banged, open drain via the direction register | `FUN_0003779c` start, stop and ACK helpers |
-| PA12 / PB15 | Second bit-banged I²C bus to the Kleernet radio module (7-bit `0x40`) | `IIC write -> …` error logs, `FUN_0003d410` |
+| PB15 / PA12 | Second bit-banged I²C bus to the Kleernet radio module (7-bit `0x40`): **PB15 is SCL, PA12 is SDA** | `IIC write -> …` error logs, `FUN_0003d410`. Clock and data roles from the pin toggle counts in the emulator |
 | PA27 / PA28 | Panel I²C bus, bit-banged: SCL / SDA shared by the touch controller (7-bit `0x37`) and the LED driver (`0x54`) | Pin and address table copied to RAM `0x20003A2C` from `0x281C8` (`1B 00 1B 00 1C 00 1C 00 6E A8`); helpers `0x388EC`, `0x351F4`, `0x38424`, `0x3993C` |
 | PB08, PA16 | Radio module reset and boot-mode strap | Toggled by `D83 normal` / `download` / `reset` and after role changes |
 | PB07 | Labelled speaker enable (`EN_SPEAK`). Also pulsed low for 200 ms during LS9 initialization. Electrical role unconfirmed | `test en_speaker`, `0x3A790` → `0x3DCA0` → `0x3D0B4` |
