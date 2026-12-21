@@ -182,13 +182,38 @@ def read_image(image: bytes):
     return words, raw, struct.unpack_from("<101f", image, 0xABB0)
 
 
-def report(image: bytes, trace: bool, dynamics: bool = False) -> None:
+def service_table(image: bytes):
+    """Follow the dispatch and HELP literals in a verified V15 image."""
+    base = 0x08004000
+    dispatch = struct.unpack_from("<I", image, 0x08005540 - base)[0]
+    help_table = struct.unpack_from("<I", image, 0x080073B8 - base)[0]
+    if dispatch != help_table:
+        raise ValueError("Dispatcher and HELP tables differ")
+    offset = dispatch - base
+    entries = []
+    while True:
+        name, _, handler = struct.unpack_from("<III", image, offset)
+        if not handler:
+            return entries
+        command = image[name - base : image.index(b"\0", name - base)].decode("ascii")
+        entries.append((command, handler & ~1))
+        offset += 12
+
+
+def report(
+    image: bytes, trace: bool, dynamics: bool = False, service: bool = False
+) -> None:
     words, raw, volumes = read_image(image)
-    params = [fixed(v) for v in raw]
+    if service:
+        entries = service_table(image)
+        print(f"V15 dispatcher and HELP share {len(entries)} commands")
+        for command, handler in entries:
+            print(f"0x{handler:08X}  {command}")
     if dynamics:
         dynamics_report(words, raw)
-        if not trace:
-            return
+    if (service or dynamics) and not trace:
+        return
+    params = [fixed(v) for v in raw]
     print("PC   Param  Signal      Pole Hz  Pole Q   dB at pole (boot coefficients)")
     for pc, start, src, dst in biquads(words):
         hz, q, db = section(params[start : start + 5])
@@ -227,6 +252,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument(
+        "--service", action="store_true", help="list V15 shell handlers offline"
+    )
+    parser.add_argument(
         "--dynamics", action="store_true", help="show peak curves and timing"
     )
     parser.add_argument(
@@ -234,6 +262,6 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     try:
-        report(args.image.read_bytes(), args.trace, args.dynamics)
+        report(args.image.read_bytes(), args.trace, args.dynamics, args.service)
     except (OSError, ValueError) as error:
         parser.error(str(error))

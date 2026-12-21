@@ -191,6 +191,51 @@ def test_pcm_schedule_and_tail(sim, tmp_path, monkeypatch):
         sim.main()  # Exclusive creation protects existing results.
 
 
+def test_reference_compares_both_ports_exactly(sim, tmp_path, monkeypatch, capsys):
+    reference = tmp_path / "reference.wav"
+    model = sim.B100(b"")
+    words = [model.sample(x).pcm for x in sim.stimulus("burst", 33, -1, 4800)]
+    argv = [
+        "sim",
+        "--image",
+        __file__,
+        "--seconds",
+        "0.1",
+        "--reference",
+        str(reference),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    def write(frames, width=3):
+        with wave.open(str(reference), "wb") as stream:
+            stream.setparams((2, width, sim.FS, 0, "NONE", ""))
+            stream.writeframes(
+                b"".join(
+                    v.to_bytes(width, "little", signed=True)
+                    for pair in frames
+                    for v in pair
+                )
+            )
+
+    write(words)
+    sim.main()
+    assert capsys.readouterr().out.count("matched 4800/4800") == 2
+    words[4096] = (words[4096][0], words[4096][1] + 1)
+    write(words)
+    with pytest.raises(SystemExit) as exc:
+        sim.main()
+    assert exc.value.code == 1
+    result = capsys.readouterr().out
+    assert "Port 1 matched 4800/4800" in result
+    assert "Port 2 matched 4799/4800" in result
+    assert "First mismatch at sample 4096, maximum error 1 LSB" in result
+    for data, width in [(words[:-1], 3), (words, 4)]:
+        write(data, width)
+        with pytest.raises(SystemExit) as exc:
+            sim.main()
+        assert exc.value.code == 2
+
+
 def test_invalid_controls(sim, tmp_path):
     for invalid in (
         {"volume": False},

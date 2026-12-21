@@ -2,6 +2,12 @@
 
 import math
 import struct
+from typing import NamedTuple
+
+if __package__:
+    from .sigma_rom import ROM
+else:
+    from sigma_rom import ROM
 
 ONE = 1 << 23
 LIMIT = 16 * ONE
@@ -15,6 +21,18 @@ def pcm(word):
 
 def q(value):
     return round(value * ONE)
+
+
+class Capture(NamedTuple):
+    """Predicted signed 5.19 node values, independent of any capture timing."""
+
+    control_q19: int
+    root_q19: int
+    weight_q19: int
+    wide_level_q19: int
+    band_level_q19: int
+    mixer_q19: int
+    output_q19: int
 
 
 def f32(value):
@@ -90,7 +108,7 @@ class Loudness:
         self.contour = contour
         self.ram = [0] * 0xBF
         self.ram[0xB7] = math.isqrt(initial * ONE)
-        self.control = Slew(initial, ONE >> 12)  # PC 353-361, inferred ROM 114
+        self.control = Slew(initial, ROM[words[358].operand])
         self.weight = 0
 
     def step(self, x, target):
@@ -121,10 +139,8 @@ class Loudness:
             value = ONE if addr == 0x1FFE else d[addr]
             if operand == 0x7FF:
                 factor = latch
-            elif operand == 0x108:
-                factor = ONE
-            elif operand == 0x10D:
-                factor = ONE >> 5
+            elif operand in ROM:
+                factor = ROM[operand]
             elif 0x200 <= operand < 0x600:
                 factor = self.p[operand - 0x200]
             else:
@@ -146,45 +162,68 @@ class Loudness:
         return d[0xBE]
 
 
-def log_level(x):
-    """Idealized log of x²/4, one octave of power per table interval."""
+LOG_MODELS = ("ideal", "q46", "q32", "frac14", "linear")
+
+
+def log_level(x, model="ideal"):
+    """Candidate 8201 result in 5.23 before hold, decay or interpolation."""
+    # x is raw 5.23, so x²/4 has 48 fractional bits. Test truncation
+    # *after* scaling, independently of the precision of the log result.
     power = x * x
+    if model == "q46":
+        power &= ~3
+    elif model == "q32":
+        power &= ~0xFFFF
+    elif model not in LOG_MODELS:
+        raise ValueError(f"Unknown log model {model}")
     exponent = power.bit_length() - 1
     if exponent < 16:
         return 0
     if exponent >= 48:
         return ONE
-    # log2(power) - 16 in Q18. Extract successive fractional bits by
-    # squaring a normalized mantissa. The DSP log approximation is unknown.
-    mantissa = power << (63 - exponent)
     level = exponent - 16
-    for _ in range(18):
+    if model == "linear":
+        # Approximate log2(m) by m - 1 for 1 <= m < 2.
+        return (level << 18) + (((power - (1 << exponent)) << 18) >> exponent)
+    # 32 intervals leave 18 fraction bits per row. Extract them by
+    # squaring a normalized mantissa. Shorter results are zero-padded.
+    mantissa = power << (63 - exponent)
+    bits = 14 if model == "frac14" else 18
+    for _ in range(bits):
         mantissa = (mantissa * mantissa) >> 63
         bit = mantissa >> 64
         mantissa >>= bit
         level = (level << 1) | bit
-    return level
+    return level << (18 - bits)
 
 
 class Peak:
     """PC 451-494 or 505-548. Envelope and counter remain integer words."""
 
-    def __init__(self, alu, words, params, pc, strict=False):
+    def __init__(self, alu, words, params, pc, strict=False, log_model="ideal"):
         self.alu = alu
         base = words[pc + 34].operand - 0x200
-        self.table = params[base : base + 33]
+        self.intervals = ROM[words[pc + 26].operand]
+        self.table = params[base : base + self.intervals + 1]
+        self.log_addr = words[pc + 11].data  # F601, three slots after 8201
         self.timing = words[pc + 12 : pc + 26]
         self.params = params
         self.data = [0] * 256
         self.start = self.timing[2].data
         self.strict = strict
-        self.level = self.remaining = 0
+        self.log_model = log_model
+        self.measured = self.level = self.remaining = self.fraction = 0
         self.gain = self.table[0]
 
     def step(self, x):
         # PC 463-476. Only operations ending in 9 set comparison flags.
         d, start = self.data, self.start
-        d[start], d[start + 2], d[start + 7] = self.level, self.remaining, log_level(x)
+        self.measured = log_level(x, self.log_model)
+        d[start], d[start + 2], d[self.log_addr] = (
+            self.level,
+            self.remaining,
+            self.measured,
+        )
         a = flag = 0
         for addr, operand, op in self.timing:
             if op == 0x2009:
@@ -210,15 +249,15 @@ class Peak:
             elif op != 1:
                 raise ValueError(f"Unknown detector operation {op:#x}")
         self.level, self.remaining = d[start + 1], d[start + 3]
-        i, fraction = divmod(self.level << 5, ONE)
+        i, self.fraction = divmod(self.level * self.intervals, ONE)
         lo = self.table[i]
-        hi = self.table[min(32, i + 1)]
-        self.gain = self.alu.store(lo * ONE + (hi - lo) * fraction)
+        hi = self.table[min(self.intervals, i + 1)]
+        self.gain = self.alu.store(lo * ONE + (hi - lo) * self.fraction)
         return self.alu.store(x * self.gain)
 
     @property
     def db(self):
-        return (32 * self.level / ONE - 30) * DB_STEP
+        return (self.intervals * self.level / ONE - 30) * DB_STEP
 
 
 class Path:
@@ -251,7 +290,16 @@ class Path:
 class Fixed:
     """Integer backend for the simulator. The parent owns control and phase updates."""
 
-    def __init__(self, model, words, *, strict=False, wrap=False, nearest=False):
+    def __init__(
+        self,
+        model,
+        words,
+        *,
+        strict=False,
+        wrap=False,
+        nearest=False,
+        log_model="ideal",
+    ):
         self.model = model
         self.alu = alu = Arithmetic(wrap, nearest)
         self.p = p = list(map(q, model.p))
@@ -261,8 +309,8 @@ class Fixed:
         self.main = Slew(self.main_target, p[0x58])
         self.aux = Slew(self.aux_target, p[0x45])
         self.loud = Loudness(alu, words, p, self.control, model.loudness.contour)
-        self.wide = Peak(alu, words, p, 451, strict)
-        self.band = Peak(alu, words, p, 505, strict)
+        self.wide = Peak(alu, words, p, 451, strict, log_model)
+        self.band = Peak(alu, words, p, 505, strict, log_model)
         self.resonator = Section(alu, model.band_filter)
 
     def configure(self):
@@ -273,6 +321,19 @@ class Fixed:
         self.aux_target = level_word(aux) if s.aux_volume else 0
         self.trim = level_word(s.gain_db, 0.17)
         self.p[0x54], self.p[0x55] = (0, ONE) if s.loudness else (ONE, 0)
+
+    def capture(self, frame):
+        """Project the current sample onto the ADAU1701 data capture format."""
+        # A signed arithmetic shift also discards the low bits for negative words.
+        return Capture(
+            self.loud.ram[0xA4] >> 4,
+            self.loud.ram[0xB7] >> 4,
+            self.loud.weight >> 4,
+            self.wide.level >> 4,
+            self.band.level >> 4,
+            q(frame.mixer) >> 4,
+            q(frame.output) >> 4,
+        )
 
     def step(self, wireless, aux):
         s, p, store = self.model.settings, self.p, self.alu.store
