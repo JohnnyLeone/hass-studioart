@@ -1,6 +1,8 @@
 """Trace A100 V44 startup and power calls in the two private host images."""
 
+import argparse
 import struct
+from pathlib import Path
 
 if __package__:
     from .a100_timers import BASE, HOST, ST_BASE, compare
@@ -104,11 +106,12 @@ def trace(atmel, stm32):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--atmel", type=Path, default=HOST / "A100_ATMEL_host.bin")
+    parser.add_argument("--stm32", type=Path, default=HOST / "A100_ST32_host.bin")
+    args = parser.parse_args()
     try:
-        builds = trace(
-            (HOST / "A100_ATMEL_host.bin").read_bytes(),
-            (HOST / "A100_ST32_host.bin").read_bytes(),
-        )
+        builds = trace(args.atmel.read_bytes(), args.stm32.read_bytes())
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error
     for name, result in builds.items():

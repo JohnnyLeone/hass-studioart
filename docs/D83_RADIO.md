@@ -16,7 +16,8 @@ python3 tools/d83_image.py fw/host-images/A100_ATMEL_host.bin
 ```
 
 The [offline tool](../tools/d83_image.py) checks the host image hash, splits
-the update and lists each log string with the code that loads its address.
+the update, lists each log string with the code that loads its address and
+decodes both command switches into the register table below.
 
 ## Layout
 
@@ -119,7 +120,8 @@ The A100 sees them as the [`?` status reports](HARDWARE.md#controller-firmware-i
 |---|---|---|---|
 | `? A2` | `03` … | MU `0x3F59` | Status, length 3 |
 | `? A3` | `02`, position | MU `0x3F1A`, CU `0x44DE` | Pairing succeeded |
-| `? A3` | `01`, position | MU `0x3A43` | Pairing failed (`Pair NG`) |
+| `? A3` | `01`, position | MU `0x3A43`, `0x3CC9` | Pairing failed (`Pair NG`) or stopped by `C1 00` |
+| `? A3` | `03`, position | MU `0x3CD4` | Pairing started by `C1` with non-zero data |
 | `? A4` | `02`, position | MU `0x3A77` | Link up, after an `11 12` message in the host buffer |
 
 The controller's `0xA3` handler logs `D83_pairing...Position:%d`,
@@ -131,27 +133,92 @@ The radio is an I²C slave at 7-bit address `0x40`. Its interrupt routine at
 MU `0x46F8` reads the slave data register at XDATA `0xFF13`:
 
 - a byte whose low six bits are `0x20` or higher selects a register for the
-  next read (kept at XDATA `0x1012`). `0x3E` is handled specially at `0x472B`
-- any other byte goes into a 35-byte receive buffer (XDATA `0x100F`, index
-  `0x1010`)
+  next read (kept at XDATA `0x1012`). Reads go through the switch at
+  `0x3B4F`, and `0x3E` is handled specially at `0x472B`
+- every other byte is appended to the current message in a ring of 31
+  slots of 36 bytes at XDATA `0x0757` (write index `0x100F`, read index
+  `0x1014`). The main loop (`0x4828`) copies one message out and passes
+  it to `0x48A6`
 
-The application parser at `0x3A4F` reads the message buffer at XDATA
-`0x0680`. `11 12` and `11 13` are handled locally. Other messages are
-copied (31 bytes) towards the radio transmitter. `0x78D3` checks for an
-`0F 4D` message.
+`0x48A6` sorts messages by their first byte, which is the register number
+the controller writes:
 
-**Open:** how the controller's register writes (`0xC1` pairing, `0xCA` role,
-`0xCD` band, `0xCE` RF power) reach these handlers. None of those values
-appears as an immediate in either image, so the SDK probably remaps them
-before the application sees them. The `0x10` partner messages are the
-copied ones.
+- **bit 7 clear**, for example the controller's `0x10` partner messages:
+  copied to the transmit staging area at XDATA `0x0580` and sent to the
+  partner radio
+- **`0xD6`–`0xDD`**: a direct switch at `0x49AD`
+- **any other `0xC0`–`0xFF` byte**: the command switch at MU `0x3C33`,
+  CU `0x4080`
+
+The command switches test the low six bits through chained `DEC A` and
+`ADD A, #−n` steps. That is why none of the register numbers appears as an
+immediate. The same switch also handles the radio-to-radio pairing
+messages.
+
+| Byte | MU | CU | Meaning |
+|---|---|---|---|
+| `0xC1` | `0x3CB8` | `0x40D0` | Data ≠ 0: Pair Start, report `? A3 03`. Data 0: stop, report `? A3 01`. The CU keeps the first data byte at XDATA `0x073F` |
+| `0xC2` | `0x3CDC` | `0x40FF` | Reset the link identifier to its default (`coco set to default`): unpair |
+| `0xC3` | `0x3D36` | — | Not identified |
+| `0xC5` | `0x3D4A` | `0x414C` | Not identified |
+| `0xC7` | — | `0x4152` | Not identified |
+| `0xC8` | `0x3D50` | `0x4197` | Speaker type (`speaker type set to`), type nibble of the shared record |
+| `0xCA` | `0x3D74` | `0x41B9` | Role: data 0 → CU (shared record byte 1 = `0xAB`), otherwise MU (`0x12`). The following `0x1E` is stored as record byte 2 |
+| `0xCB` | `0x3E07` | — | Stores a byte at XDATA `0x0740` |
+| `0xCC` | `0x3CF4` | `0x4118` | `coco force to default` |
+| `0xCD` | — | `0x424A` | Frequency band, CU only (`2.4G + 5.2G + 5.8G is set` and so on) |
+| `0xCE` | `0x3E19` | `0x4428` | RF power (`got RF power set cmd`) |
+| `0xCF`–`0xD1` | `0x3E20`, `0x3E2A` | `0x446B`, `0x4477` | Not identified |
+| `0xD3` | `0x3E3E` | — | `UNIQUE_KEY` from the CU |
+| `0xD4` | — | `0x448C` | ACK from the MU (`CU rev CMD_MSG_TYPE_KEY_ACK`) |
+| `0xD5` | `0x3EE7` | — | `PAIR_FINISH` from the CU |
+
+So the A100's documented registers line up: `0xC1` pairing, `0xC2` unpair,
+`0xCA` role, `0xCD` band and `0xCE` RF power. The radio-to-radio messages
+`10 D3`, `10 D4` and `10 D5` reach the same switch with the type byte first.
+
+## What the A100 sends
+
+| Controller routine | Write | Effect |
+|---|---|---|
+| `0x3947C` | `C1 01 04` | Start pairing. Logs `WLS drv start pairing...`, sets the pairing state (offset 9 of its status block) to 2 |
+| `0x3CDC4` | `C1 00` | Stop pairing, state 0 |
+| `0x38AC4` | `C2` (one byte) | Reset the radio's link identifier. Used on the `remove link` path |
+| `0x39810` | `CA 01 1E` | Make the radio an MU. Then waits 800 ms and calls `0x39414` |
+| `0x39874` | `CA 00 1E` | Make the radio a CU. Then waits 800 ms and calls `0x39414` |
+
+The pairing toggle at `0x39D08` uses the controller's pairing state and a
+role byte (`0x3D6A0` tests it for 1). In the idle state it either sets the
+MU role, starts pairing, or removes an existing link. In the other states it
+cancels. `0x3A43C` is a second entry with a force argument. Callers include
+the binary handler (`0x22CDE`) and `0x2ED08`. The exact role byte meaning
+and which user action reaches each caller were not traced.
+
+**Positions.** The CU's `UNIQUE_KEY` message is `10 D3`, three key bytes,
+then XDATA `0x073F`, the first data byte of `0xC1`. The MU stores that byte
+as its position (`pair sucess with position=`). Because the A100 always
+starts pairing with `C1 01 04`, a partner paired by an A100 gets position 1.
+The MU accepts positions 1–8 from storage, which leaves room for larger
+systems such as the WA400/WA200 this firmware was written for. The second
+byte, 4, is not used by this path.
+
+**Timers.** The periodic routine around MU `0x3963` decrements the ACK
+resend counter (XDATA `0x06F4`) on every call. A prescaler at XDATA
+`0x06E1` divides by 100 before the pairing window (XDATA `0x06DB`)
+counts down. The same routine reloads blink counters with 12, 25, 50 and
+500 or 5 ticks. The CU's wait at `0x3781` counts 675 cycles of a hardware
+counter at XDATA `0xFF61/0xFF62` per unit and is called with 500 after the
+ACK. The counter's clock is not known, so these counts cannot be turned
+into milliseconds yet. With a 1 ms base tick the pairing window would be
+12 s and the ACK would repeat every 150 ms. That is an assumption.
 
 ## What is not established
 
-- Tick length of the pairing timers and the meaning of the 120/150 values
-  in milliseconds.
-- How positions are assigned on the CU side (`new currentchannel` appears
-  only in the CU).
-- The `0xC1`–`0xCE` register decode, the bootloader protocol and the
-  encryption key path (`Set Encry Key, MODE need to set`).
+- The base tick and the hardware counter clock, so the timer values in
+  milliseconds.
+- Registers `0xC3`, `0xC5`, `0xC7`, `0xCB`, `0xCF`–`0xD1` and `0xD6`–`0xDD`, the
+  bootloader protocol and the encryption key path
+  (`Set Encry Key, MODE need to set`).
+- Which A100 user actions reach the pairing toggle, and the role byte it
+  tests.
 - Behaviour on a real radio. Nothing here was exercised on hardware.

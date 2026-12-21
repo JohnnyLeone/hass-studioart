@@ -57,6 +57,42 @@ def loads(image: bytes, address: int, window: int = 12) -> list[int]:
     return found
 
 
+def command_switch(image: bytes, start: int) -> dict[int, int]:
+    """Decode a chained DEC A / ADD A,#-n switch into {low six bits: target}.
+
+    ``start`` is the code address of the first test after ``ANL A, #0x3F``.
+    Each test is ``DEC A`` (one step) or ``ADD A, #n`` (256 - n steps),
+    followed by ``JZ rel`` or ``JNZ +3; LJMP target``. The chain ends at
+    the first instruction that is neither.
+    """
+    cases, value, pc = {}, 0, start
+    while True:
+        i = pc - LOAD
+        if image[i] == 0x14:
+            value, i = value + 1, i + 1
+        elif image[i] == 0x24:
+            value, i = value + 256 - image[i + 1], i + 2
+        else:
+            return cases
+        if image[i] == 0x60:
+            rel = image[i + 1] - 256 if image[i + 1] > 127 else image[i + 1]
+            cases[value & 0x3F] = LOAD + i + 2 + rel
+            pc = LOAD + i + 2
+        elif image[i : i + 3] == b"\x70\x03\x02":
+            cases[value & 0x3F] = image[i + 3] << 8 | image[i + 4]
+            pc = LOAD + i + 5
+        else:
+            return cases
+
+
+def command_switches(image: bytes):
+    """Yield (address, cases) for each MOVX A,@DPTR; ANL A,#0x3F switch."""
+    for match in re.finditer(rb"\xe0\x54\x3f(?=[\x14\x24])", image):
+        cases = command_switch(image, LOAD + match.end())
+        if len(cases) >= 4:
+            yield LOAD + match.start(), cases
+
+
 def report(host: bytes) -> None:
     parts = split(host)
     print(
@@ -74,6 +110,10 @@ def report(host: bytes) -> None:
             if refs and not re.search(r"[0-9A-F]{6,}", text):
                 where = ", ".join(f"0x{r:04X}" for r in refs[:4])
                 print(f"  0x{address:04X}  {text[:44]:44}  {where}")
+        for address, cases in command_switches(image):
+            print(f"  Command switch at 0x{address:04X} (register byte -> handler)")
+            for low, target in sorted(cases.items()):
+                print(f"    0x{0xC0 | low:02X}  0x{target:04X}")
 
 
 if __name__ == "__main__":
