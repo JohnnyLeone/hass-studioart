@@ -264,6 +264,10 @@ operations (`0x2000`, `0x2200`, `0x3400`, `0x2200` ×4, `0xE200`,
 python3 tools/a100_dsp.py fw/host-images/A100_ATMEL_host.bin
 ```
 
+It lists the filter sections and every detector table, which it locates
+from the program code (decay operand and indexed reads), and prints the
+model responses below.
+
 **Main EQ.** Each program runs one series chain per channel, left and
 right interleaved: PC 233–440 in `DSP20E` (12 sections, D80C → … → D896
 and D80F → … → D89C) and PC 233–422 in `DSP21E` (11 sections).
@@ -291,9 +295,27 @@ unchanged.
 | `DSP20E` | 94 Hz band-pass, Q ≈ 1.8 (P292, P297) | +15 dB | ≈ −27 dB | band output held near −12 dB | 30 ms, ≈121 dB/s |
 | `DSP21E` | 136 Hz band-pass into a 180 Hz low-pass (P189/P194, P199/P204) | +12 dB | ≈ −21 dB | band output held near −9 dB | 30 ms, ≈121 dB/s |
 
-A further table (P155–P187 in `DSP20E`, P150–P182 in `DSP21E`) gives +10 dB
-below about −40 dB and falls steeply above. Its input and role were not
-traced.
+**Broadband limiter.** Between volume and the bass bands, both programs run
+one stereo-linked limiter: PC 592–661 in `DSP20E`, around PC 609 in
+`DSP21E`. Its detector reads both channels after the volume stage (D8BD
+and D8BE in `DSP20E`). The resulting gain multiplies both channels, so the
+stereo image does not shift. The table is longer than the band tables: 45
+entries (P143–P187 and P138–P182), followed by hold and decay. The decay
+operand sits 46 words after the table start, against 34 for the bands.
+The gain falls exactly 3 dB per entry above the knee, which confirms the
+3 dB grid from −90 dB.
+
+| Detector level | Gain | Output |
+|---|---|---|
+| −90 to −18 dB | +9.9 to +10.0 dB | input + 10 dB |
+| −15 dB | +8.6 dB | −6.4 dB |
+| −12 dB to +24 dB | 3 dB less per step | **held at −6.4 dB** |
+
+So it is a brickwall limiter with 10 dB of make-up gain: 29 ms hold,
+≈119 dB/s decay, the same in both programs. The last six entries cover
++27 to +42 dB, which the DSP's 5.23 format (maximum about +24 dB) cannot
+reach. Their different values have no effect. Levels are relative to the
+detector's digital full scale, not to a listening level.
 
 **Resulting responses (model).** The decoder combines the main chain with
 the band stages at a settled detector level. "Quiet" uses each table's
@@ -313,7 +335,7 @@ everything below about 80 Hz to the B100 (123 Hz low-pass with Bass
 Boost) and keeps one dynamic band around 136 Hz.
 
 These figures assume settled detectors, a band level equal to the table
-input and the inferred mix. They leave out the broadband table and the
+input and the inferred mix. They leave out the broadband limiter and the
 loudness contour. Timing, the detector's exact input and the acoustic
 result were not verified.
 

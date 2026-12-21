@@ -39,3 +39,25 @@ def test_single_precision_sections_chain_by_data_index():
 def test_rejects_other_images():
     with pytest.raises(ValueError, match="A100 V44"):
         dsp["report"](bytes(243028))
+
+
+def test_tables_are_located_from_detector_code():
+    word = dsp["_B100"]["Word"]
+    # A 45-entry table at P10, hold at P55 and decay at P56, as in DSP20E.
+    words = [
+        word(0x1FFD, 56, 0x2267),
+        word(0, 11, 0xA100),
+        word(0, 10, 0xA100),
+    ]
+    params = [0.0] * 60
+    params[10:55] = [10 ** (0.5 - 0.15 * max(0, i - 24)) for i in range(45)]
+    raw = [0] * 60
+    raw[55] = 1392
+    params[56] = 26 / 2**23
+    ((pc, start, gains, hold, decay),) = dsp["tables"](words, raw, params)
+    assert (pc, start, len(gains), hold) == (0, 10, 45, 1392)
+    assert round(decay, 1) == 14.3
+    gain = dsp["table_gain_db"]
+    assert round(gain(gains, -60), 6) == 10
+    assert round(gain(gains, 0), 6) == -8  # six 3 dB steps past entry 24
+    assert gain(gains, 99) == gain(gains, 42)  # clamps to the last entry
