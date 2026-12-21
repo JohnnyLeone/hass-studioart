@@ -16,7 +16,6 @@ _B100 = runpy.run_path(str(Path(__file__).with_name("b100_dsp.py")))
 decode, fixed, response, section = (
     _B100[name] for name in ("decode", "fixed", "response", "section")
 )
-Peak = _B100["Peak"]
 
 V44 = "21ed2460b3a6e0258c3a24fc7980bb83f867990a52a4449470bb93ee1aa51803"
 BASE = 0x2800  # load address of the application image
@@ -56,13 +55,32 @@ def biquads(words, count: int):
         yield pc, p, block[4].data, block[7].data
 
 
-def tables(raw, params):
-    """Find 33-entry gain tables followed by hold and decay words."""
-    for start in range(len(raw) - 35):
-        hold, decay = raw[start + 33], params[start + 34]
-        gains = params[start : start + 33]
-        if 1000 < hold < 2000 and 0 < decay < 1e-4 and all(0 < g < 20 for g in gains):
-            yield start, Peak(tuple(gains), hold, decay * 96 * 48_000)
+def table_gain_db(gains, level: float) -> float:
+    """Interpolate linear gain on the 3 dB grid from -90 dB, any table length."""
+    position = min(len(gains) - 1.0, max(0.0, (level + 90) / 3))
+    i = min(len(gains) - 2, int(position))
+    a, b = gains[i : i + 2]
+    return 20 * math.log10(a + (position - i) * (b - a))
+
+
+def tables(words, raw, params):
+    """Locate gain tables from the program: decay operand and indexed reads.
+
+    Each detector block reads its decay word with operation 0x2267 and then
+    indexes the table with 0xA100 at the table start and start + 1. The table
+    ends just before the hold word, which precedes the decay word.
+    """
+    starts = sorted({w.operand for w in words if w.operation == 0xA100})
+    for pc, word in enumerate(words):
+        if word.operation != 0x2267:
+            continue
+        pairs = [s for s in starts if s + 1 in starts and s + 1 < word.operand - 1]
+        if not pairs:
+            continue
+        start = max(pairs)
+        gains = tuple(params[start : word.operand - 1])
+        hold = raw[word.operand - 1]
+        yield pc, start, gains, hold, params[word.operand] * 96 * 48_000
 
 
 def level_response(name, params, raw, frequency: float, detector_db: float | None):
@@ -80,8 +98,7 @@ def level_response(name, params, raw, frequency: float, detector_db: float | Non
         band = weight
         for p in filters:
             band *= response(params[p : p + 5], frequency)
-        peak = Peak(tuple(params[start : start + 33]), raw[start + 33], 1)
-        gain = 10 ** (peak.gain_db(detector_db) / 20)
+        gain = 10 ** (table_gain_db(params[start : start + 33], detector_db) / 20)
         h *= 1 + (gain - 1) * band
     return h
 
@@ -98,14 +115,15 @@ def report(image: bytes) -> None:
             hz, q, db = section(params[p : p + 5])
             signal = f"D{src:03X} -> D{dst:03X}"
             print(f"  {pc:4}  P{p:<4} {signal}  {hz:8.1f}  {q:6.2f}  {db:+6.2f}")
-        print("  Gain tables (dB at detector level)")
-        for start, peak in tables(raw, params):
+        print("  Detector tables: gain in dB at detector level (3 dB grid from -90)")
+        for pc, start, gains, hold, decay in tables(words, raw, params):
+            levels = (-60, -36, -24, -18, -12, 0, 12, 24)
             curve = " ".join(
-                f"{lv:+d}:{peak.gain_db(lv):+.1f}" for lv in (-60, -36, -24, -12, 0)
+                f"{lv:+d}:{table_gain_db(gains, lv):+.1f}" for lv in levels
             )
             print(
-                f"  P{start}-{start + 32}  hold {peak.hold_samples / 48:.1f} ms  "
-                f"decay {peak.decay_db_s:.1f} dB/s  {curve}"
+                f"  PC {pc}  P{start}-{start + len(gains) - 1} ({len(gains)} entries)  "
+                f"hold {hold / 48:.1f} ms  decay {decay:.1f} dB/s  {curve}"
             )
         print("  Response relative to 1 kHz (settled detectors, model)")
         print("  Hz     " + " ".join(f"{f:>6}" for f in freqs))
