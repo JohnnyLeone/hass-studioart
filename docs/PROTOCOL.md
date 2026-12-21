@@ -36,7 +36,7 @@ UTF-8 JSON object.
 |---|---|---|---|---|---|
 | 2 | — | — | `0x03` | **Select source** ✓ | Select `19` for Bluetooth or `25` for Analog IN. Display-only IDs are `1` for AirPlay, `4` for Spotify Connect and `31` for a URL stream started with `cmd url`. Group 3 `0x03` reads multi-room state. |
 | 2 | `0x28`* | `0x29` | `0x2A` | **Volume** ✓ | 0-100; `0x29` is pushed on every change, and the speaker echoes a console frame (`group 0x00FF`, cmd `0xFF`) with `{"cmd":"set volume:NN OK"}` |
-| 2 | `0x30` | `0x31` | — | Preset list(?) | returned `[]` (all presets empty on the test device) |
+| 2 | `0x30` | `0x31` | — | Preset list | V44 combines [five slots](A100_SETTINGS.md#preset-storage) into a JSON array. Returned `[]` with all presets empty |
 | 2 | `0x34` | `0x35` | `0x36` | **Loudness** ✓ | `0/1` — verified on a live speaker |
 | 2 | `0x37` | `0x38` | — | **Device status** | JSON: `SSID, MAC, RSSI, IP, SN, LS9, Kleernet, Controler, Name, Battery, STBY, volume, Brightness, UpdateMode, UpdateState, mcuType, AutoPowerOn, PowerOnSrc, netstate`. `RSSI` is a quality code, higher = worse: `1` = Very good (−44 dBm or better), `2` = Good (−45 to −64), `3` = Bad (−65 to −79), `4` = Very bad (−80 or worse). Codes 2–4 seen on devices; thresholds from the [controller firmware](HARDWARE.md#what-the-controller-does-with-ls9-messages) |
 | 2 | — | — | `0x33` | **Wake controller** | Empty payload seen on app connect, no reply. V44 firmware calls the wake routine. LUCI event `0x33` separately reports play state. |
@@ -48,7 +48,7 @@ UTF-8 JSON object.
 | 2 | `0x47` | `0x48` | `0x49`* | **Multi-room mode** | V44 read returned one byte `0`. The firmware logs it as `Mutiroom_Mode` and stores it in flash. |
 | 2 | `0x59`* | `0x5A` | `0x5B` | **Auto power on** | ack is JSON `{"AutoPowerOn":n}`; state also in device status |
 | 2 | `0x60`* | `0x61` | `0x62` | **Switch L/R channel** | `0/1`; state also in multi-room `LRreverse` |
-| 2 | `0x4B`* | `0x4E` | `0x4D` | **Power action** ✓ | value `2` = restart (ack `{"poweroff":1}`, speaker reboots); note: reply is `0x4E` = cmd+1 |
+| 2 | `0x4B`* | `0x4E` | `0x4D` | **Power action** | A100 V44 values `0` standby ✓, `1` power-off (firmware only), `2` restart ✓. Standby uses the timer status path. See [power actions](HARDWARE.md#power-actions-on-v44) |
 | 2 | `0x56`* | `0x57` | `0x58` | **Power-on source** ✓ | ack `{"PowerOnSrc":n}`; `0` = Last played, `1-5` = Presets, `6` = Bluetooth, `7` = Analog IN — all confirmed by cycling the app menu |
 | 2 | — | `0x54` | — | Wi-Fi quality | Observed `{"RSSI":2}` and `{"RSSI":3}` without a corresponding request from the app. The controller pushes it whenever the rating from its 20 s LS9 `RSSI` poll changes |
 | 2 | `0x8D` | `0x8E` | `0x8F` | **Standby timer** | Two-byte delay in minutes, high byte first. `FF FF` cancels. |
@@ -76,13 +76,14 @@ observations are marked separately in the table above.
 |---|---|
 | `0x0201` | Clears a status byte |
 | `0x0205`, `0x0207` | Set an internal byte to `0xFF` |
-| `0x020B` / `0x020C` / `0x020D` | Get / reply / set an unnamed flag at user-settings offset `0x11`, saved to flash, factory default 1 |
-| `0x022D`, `0x022F`, `0x0230`, `0x0232` | Preset handling, logged around the radio presets |
+| `0x020B` / `0x020C` / `0x020D` | Get / reply / set `standbyflag` at [settings offset `0x11`](A100_SETTINGS.md#settings-and-factory-defaults), factory default 1. Its effect remains unknown |
+| `0x022D` / `0x022E` / `0x022F` | Read a zero-based preset / reply / store a slot byte followed by JSON. The store handler falls through to the list reply |
+| `0x0230` / `0x0231` / `0x0232` | Read the preset list / list reply / play a zero-based slot |
 | `0x0233` | Wake the controller (`Wakeup from …`) and set a `touch ext` flag. This is the `0x33` the app sends on connect. |
 | `0x023E`, `0x023F` | Client actions for previous and next. On controller source 17 these step the preset index (cycles 0–4). |
 | `0x0240` | **Set the device name**: the string payload is stored and passed to the LS9 as `WRITE_BT_DeviceName,<name>` |
 | `0x0244` / `0x0245` / `0x0246` | Get / reply / set **`OTA_Auto_flag`**, automatic firmware updates, saved to flash |
-| `0x024D` | Power action: `0` standby routine, `1` a separate power function, `2` restart |
+| `0x024D` | `0` arms standby, `1` queues power-off key `0x23`, `2` cycles power. Both `1` and `2` build the same `0x024E` response before acting. Only `0` and `2` were tested |
 | `0x0252` / `0x0251` | Update check. `0x52` can enter the same update path as `cmd update`, and `0x51` reports two update-state flags. **Do not send.** |
 | `0x0305` | Unpair by serial, as documented above |
 | `0x0308`, `0x030B`, `0x030E` | Set B100 gain (0–12), crossover (0–100) and phase (0–100). Each answers with the matching group 3 reply. |
@@ -167,7 +168,7 @@ command `0xFF` console frame unless the row says otherwise.
 | `RSSI` | read, **live** | `get RSSI:%d OK`, the Wi-Fi signal in dBm from the last LUCI `0x97` answer, e.g. `-67`. Same value as the LUCI query |
 | `volume` (no argument) | read, **live** | `get volume:%d OK` |
 | `maxvolume` (no argument) | read, **live** | `Volume max get:%d OK`, `100` by default. With an argument it sets the volume limit (clamped to 100) and saves it |
-| `getpreset N` | read, **live** | Looks up preset slot N (1–6) and prints `get preset <name> OK` on the **service USB log only**. The network console frame is empty. Our slots are empty, so the name was blank |
+| `getpreset N` | read, **live** | 1–5 read individual slots. V44 maps 6 to the combined list. USB logs `get preset <data> OK` and the console reply carries the data alone (`0x3BA36`). The tested empty slots gave blank data |
 | `volumedb` | unclear | The decompiled branch is tangled with the `source preset` path. Not tested |
 | `testtimerstby N` | action | Arms the standby timer in mode 1 with value N. Unlike `timerstandby` it does not save to NV or tell the LS9 |
 | `multiroom N` | action | Sets the multiroom flag and pushes group 2 `0x48`, the same state as the `0x47`/`0x48` multiroom mode |
@@ -673,9 +674,10 @@ is distinct from `0x52`, which can initiate an update and is never polled.
 
 Battery byte encoding: `0-100` = state of charge, `254` = charging (the SoC
 is not reported while charging), `255` = fully charged / on mains. The same
-encoding is used for the partner in `paired[]`. Battery is **poll-only**: no
-push was seen in either charging capture (the LUCI `BatteryPower` op `0xE8`
-never appears on the wire), and after unplugging, the chief went straight from
+encoding is used for the partner in `paired[]`. Keep **polling** for battery
+status. Neither charging capture showed a battery push. The V44 controller
+contains [two LUCI `BatteryPower` templates](HARDWARE.md#controller-timers-on-a100-v44)
+but no direct caller selecting either was found. After unplugging, the chief went from
 `254` to a real SoC (`49`, then `48`).
 
 The controller firmware confirms this encoding. `254` is its charging state
@@ -684,9 +686,10 @@ On battery it reports a percentage computed linearly from the pack voltage.
 The [hardware notes](HARDWARE.md#controller-firmware-image) give the formula
 and the charge thresholds.
 
-The `STBY` flag in the device status is `1` even while actively playing, so
-it cannot indicate a power state — this is why the integration has no power
-switch and derives playing/idle from the playback state instead.
+On A100 V44 the device status builder at `0x2CE1E` reads `STBY` from
+[saved flag `0x11`](A100_SETTINGS.md#settings-and-factory-defaults).
+It defaults to 1 and stayed at 1 during playback. The integration uses
+playback state to distinguish playing from idle.
 
 ## The CLI — poke the speaker without Home Assistant
 
