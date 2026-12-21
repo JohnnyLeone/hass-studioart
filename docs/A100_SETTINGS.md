@@ -227,6 +227,10 @@ marker alone doesn't prove a valid pairing. Empty-block handling, recovery
 after interrupted writes and any additional radio storage still need
 independent verification.
 
+The pairing exchange that fills these records (`UNIQUE_KEY`, ACK,
+`PAIR_FINISH`) and the identifier backup used on timeout are described in
+[D83 Kleernet radio firmware](D83_RADIO.md#pairing-exchange).
+
 ## Offline checks
 
 Run `pytest -q tests/test_a100_settings.py` for synthetic cases and, when

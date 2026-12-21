@@ -2473,6 +2473,8 @@ with the sender's 9-byte ID (serial number). Builders: `0x301B0` (type 2),
 
 The controller rebuilds the [partner records in RAM](A100_SETTINGS.md#pairing-records)
 after startup. The D83 has separate nonvolatile storage for link IDs and role.
+The radio's own firmware, its pairing exchange and the `? A3`/`A4` report
+payloads are reconstructed in [D83 Kleernet radio firmware](D83_RADIO.md).
 
 | Type | Sub | Log | Purpose |
 |---|---|---|---|

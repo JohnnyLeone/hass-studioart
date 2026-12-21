@@ -280,6 +280,9 @@ still-unmapped commands — lives in **[docs/PROTOCOL.md](docs/PROTOCOL.md)**.
 
 For the A100 hardware findings, open firmware roadmap and a walkthrough of
 the [Wireshark decoder](tools/studioart.lua), see [Speaker research](docs/HARDWARE.md).
+The controller's boot and power states, its flash settings and the Kleernet
+radio firmware have their own pages: [A100 boot](docs/A100_BOOT.md),
+[A100 settings](docs/A100_SETTINGS.md) and [D83 radio](docs/D83_RADIO.md).
 
 [`tools/revox_cli.py`](tools/revox_cli.py) is a dependency-free CLI that
 speaks the same protocol, useful for testing a speaker without Home Assistant
