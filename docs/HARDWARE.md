@@ -225,6 +225,31 @@ radio link's latency so both speakers stay in step. The opposite polarity
 of the two outputs probably suits the amplifier wiring, which was not
 inspected. Outputs D1FC6/D1FC7 (PC 12, 967) were not identified.
 
+**Analog IN detection (Aux-In trigger).** The controller decides when
+to switch to Analog IN, using a level from the DSP:
+
+1. PC 142–144 sum the Analog IN pair, D0 + D1 → D1B. That is before the
+   +8 dB stage (P39/P40) and before the per-source gain (P51/P52) that
+   High Sensitivity raises.
+2. PC 157–177 run a level detector on D1B and write the result into
+   parameter word 53. Words 48–50 are operands of that detector; their
+   exact role was not decoded.
+3. Once a second, `0x38F94` reads word 53 back over I²C (`0x3D928`,
+   address `0x70`). The stereo and 2.1 readers (`0x3C594`, `0x3C5BC`)
+   use address `0x35`, the test program's (`0x3C5E4`) uses `0x15`.
+4. A reading above 2048 (2048 / 2²³ ≈ −72 dB in 5.23 format) counts as a
+   signal and holds "present" for 10 more checks, about 10 s.
+5. The main loop (`0x31CBA`) switches only when that state changes, while
+   the speaker is not playing radio audio (source 30) and the trigger is
+   on (`0x3CF2C`, the `DisAutoAux` flag).
+
+The threshold is fixed in the controller and the detector sits before
+every gain stage. So **Aux-In trigger High Sensitivity** only boosts the
+signal, as the app describes, and does not make the trigger more
+sensitive. The level scale of the detector word is inferred from the
+5.23 format. Its exact detector law was not decoded, and the threshold
+was not measured in volts.
+
 **Filters and bass dynamics (static, 2026-12-20).** Parameter RAM holds
 28-bit 5.23 values in 4 bytes. Values of 16 and above are negative. The
 A100 programs use the same 40-bit instruction layout as the
@@ -326,9 +351,10 @@ up to 3840 samples) and volume at word 24 with word 23 as the ramp
   "Boosts the analog input signal": it is a +6.9 dB digital gain on the
   line input. The network command uses the same flag. The binary handler
   sends set `0x0243` to the `auxhs` setter (`0x392DC`) and answers get
-  `0x0241` from its getter (`0x3D898`). No input-detection code reads the
-  flag itself. Whether the auto-aux detector sees the boosted signal was
-  not traced.
+  `0x0241` from its getter (`0x3D898`). The boost does **not** change
+  when the Aux-In trigger fires. The trigger's level detector taps the
+  Analog IN pair before this gain (see
+  [Analog IN detection](#a100-dsp-chip-and-programs) below).
 - **Extra makeup (words 60–62).** These three words select one of three
   paths (0, 10 or 20.5 dB). Any source change resets the choice to 0 dB
   (`0x2F760`). Only source 30 selects 10 dB, or 20.5 dB when a byte of
@@ -1102,6 +1128,16 @@ gives P57 = 838860, P52 = 1500599 and filtered weight = 2913272
 sample and 2114671 after 4096 samples. These values depend on the assumed
 ROM constants, store semantics and initial state.
 
+**Cross-check against A100 V44.** After removing idle words and masking
+operation bit 0, the 68 operations at B100 PC 353–423 match DSP20E
+449–519 and DSP21E 431–501 in order. The A100 processes separate left
+and right signals where the B100 feeds both branches the same signal.
+The ROM operands 114 and 10D recur as 514 and 50D. This supports the
+same weighting algorithm across both chips without resolving the ROM
+values. The A100's sample counter at DSP20E PC 46–52 uses 51F as an
+increment, consistent with a power-of-two table from 508 (unity)
+to 51F (one 5.23 count).
+
 **Peak timing.** PC 463–476 and 517–530 use matching operations. The
 candidate interpretation tests the old counter, subtracts decay if it
 has expired, then compares this candidate level with the new log level.
@@ -1112,6 +1148,15 @@ first decrease is at sample 2400. Inject an equal peak directly into
 the detector at sample 1200 and the first decrease moves to 3600.
 `--strict-peak` changes only the equality rule and predicts 2400 instead.
 This is a detector test. Input filtering changes the peaks of a WAV file.
+
+The same 13 timing operations recur five times in DSP20E and three
+times in DSP21E. To compare them, skip interleaved log result stores
+(`F600`) as well as idle words. The zero-counter case favors an
+inclusive comparison. If decrement stops at zero, `2267` must allow
+decay at zero. If its condition is shared by `E227`, equal peaks reload
+the hold. The six A100 bass-band blocks also conditionally smooth the
+interpolated gain (for example DSP20E PC 751–758). Both B100 blocks
+apply it directly at PC 492–494 and 546–548.
 
 The integer logarithm estimates log₂ of squared amplitude divided by four.
 It uses the [lower-range table convention](https://ez.analog.com/dsp/sigmadsp/f/q-a/65577/is-there-any-documentation-for-the-adau170x-s-log-lookup-table)
@@ -1135,6 +1180,25 @@ the PCM range with zero internal store overflows. These are regression
 checks against the model. Distinguishing the candidates requires a
 sample-aligned digital reference or internal DSP readback with known
 inputs and state. A microphone cannot resolve individual data words.
+
+**Comparing digital references.** Supply a sample-aligned 48 kHz,
+24-bit PCM WAV with the same length as the run including any tail.
+Mono checks the first port. Stereo checks both in PC 555, 559 order.
+The simulator reports exact matches, the first differing zero-based
+sample and maximum absolute error in 24-bit counts for each port.
+The exit status is 0 for an exact match, 1 for differences and 2 for
+invalid inputs. No alignment, scaling or polarity correction is applied.
+
+```sh
+python3 tools/b100_sim.py --fixed --wireless input.wav --reference captured.wav
+```
+
+For an offline check, create a baseline with `--fixed --wav baseline.wav`
+using the default burst. Compare against it with `--fixed --reference
+baseline.wav`. Adding `--nearest` produces the first difference at sample
+44. Adding only `--strict-peak` produces it at 3771. This checks how
+well the test separates the hypotheses. A simulator-generated baseline
+cannot establish which one the hardware implements.
 
 ### S100 control of the B100
 

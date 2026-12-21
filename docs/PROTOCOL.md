@@ -174,7 +174,7 @@ command `0xFF` console frame unless the row says otherwise.
 | `keyvalue N` | action, **live** | Injects key code N into the touch-key handler, exactly like a touch (see the [key codes](HARDWARE.md#controller-firmware-image)), and echoes `keyvalue N`. `keyvalue 31` / `30` skip to the next / previous track in Spotify (controller sends LUCI `Play Control` `NEXT` / `PREV`) |
 | `spotifysave N` | action | N < 5: sends `FAV_SAVE:N` to the LS9 (LUCI `0x46`) and saves the current Spotify item to favourite N |
 | `spotifyplay N` | action | N < 5: plays Spotify favourite N |
-| `disableAutoSwitchAux 0\|1` | action | Turns automatic switching to Analog IN off or on and forwards the setting to the LS9 |
+| `disableAutoSwitchAux 0\|1` | action | Turns automatic switching to Analog IN off or on. V44 stores the flag, pushes the new state to network clients and answers with the text. The [detection](HARDWARE.md#a100-dsp-chip-and-programs) runs in the controller, not the LS9 |
 | `dsp2plus1` / `dsp2plus0` | action | Sets a "2+1" flag and re-applies the Bass Boost DSP block. Probably a subwoofer mode |
 | `batpin N` | **never send** | Drives the battery charge-control pin: N ≥ 1 sets it, 0 floats it (`battery pin float`) |
 | `setwlan`, `telnet`, `D83master`, `D83slave`, `dect_speaker` | action | Network or Kleernet role changes. Not tested |
