@@ -36,7 +36,7 @@ UTF-8 JSON object.
 |---|---|---|---|---|---|
 | 2 | — | — | `0x03` | **Select source** ✓ | Select `19` for Bluetooth or `25` for Analog IN. Display-only IDs are `1` for AirPlay, `4` for Spotify Connect and `31` for a URL stream started with `cmd url`. Group 3 `0x03` reads multi-room state. |
 | 2 | `0x28`* | `0x29` | `0x2A` | **Volume** ✓ | 0-100; `0x29` is pushed on every change, and the speaker echoes a console frame (`group 0x00FF`, cmd `0xFF`) with `{"cmd":"set volume:NN OK"}` |
-| 2 | `0x30` | `0x31` | — | Preset list(?) | returned `[]` (all presets empty on the test device) |
+| 2 | `0x30` | `0x31` | — | Preset list | V44 combines [five slots](A100_SETTINGS.md#preset-storage) into a JSON array. Returned `[]` with all presets empty |
 | 2 | `0x34` | `0x35` | `0x36` | **Loudness** ✓ | `0/1` — verified on a live speaker |
 | 2 | `0x37` | `0x38` | — | **Device status** | JSON: `SSID, MAC, RSSI, IP, SN, LS9, Kleernet, Controler, Name, Battery, STBY, volume, Brightness, UpdateMode, UpdateState, mcuType, AutoPowerOn, PowerOnSrc, netstate`. `RSSI` is a quality code, higher = worse: `1` = Very good (−44 dBm or better), `2` = Good (−45 to −64), `3` = Bad (−65 to −79), `4` = Very bad (−80 or worse). Codes 2–4 seen on devices; thresholds from the [controller firmware](HARDWARE.md#what-the-controller-does-with-ls9-messages) |
 | 2 | — | — | `0x33` | **Wake controller** | Empty payload seen on app connect, no reply. V44 firmware calls the wake routine. LUCI event `0x33` separately reports play state. |
@@ -76,8 +76,9 @@ observations are marked separately in the table above.
 |---|---|
 | `0x0201` | Clears a status byte |
 | `0x0205`, `0x0207` | Set an internal byte to `0xFF` |
-| `0x020B` / `0x020C` / `0x020D` | Get / reply / set an unnamed flag at user-settings offset `0x11`, saved to flash, factory default 1 |
-| `0x022D`, `0x022F`, `0x0230`, `0x0232` | Preset handling, logged around the radio presets |
+| `0x020B` / `0x020C` / `0x020D` | Get / reply / set `standbyflag` at [settings offset `0x11`](A100_SETTINGS.md#settings-and-factory-defaults), factory default 1. Its effect remains unknown |
+| `0x022D` / `0x022E` / `0x022F` | Read a zero-based preset / reply / store a slot byte followed by JSON. The store handler falls through to the list reply |
+| `0x0230` / `0x0231` / `0x0232` | Read the preset list / list reply / play a zero-based slot |
 | `0x0233` | Wake the controller (`Wakeup from …`) and set a `touch ext` flag. This is the `0x33` the app sends on connect. |
 | `0x023E`, `0x023F` | Client actions for previous and next. On controller source 17 these step the preset index (cycles 0–4). |
 | `0x0240` | **Set the device name**: the string payload is stored and passed to the LS9 as `WRITE_BT_DeviceName,<name>` |
@@ -167,7 +168,7 @@ command `0xFF` console frame unless the row says otherwise.
 | `RSSI` | read, **live** | `get RSSI:%d OK`, the Wi-Fi signal in dBm from the last LUCI `0x97` answer, e.g. `-67`. Same value as the LUCI query |
 | `volume` (no argument) | read, **live** | `get volume:%d OK` |
 | `maxvolume` (no argument) | read, **live** | `Volume max get:%d OK`, `100` by default. With an argument it sets the volume limit (clamped to 100) and saves it |
-| `getpreset N` | read, **live** | Looks up preset slot N (1–6) and prints `get preset <name> OK` on the **service USB log only**. The network console frame is empty. Our slots are empty, so the name was blank |
+| `getpreset N` | read, **live** | 1–5 read individual slots. V44 maps 6 to the combined list. USB logs `get preset <data> OK` and the console reply carries the data alone (`0x3BA36`). The tested empty slots gave blank data |
 | `volumedb` | unclear | The decompiled branch is tangled with the `source preset` path. Not tested |
 | `testtimerstby N` | action | Arms the standby timer in mode 1 with value N. Unlike `timerstandby` it does not save to NV or tell the LS9 |
 | `multiroom N` | action | Sets the multiroom flag and pushes group 2 `0x48`, the same state as the `0x47`/`0x48` multiroom mode |
@@ -685,9 +686,10 @@ On battery it reports a percentage computed linearly from the pack voltage.
 The [hardware notes](HARDWARE.md#controller-firmware-image) give the formula
 and the charge thresholds.
 
-The `STBY` flag in the device status is `1` even while actively playing, so
-it cannot indicate a power state — this is why the integration has no power
-switch and derives playing/idle from the playback state instead.
+On A100 V44 the device status builder at `0x2CE1E` reads `STBY` from
+[saved flag `0x11`](A100_SETTINGS.md#settings-and-factory-defaults).
+It defaults to 1 and stayed at 1 during playback. The integration uses
+playback state to distinguish playing from idle.
 
 ## The CLI — poke the speaker without Home Assistant
 

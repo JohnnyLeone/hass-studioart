@@ -109,6 +109,9 @@ sets mode 1. These modes are separate from the power byte.
 
 ### Persistent settings
 
+The [V44 settings map](A100_SETTINGS.md) covers factory assignments,
+boot repairs, the two preset layouts and the radio's pairing records.
+
 The Atmel read at `0x319A8` passes 512 **words**. Helper `0x3D938` shifts
 the count left twice. The matching save at `0x3CC04` → `0x378C0`
 uses 32 transfers of 64 bytes. This explains how the power flag can

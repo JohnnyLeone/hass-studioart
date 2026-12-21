@@ -662,7 +662,7 @@ manual's nominal 52 Hz and 120 Hz.
   value at +`0x1D`. It rejects values of 64 and above. The network path
   accepts crossover up to 100, so the shell's 0–63 is a separate, older
   limit. `setB100name` renames the B100 (type-1 sub 7). `subinfo`,
-  `get-sub` and `subclearcoco` read or clear the stored sub.
+  `get-sub` and `subclearcoco` inspect or clear the linked sub.
 - **Distance (delay)** is an S100 setting. See the [S100 commands](PROTOCOL.md#s100-partner-settings).
 - **Factory test mode** calls `0x3C04C` on entry (`0x2D45C`). It sends
   crossover 100 (200 Hz), phase 0 and radio gain 6 (+6 dB). This last
@@ -2176,6 +2176,8 @@ Findings for the Atmel image:
 - **Settings block.** User settings occupy 512 words (2 KiB) starting at
   `0x3E800`. They include magic `'Z'`, volume at offset `0x10` (default 20)
   and the [power flags at offset `0x430`](A100_BOOT.md#persistent-settings).
+  The [V44 settings map](A100_SETTINGS.md) also covers factory defaults,
+  presets and differences between the Atmel and STM32 builds.
 - **Likely part.** A 32 KB RAM top, flash starting at `0x0` and a settings
   page near 256 KB fit a SAM D21-class part with 256 KB flash and 32 KB RAM.
   That is an inference. Read the chip marking to confirm.
@@ -2469,11 +2471,14 @@ type 1 a B100 subwoofer. Messages of length 12 or more start their payload
 with the sender's 9-byte ID (serial number). Builders: `0x301B0` (type 2),
 `0x31DD0` (type 1).
 
+The controller rebuilds the [partner records in RAM](A100_SETTINGS.md#pairing-records)
+after startup. The D83 has separate nonvolatile storage for link IDs and role.
+
 | Type | Sub | Log | Purpose |
 |---|---|---|---|
 | 2 | `0xFF` | `D83 A100 default tx` | Announcement with ID |
 | 2 | `0x01` | `D83 A100 all.` | Full info block (length 28) |
-| 2 | `0x02` | `D83 A100 clear coco` | Sent when the partner's ID does not match the stored one |
+| 2 | `0x02` | `D83 A100 clear coco` | Sent when the partner's ID differs from the one in RAM |
 | 2 | `0x03` / `0x04` | `D83 A100 mute` / `unmute` | Follows play/pause (live: dozens of times in the captures) |
 | 2 | `0x07` | `D83 A100 name:%s` | Speaker name |
 | 2 | `0x09` | `D83 A100 DSP:%d` | DSP setting |
@@ -2497,7 +2502,7 @@ Incoming radio data is fetched when PA05 goes low (`0x34040`) and starts with
   (central unit) is the chief, MU the secondary.
 - **`0x0F` partner messages** (`0x2A8D0`), type 2 from a partner A100:
   - Sub `0x01` brings its ID and 15-character name. If the ID matches the
-    stored partner, or none is stored yet, the controller keeps it and answers
+    cached partner, or the cache is empty, the controller keeps it and answers
     with subs `0x09`, `0x0C` and mute or unmute. Otherwise it answers `0x02`.
   - Sub `0x0A` stores the partner's battery byte, which the multi-room JSON
     reports.
