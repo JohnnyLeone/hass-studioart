@@ -192,8 +192,10 @@ the speaker passes the skip on to the playing app.
   is full and reports it as full until the pack has dropped about 0.4 V. It
   then charges again. On battery the percentage is computed from the pack
   voltage. Below about 11 % the speaker switches to a low-battery state.
-- **Battery standby.** On battery, an idle speaker puts its controller into
-  deep sleep after about 10 seconds. It never does this on the adapter.
+- **Battery standby.** The A100 V44 firmware can power down the speaker
+  after about 15 minutes in standby on battery. Network wake may then
+  be unavailable. The [ten-second sleep delay](docs/HARDWARE.md#power-actions-on-v44)
+  applies after power-off. These timings come from firmware analysis.
 - **Partner battery.** The paired speaker's battery level comes over the
   Kleernet radio, the same way the app gets it.
 - **Kleernet wireless band.** *Automatic* lets the speaker choose: it moves

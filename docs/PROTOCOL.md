@@ -48,7 +48,7 @@ UTF-8 JSON object.
 | 2 | `0x47` | `0x48` | `0x49`* | **Multi-room mode** | V44 read returned one byte `0`. The firmware logs it as `Mutiroom_Mode` and stores it in flash. |
 | 2 | `0x59`* | `0x5A` | `0x5B` | **Auto power on** | ack is JSON `{"AutoPowerOn":n}`; state also in device status |
 | 2 | `0x60`* | `0x61` | `0x62` | **Switch L/R channel** | `0/1`; state also in multi-room `LRreverse` |
-| 2 | `0x4B`* | `0x4E` | `0x4D` | **Power action** ✓ | value `2` = restart (ack `{"poweroff":1}`, speaker reboots); note: reply is `0x4E` = cmd+1 |
+| 2 | `0x4B`* | `0x4E` | `0x4D` | **Power action** | A100 V44 values `0` standby ✓, `1` power-off (firmware only), `2` restart ✓. Standby uses the timer status path. See [power actions](HARDWARE.md#power-actions-on-v44) |
 | 2 | `0x56`* | `0x57` | `0x58` | **Power-on source** ✓ | ack `{"PowerOnSrc":n}`; `0` = Last played, `1-5` = Presets, `6` = Bluetooth, `7` = Analog IN — all confirmed by cycling the app menu |
 | 2 | — | `0x54` | — | Wi-Fi quality | Observed `{"RSSI":2}` and `{"RSSI":3}` without a corresponding request from the app. The controller pushes it whenever the rating from its 20 s LS9 `RSSI` poll changes |
 | 2 | `0x8D` | `0x8E` | `0x8F` | **Standby timer** | Two-byte delay in minutes, high byte first. `FF FF` cancels. |
@@ -82,7 +82,7 @@ observations are marked separately in the table above.
 | `0x023E`, `0x023F` | Client actions for previous and next. On controller source 17 these step the preset index (cycles 0–4). |
 | `0x0240` | **Set the device name**: the string payload is stored and passed to the LS9 as `WRITE_BT_DeviceName,<name>` |
 | `0x0244` / `0x0245` / `0x0246` | Get / reply / set **`OTA_Auto_flag`**, automatic firmware updates, saved to flash |
-| `0x024D` | Power action: `0` standby routine, `1` a separate power function, `2` restart |
+| `0x024D` | `0` arms standby, `1` queues power-off key `0x23`, `2` cycles power. Both `1` and `2` build the same `0x024E` response before acting. Only `0` and `2` were tested |
 | `0x0252` / `0x0251` | Update check. `0x52` can enter the same update path as `cmd update`, and `0x51` reports two update-state flags. **Do not send.** |
 | `0x0305` | Unpair by serial, as documented above |
 | `0x0308`, `0x030B`, `0x030E` | Set B100 gain (0–12), crossover (0–100) and phase (0–100). Each answers with the matching group 3 reply. |
@@ -673,9 +673,10 @@ is distinct from `0x52`, which can initiate an update and is never polled.
 
 Battery byte encoding: `0-100` = state of charge, `254` = charging (the SoC
 is not reported while charging), `255` = fully charged / on mains. The same
-encoding is used for the partner in `paired[]`. Battery is **poll-only**: no
-push was seen in either charging capture (the LUCI `BatteryPower` op `0xE8`
-never appears on the wire), and after unplugging, the chief went straight from
+encoding is used for the partner in `paired[]`. Keep **polling** for battery
+status. Neither charging capture showed a battery push. The V44 controller
+contains [two LUCI `BatteryPower` templates](HARDWARE.md#controller-timers-on-a100-v44)
+but no direct caller selecting either was found. After unplugging, the chief went from
 `254` to a real SoC (`49`, then `48`).
 
 The controller firmware confirms this encoding. `254` is its charging state

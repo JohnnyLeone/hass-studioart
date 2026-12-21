@@ -1844,18 +1844,18 @@ wire.
 | `0xFD` | `DeviceBandwidth` | push | Stores the Wi-Fi channel and picks the Kleernet band (below) |
 | `0xD0` | `NV Read` | push | `netif:` + `eth0`/`wlan0`/`auto`, and the `ssid:` and `passphrase:` values, which it keeps |
 | `0x67` | `ddms status` | push | `MASTER`/`SLAVE`/`FREE` and `STEREO`/`LEFT`/`RIGHT` set the multi-room role and channel |
-| `0x6F` | `Tunnel Start` | push | Clears a pending job |
+| `0x6F` | `Tunnel Start` | push | Cancels tunnel retries (timer 8) |
 | `0x70` | `Tunnel Data` | push | Passes the payload to the port 50007 handler at `0x2262C` |
 | `0x2A` | `RemoteUI` | push | Parses the BrowseView/PlayView JSON |
-| `0x31` | `Current Time` | push | Marks the LS9 as playing and queues job `0x0B` |
+| `0x31` | `Current Time` | push | Marks the LS9 as playing and rearms the two-second playback timer (timer 11) |
 | `0x32` | `Current Source` | push | Stores the LS9 source number at `0x20000032` (handler `0x23E8E`). This can differ from the controller's playback source |
 | `0x33` | `Play Status` | push | Stores the first character. On `0`, which means playing, it makes the network the current source unless Analog IN (source 25) is selected |
 | `0x36` | `is play status value` | push | `success` or failure of the last play request |
 | `0x40` | `volume control` | push | Sets the speaker volume (clamped to 100) and saves it, unless muted or locked. **AirPlay and Cast volume reaches the amplifier this way** |
-| `0x0A` | `IsAllowedRequest` | push | Stores the requested source and answers `IsAllowed` `1` at once. It retries until the LS9 replies |
+| `0x0A` | `IsAllowedRequest` | push | Stores the requested source and answers `IsAllowed` `1` at once. Timer 6 allows up to five retries |
 | `0x0B` | `IsAllowed` | push | The LS9's reply to the controller's `IsAllowed`. Cancels the retry and runs the source handover (below) |
 | `0x46` | `host App control` | push | `GENERIC_FAV_PLAY_SUCCESS` confirms a favourite started |
-| `0x61` | `external input start stop` | push | Clears a pending job |
+| `0x61` | `external input start stop` | push | Cancels external input retries (timer 10) |
 | `0x72` | `RebootRequest` | push | Mutes, waits about 1.4 s through an amplifier and DSP sequence, then marks the LS9 as rebooting |
 | `0x8C`–`0x8F` | `WPS_STATUS`, `WPS Triggger`, `Wac start`, `Wac status` | push | Store the WPS and Wireless Accessory Configuration (WAC) setup states |
 | `0xD1` | `BT` | push | `GETREMOTENAME,` stores the phone's Bluetooth name (28 characters at most). `LOCALBTADDR,` stores the speaker's Bluetooth address. Two other payload lengths set connection states |
@@ -1893,10 +1893,9 @@ and the CRC field are always zero.** The LS9 accepts that because NV
 replies and pushes go through `0x3A494`, which wraps the binary frame in
 `Tunnel Data` (`0x70`).
 
-Most requests come from a 104-slot job table at `0x28460`. Each job sends
-one fixed LUCI message. Other code queues a job by number, so the table is
-the complete list of fixed requests. Type 1 is a get, type 2 a set or
-command.
+The dispatcher at `0x28460` indexes 104 slots at `0x28E3C` for fixed
+LUCI requests. These job numbers and the [timer IDs](#controller-timers-on-a100-v44)
+belong to separate tables. Type 1 is a get, type 2 a set or command.
 
 | Area | Messages (job number in brackets) |
 |---|---|
@@ -1926,6 +1925,51 @@ next to the `PLAYITEM:DIRECT:` string, probably for `cmd url`.
 the first five controller frames in the [boot handshake](#traffic-observed-on-the-link)
 in the same order.
 
+### Controller timers on A100 V44
+
+Both V44 controller variants have **19 byte-identical timer records**.
+Run `python3 tools/a100_timers.py` with the two extracted host images in
+`fw/host-images/`. The [offline decoder](../tools/a100_timers.py) checks
+both hashes and compares the entire 152-byte table before listing the
+callback addresses. Matching timer settings alone do not prove that
+every callback behaves identically.
+
+| Stage | Atmel | STM32 |
+|---|---|---|
+| Startup | `0x37950` copies the data following the descriptor at `0x27F9C` to `0x200036E4` | `0x08005CF0` reads the descriptor at `0x0803895C`. Routine `0x080062E4` expands 528 bytes into RAM starting at `0x200000B8`. Timers start at `0x20000128` |
+| Arm / cancel | `0x3A598` / `0x3CED8` | `0x08006894` / `0x080068D8` |
+| Scan active slots | `0x34134` | `0x080068F0` |
+| Dispatch | `0x2F304` uses absolute addresses at `0x3594C` | `0x0800662C` uses halfword offsets after the count at `0x08006640` |
+
+Each record has an ID, a repeat byte, two padding bytes and a 32-bit
+little-endian delay in milliseconds. The scanner fires when elapsed time
+**exceeds** the delay. Zero means once, 255 means periodic and other
+values count down after each firing. Rearming restarts the delay and
+reloads the count. The following IDs are decimal. Addresses below refer
+to the Atmel image.
+
+| Timer | Delay | Firings per arm | Action |
+|---|---:|---:|---|
+| 6 | 1 s | 5 | Repeat `IsAllowed 1`. Receipt of `0x0B` cancels it at `0x23BB4` |
+| 7 | 20 s | 4 | Request netstatus and arm timer 17. Incoming netstatus rearms timer 7 |
+| 8 | 1 s | 5 | Request the port 50007 tunnel and IP address, plus Wi-Fi details on the wireless path. Receipt of `0x6F` cancels it at `0x23E5E` |
+| 9 | 3 s | 1 | Enter standby if still in state 3 |
+| 10 | 1 s | 5 | Repeat external input `START`. Receipt of `0x61` cancels it at `0x23F36` |
+| 11 | 2 s | 1 | Write ASCII `2` to the play status byte at `0x20000030` if position updates stop |
+| 17 | 1 s | 1 | Request RSSI if the wireless path is active |
+
+**Implications for an LS9 replacement.** A `Current Time` push writes
+ASCII `0` at `0x23B98` and arms timer 11. Its callback at `0x2F47A`
+updates local state. LUCI job 11, which sends shutdown, is unrelated.
+Answer source requests and confirm the tunnel promptly because retry
+counts are finite.
+
+The `BatteryPower` templates at `0x2871E` and `0x2872C` send
+`0xE8` with `TRUE` or `FALSE`. None of the 57 direct Thumb calls to
+`0x28460` selects job `0x43` or `0x44`. This leaves indirect paths
+unresolved. A replacement should be able to start without receiving
+either message.
+
 ### Source handover
 
 The LS9 has one ALSA output (`hw:0,0`, 48 kHz, S32_LE, 2 channels, one
@@ -1936,7 +1980,7 @@ controller decides the handover:
 1. The LS9 sends `IsAllowedRequest` (`0x0A`) with the new source number.
 2. The controller stores it as the new source and answers `IsAllowed`
    (`0x0B`) `1`. The firmware never sends `0` with a fixed value, so the
-   controller does not refuse. It resends the answer until the LS9 replies.
+   controller does not refuse. It can resend the answer five times.
 3. On the LS9's `IsAllowed` reply (`0x38EBC`), the controller closes the old
    renderer and opens the new one:
    - old source 1 (AirPlay): `Airplay Control` (`0x0C`) `PREVENT`, `BUSY`,
@@ -1946,8 +1990,8 @@ controller decides the handover:
    - new source 1 (AirPlay): `Airplay Control` `ALLOW`, `AVAILABLE`, logged
      as `OPEN_AIRPLAY`
 
-The same retry mechanism (`0x3A598` arms a task, `0x3CED8` cancels it) resends
-`Tunnel Start` and the external-input `START` until the LS9 confirms them.
+Timers 8 and 10 also limit retries of `Tunnel Start` and external-input
+`START` to five firings each time they are armed.
 
 **Live check, 2026-12-20.** The LS9's link log recorded two handovers on the
 chief A100. The controller's USB log matched each step.
@@ -2209,9 +2253,9 @@ them.
 | PA23 | **Wake input** (EXTINT7): pull-up, both edges, enabled as a wake source. Never read otherwise. The source is not identified; the touch controller's open-drain interrupt line is a candidate | `main()` `0x35474` sets EIC `INTENSET`/`WAKEUP` `0xC0`, `CONFIG0` `0x33000000`; the EIC handler `0x3CA04` only clears the flags |
 | PA01 + PB30 | **LS9 module supply switch** (inference). Switched together first at power-up, and the only pins the LS9-restart path turns off and on | Power-state cases at `0x2F02A`/`0x2F056`; helpers `0x3D458` (PA01), `0x3CE04` (PB30) |
 | PA11, PA19, PA03 | Further supply enables, switched on in this order 100 ms apart after the LS9 supply. Purpose not identified (amplifier, DSP or analog rails are candidates) | Power-on case `0x2EF0C`; helpers `0x3D098`, `0x3D108`, `0x3D440` |
-| PA17 | **Probably the Kleernet module supply.** Switched on last, just before the radio driver starts. Switched off together with the radio's boot strap (PA16) and reset (PB08) | Helper `0x3D0D0`; power-on and power-off cases, deep sleep `0x35548` |
+| PA17 | **Probably the Kleernet module supply.** Switched on last, just before the radio driver starts. Switched off together with the radio's boot strap (PA16) and reset (PB08) | Helper `0x3D0D0`, power-on and power-off cases, sleep `0x35548` |
 | PA18 | Driven low in both the power-on and power-off cases. Purpose not identified | Helper `0x3D124` |
-| PA02 | Switched off for deep sleep and on at `READY_CHIP_INIT` and on wake | Helper `0x3D428`, callers `0x32B5C`, `0x35474` |
+| PA02 | Switched off for sleep and on at `READY_CHIP_INIT` and on wake | Helper `0x3D428`, callers `0x32B5C`, `0x35474` |
 | PA21 | **LED driver enable** (shutdown pin), raised by the LED init before its 1 s wait | Helper `0x3D15C` via `0x3DC4C`, called from the LED init `0x3A9CC` |
 | PB06 | Output at boot. Purpose not identified | `0x34A34` |
 | PA05 | **Kleernet radio "message ready" line**, active low. Polled every 50 ms; when low the controller reads a message from the radio over I²C | Reader `0x3D958`, caller `0x34040` (`[drv_wireless]: get message %d`) |
@@ -2250,18 +2294,14 @@ charging starts again.
 
 The state also drives two other behaviours:
 
-- **Deep sleep on battery.** On battery, when two further idle conditions
-  hold, the controller logs `Sleep...` after 10 s, powers down the audio path
-  and waits for an interrupt. It logs `Sleep out...` on wake. It never sleeps
-  while the adapter is connected. The external interrupts that can wake it are
-  PB22 (adapter voltage) and PA23 (see the pin map). The routine at `0x35548`
-  first cuts the supply rails and turns the bus and UART pins into inputs.
+- **Sleep after power-off.** The [power sequence](#power-actions-on-v44)
+  has separate timers for standby, battery power-off and controller sleep.
+  At `0x35548` the controller cuts supply rails and turns bus and UART
+  pins into inputs. It logs `Sleep out...` on wake. External interrupt
+  inputs include PB22 (adapter voltage) and PA23 (see the pin map).
 - **Update guard.** When the LS9 reports update progress (`0x42`, or a
   22-byte `FirmUpg_reb_internet`), the controller saves its settings and
   restarts itself. It skips the restart in the low state.
-
-The `BatteryPower` (`0xE8`) `TRUE`/`FALSE` messages to the LS9 are jobs
-`0x43`/`0x44`. What queues them was not traced.
 
 **Touch keys.** The keys are read by a **Cypress CapSense MBR3** touch
 controller (CY8CMBR3108 or 3116 class) on a bit-banged I²C bus at 7-bit
@@ -2287,7 +2327,7 @@ these codes a meaning:
 | Code | Gesture (live) | Action |
 |---|---|---|
 | `0x01` | Tap Play/Pause | Play/Pause |
-| `0x14` | Hold Play/Pause | Power off (`cmd power 0`). Saves settings, tells the partner, logs `power off...`. Not tested |
+| `0x14` | Hold Play/Pause | Power off. Saves settings, tells the partner, logs `power off...`. Not tested |
 | `0x13` | (firmware) | Wake (`cmd power 1`) when the speaker is off or in standby |
 | `0x03` / `0x21` | Tap + / hold + | Volume up by 2 / by 4, repeated while held (about every 0.3 s, then faster), capped at 100. Release sends `0x03` |
 | `0x05` / `0x22` | Tap − / hold − | Volume down, the same way. Release sends `0x05` |
@@ -2295,7 +2335,8 @@ these codes a meaning:
 | `0x1A` | Hold music key | Repeats about every 0.7 s while the preset LED blinks (`Led preset ind:7`/`0`). Release sends `0x07` |
 | `0x1F` / `0x1E` | Swipe across Play/Pause, left → right / right → left | Next / previous track (logs `next song` / `previous song`) |
 | `0x1D` / `0x1C` | Swipe across music key, left → right / right → left | Next / previous preset |
-| `0x09`–`0x0E`, `0x23` | Not produced by the panel | Handled, not yet labelled. They involve the source, preset and mute states and may come from `cmd keyvalue` |
+| `0x23` | Internal power-off request | Group 2 `0x4D` value 1 and the battery standby timeout. Joins the `0x14` path at `0x275FA` |
+| `0x09`–`0x0E` | Not produced by the panel | Handled, not yet labelled. They involve the source, preset and mute states and may come from `cmd keyvalue` |
 
 All other codes do nothing.
 
@@ -2916,9 +2957,53 @@ ran every 3 s and the service USB log ran alongside.
 
 The listener confirmed both speakers went quiet at standby and resumed at
 wake, matching the logs. This standby mutes the DSP, amplifier and Kleernet
-partner and pauses the network stream. The LS9 keeps running, so the speaker stays controllable over
-the network and wakes on `0x33`. That matches the firmware path: power action
-0 pauses a playing network source first, then always enters power state 9.
+partner and pauses the network stream. The LS9 keeps running, so the
+speaker stays controllable over the network and wakes on `0x33`. The
+`1` in `Wakeup from 1` is a caller-supplied reason code. The wake
+routine checks the previous power state separately at `0x39F0A`.
+
+**What each power action requests.** Atmel V44 dispatches the first
+payload byte at `0x22E84`. The table separates observed behaviour from
+static analysis. No power actions were sent to investigate these branches.
+
+| Group 2 `0x4D` value | Controller path | Evidence |
+|---|---|---|
+| 0 | `0x3BC38` asks the LS9 to pause if play status is ASCII `0` and source is not 25. Arms timer 9 and builds timer status `0x028E`. | Standby and wake observed above |
+| 1 | `0x3CEF4` builds `0x024E` with `{"poweroff":1}`, waits 500 ms and posts internal key `0x23`. Its handler enters power-off state 1, saves settings and requests LS9 shutdown. | Firmware only. Network wake can become unavailable |
+| 2 | `0x3A3E4` builds the same reply and waits 500 ms. It follows shutdown with the power-on sequence. | [Restart observed over USB](#a100-restart-observed-over-usb). The saved log shows `close POWER` at +2.535 s and `Open POWER` at +3.282 s |
+
+**Three different delays**
+
+1. **Standby transition, 3 seconds.** The app's countdown expiry at
+   `0x37186` and Standby now both call `0x3BC38`. The number 9 selects
+   a [one-shot timer](#controller-timers-on-a100-v44). Its callback
+   at `0x2F446` enters standby (state 4) only if the power state byte
+   at `0x20000151` still holds 3 (active). Wake at `0x39EE4` selects
+   the resume sequence, which restores state 3.
+2. **Automatic power-off, 15 minutes on battery.** The check at
+   `0x3B86C` runs in state 4 or with the AUX standby flag at
+   `0x20000189` set. Battery readings 254 and 255 refresh the timestamp
+   at `0x20003A18`. With a reading of 0–100, elapsed time above
+   900,000 ms posts key `0x23`. The timestamp is shared with the
+   inactivity check at `0x31D2E`. Activity can refresh it, so 15 minutes
+   measures time since the last refresh. The key handler requests LUCI
+   shutdown via `0x3C454` and switches off the power rails.
+3. **Controller sleep, 10 seconds after power-off.** At `0x32B5C`
+   the normal timeout requires state 1, battery state 0 or 1 and no
+   active touch. `0x346AC` converts the touch sensor mask into the
+   flag read by `0x3DBC0`. Otherwise the timer at `0x20003A1C` resets.
+   The startup path at `0x35524` can separately request immediate sleep
+   in state 1. The controller sets state 0 before sleeping. At `0x3CFD4`
+   it clears [Arm's SLEEPDEEP bit](https://github.com/ARM-software/CMSIS_5/blob/develop/CMSIS/Core/Include/core_cm0plus.h#L395-L396)
+   and executes `WFI`. The log text `Sleep...` describes the system
+   power sequence without establishing a particular board current.
+
+**STM32 cross-check.** With load address `0x08005000`, the equivalent
+three-way branch is at `0x0801B110`. Timer 9 checks state 3 at
+`0x08006766`. The battery timeout at `0x08010C00` tests the same
+900,000 ms threshold and posts the same key. The sleep check at
+`0x080119D4` also tests state 1 and 10,000 ms. Neither variant's
+battery timeout has been verified on a live speaker.
 
 ## Next experiments
 
@@ -2937,8 +3022,9 @@ the network and wakes on `0x33`. That matches the firmware path: power action
 4. **Power actions.** Done on 2026-12-20, see
    [Power actions on V44](#power-actions-on-v44). Still open: the same test
    on battery power, on Analog IN, and with the partner A100 as the target.
-   On battery, the controller can enter deep sleep after 10 s idle (see
-   battery management under [controller firmware image](#controller-firmware-image)).
+   On battery, check the predicted 15-minute power-off and subsequent
+   10-second sleep delay separately. Record the last activity timestamp
+   and whether a network wake still reaches the speaker.
 5. **Next/previous in other sources.** Verified with injected keys on Spotify
    and URL streams. Try physical swipes with [watch-keys](PROTOCOL.md#watching-track-keys)
    during DLNA playback and compare a saved radio preset with a URL stream.
