@@ -100,8 +100,9 @@ The serial device remained connected throughout.
 | 43.4–46.5 | Wireless driver opened, `D83 version:3`, `D83_link_ok` |
 | 47.1–47.8 | `connect wlan OK`, status polling resumed, `DSP20E Mono` after partner messages |
 
-The log's running timestamp continued across the LS9 restart. This suggests
-the logger stayed powered independently. The capture contains controller
+The log's running timestamp continued across the LS9 restart. The
+[controller boot trace](A100_BOOT.md) shows that the restart handler calls
+the close and open sequences directly, keeping the MCU running. The capture contains controller
 diagnostics, with no identifiable Linux bootloader or kernel console.
 `DSP20E` and `D83` are log labels. `DSP20E` names one of three DSP programs,
 and the chip is most likely an Analog Devices ADAU1761. See
@@ -1856,7 +1857,7 @@ wire.
 | `0x0B` | `IsAllowed` | push | The LS9's reply to the controller's `IsAllowed`. Cancels the retry and runs the source handover (below) |
 | `0x46` | `host App control` | push | `GENERIC_FAV_PLAY_SUCCESS` confirms a favourite started |
 | `0x61` | `external input start stop` | push | Cancels external input retries (timer 10) |
-| `0x72` | `RebootRequest` | push | Mutes, waits about 1.4 s through an amplifier and DSP sequence, then marks the LS9 as rebooting |
+| `0x72` | `RebootRequest` | push | Reinitializes the LS9 interface twice, closes the radio driver, mutes the amplifier and clears timers before returning to state 2. See [recovery](A100_BOOT.md#recovery-paths) |
 | `0x8C`–`0x8F` | `WPS_STATUS`, `WPS Triggger`, `Wac start`, `Wac status` | push | Store the WPS and Wireless Accessory Configuration (WAC) setup states |
 | `0xD1` | `BT` | push | `GETREMOTENAME,` stores the phone's Bluetooth name (28 characters at most). `LOCALBTADDR,` stores the speaker's Bluetooth address. Two other payload lengths set connection states |
 | `0x42`, `0xABCD` | `Firmeware_progress`, unnamed | push | A 5-byte payload logs `Message-Box 66 (Firmware Upgrade Progress)` |
@@ -2150,7 +2151,7 @@ Behind the two container regions, each file carries a tail:
 | Model | Controller image | Load address | Initial SP | Reset |
 |---|---|---|---|---|
 | A100 Atmel | 243 028 bytes, CRC32 `8D5C3F4D` | **`0x2800`** | `0x20007FF0` | `0x3B0ED` |
-| A100 STM32 | 211 544 bytes, CRC32 `F9C5D662` | probably `0x08005000` | `0x20006180` | `0x080050CD` |
+| A100 STM32 | 211 544 bytes, CRC32 `F9C5D662` | `0x08005000` | `0x20006180` | `0x080050CD` |
 | S100 | 2 821 584 bytes, header `mcuV3200` | MCU payload at `0x9D00B000` (inferred) | | |
 
 The S100 file has five sections. Each starts with an eight-byte label,
@@ -2162,16 +2163,19 @@ MIPS16 mode bit when resolving function pointers. For example, the
 pointer at `0x481D0` resolves to `D83 B100 cross` at file offset
 `0x2B7A0`, and the case-5 pointer at `0x480C4` resolves to `0x48128`.
 
+See [A100 V44 boot and power states](A100_BOOT.md) for both reset paths,
+the order of peripheral setup and the LS9 handshake that starts audio.
+
 Findings for the Atmel image:
 
 - **Memory layout.** The image is linked at `0x2800`, confirmed by string
-  references resolving there, so **a 10 KB bootloader occupies
-  `0x0000`–`0x27FF`**. That is probably the XMODEM receiver from the update
-  path. The vector table has no MemManage, BusFault or UsageFault entries,
+  references and the vector table relocation. The preceding 10 KiB
+  (`0x0000`–`0x27FF`) are absent from this image and may contain the
+  update bootloader. The vector table has no MemManage, BusFault or UsageFault entries,
   so the core is a Cortex-M0/M0+ (ARMv6-M).
-- **Settings page.** User settings live in a 512-byte page at flash
-  `0x3E800`: magic `'Z'`, volume at offset `0x10` (default 20), name
-  "A100 Speaker" and the stored flags.
+- **Settings block.** User settings occupy 512 words (2 KiB) starting at
+  `0x3E800`. They include magic `'Z'`, volume at offset `0x10` (default 20)
+  and the [power flags at offset `0x430`](A100_BOOT.md#persistent-settings).
 - **Likely part.** A 32 KB RAM top, flash starting at `0x0` and a settings
   page near 256 KB fit a SAM D21-class part with 256 KB flash and 32 KB RAM.
   That is an inference. Read the chip marking to confirm.
@@ -2239,7 +2243,7 @@ them.
 | PA12 / PB15 | Second bit-banged I²C bus to the Kleernet radio module (7-bit `0x40`) | `IIC write -> …` error logs, `FUN_0003d410` |
 | PA27 / PA28 | Panel I²C bus, bit-banged: SCL / SDA shared by the touch controller (7-bit `0x37`) and the LED driver (`0x54`) | Pin and address table copied to RAM `0x20003A2C` from `0x281C8` (`1B 00 1B 00 1C 00 1C 00 6E A8`); helpers `0x388EC`, `0x351F4`, `0x38424`, `0x3993C` |
 | PB08, PA16 | Radio module reset and boot-mode strap | Toggled by `D83 normal` / `download` / `reset` and after role changes |
-| PB07 | Speaker enable (`EN_SPEAK`) | `test en_speaker` |
+| PB07 | Labelled speaker enable (`EN_SPEAK`). Also pulsed low for 200 ms during LS9 initialization. Electrical role unconfirmed | `test en_speaker`, `0x3A790` → `0x3DCA0` → `0x3D0B4` |
 | PA08 | Amplifier enable | `test amp` |
 | PB16 | Probably amplifier mute (`DSPD amp mute`) | Switched at the end of DSP init and around the beep mute sequence |
 | PB09, PA04 | Audio input routing: PB09 high for network sources, PA04 high for Analog IN, both low for audio from the Kleernet radio (`selectchannel:D83`) | `0x3A38C`, called from the DSP init per source. Probably an external switch in front of the DSP's serial input. See [inputs and radio feed](#a100-dsp-chip-and-programs) |
@@ -2251,15 +2255,15 @@ them.
 | PA10 | **Battery voltage**, ADC input AIN18 against ground, gain ½, reference ½ VDDANA, averaged, factory-calibrated | `PINCFG` mux on function B; ADC init `0x37E30` writes `INPUTCTRL` `0x0F001812` |
 | PB22 | Also a **wake input** (EXTINT6, pull-up, both edges): connecting or removing the adapter wakes the MCU | `PINCFG` = 5 in `0x34A34`; EIC setup in `main()` |
 | PA23 | **Wake input** (EXTINT7): pull-up, both edges, enabled as a wake source. Never read otherwise. The source is not identified; the touch controller's open-drain interrupt line is a candidate | `main()` `0x35474` sets EIC `INTENSET`/`WAKEUP` `0xC0`, `CONFIG0` `0x33000000`; the EIC handler `0x3CA04` only clears the flags |
-| PA01 + PB30 | **LS9 module supply switch** (inference). Switched together first at power-up, and the only pins the LS9-restart path turns off and on | Power-state cases at `0x2F02A`/`0x2F056`; helpers `0x3D458` (PA01), `0x3CE04` (PB30) |
-| PA11, PA19, PA03 | Further supply enables, switched on in this order 100 ms apart after the LS9 supply. Purpose not identified (amplifier, DSP or analog rails are candidates) | Power-on case `0x2EF0C`; helpers `0x3D098`, `0x3D108`, `0x3D440` |
+| PA01 + PB30 | Paired outputs. High first at power-up and low in standby while the LS9 remains reachable. The load is unknown | [Standby and resume](A100_BOOT.md#power-transitions) at `0x2F02A` and `0x2F056`, helpers `0x3D458` and `0x3CE04` |
+| PA11, PA19, PA03 | Possible supply enables, raised in this order at 100 ms intervals after PA01 and PB30. Loads unknown | Power-on case `0x2EF0C`, helpers `0x3D098`, `0x3D108`, `0x3D440` |
 | PA17 | **Probably the Kleernet module supply.** Switched on last, just before the radio driver starts. Switched off together with the radio's boot strap (PA16) and reset (PB08) | Helper `0x3D0D0`, power-on and power-off cases, sleep `0x35548` |
 | PA18 | Driven low in both the power-on and power-off cases. Purpose not identified | Helper `0x3D124` |
 | PA02 | Switched off for sleep and on at `READY_CHIP_INIT` and on wake | Helper `0x3D428`, callers `0x32B5C`, `0x35474` |
 | PA21 | **LED driver enable** (shutdown pin), raised by the LED init before its 1 s wait | Helper `0x3D15C` via `0x3DC4C`, called from the LED init `0x3A9CC` |
 | PB06 | Output at boot. Purpose not identified | `0x34A34` |
 | PA05 | **Kleernet radio "message ready" line**, active low. Polled every 50 ms; when low the controller reads a message from the radio over I²C | Reader `0x3D958`, caller `0x34040` (`[drv_wireless]: get message %d`) |
-| PA09 | **Wired P100 sense.** During `SPEAK_DEC` the controller enables the amplifier (PA08), waits 100 ms, reads PA09 and logs `P100_state0` or `P100_state1`. This is probably what group 3 `0x0F` "Check P100" runs | Reader `0x3D968`, callers `0x321C0`, `0x37390`, power case `0x2EFA4` |
+| PA09 | **Wired P100 sense.** The on-demand probe raises PA08 and waits 100 ms before reading PA09. The [startup check](A100_BOOT.md#ls9-handshake-and-audio-startup) reads PA09 with PA08 already high and logs `SPEAK_DEC`. | Reader `0x3D968`, callers `0x321C0`, `0x37390`, power case `0x2EFA4` |
 | PB00, PB01, PB05 | Input buffer enabled at boot but never read through the port input register. Purpose not identified | `0x34A34` |
 
 **Battery management.** A routine at `0x2D570` runs once a second. It reads
