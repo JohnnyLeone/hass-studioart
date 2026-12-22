@@ -290,12 +290,16 @@ state 2 directly. This path includes two additional 200 ms PB07 pulses.
 **External reset on Atmel.** In the radio loop at `0x34060`, mode 2
 is cleared. Mode 1 waits for state 3 and either a nonzero radio version
 byte at `0x20001BC1` or over 30 seconds since the finish timestamp.
-The branch at `0x35076` clears the mode, mutes, calls `0x3A5EC(5)`
+The branch at `0x35076` clears the mode, issues the radio's `C2` link
+reset via `0x38AC4`, waits 500 ms, calls the D83 update routine
+at `0x32A30`, then calls `0x3A5EC(5)`
 to clear the whole preset block and calls `0x35A14` for defaults.
 It sends LUCI job `0x23` (`FACTORY_DEFAULT`), waits five seconds, sends
 job `0x0B` (shutdown) and eventually returns to state 2. Which physical
 reset sources reach this branch through the missing bootloader is unknown.
-No reset was triggered to test it.
+An [offline replay](CONTROLLER_REQUIREMENTS.md#radio-report-replay) with
+external reset and a synthetic version 3 report reached the radio reset
+and update attempt. No physical reset was triggered.
 
 ## Shutdown and wake
 

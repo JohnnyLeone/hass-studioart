@@ -11,8 +11,10 @@ unicorn``). See docs/CONTROLLER_REQUIREMENTS.md and docs/A100_BOOT.md.
 from __future__ import annotations
 
 import argparse
+import binascii
 import hashlib
 import struct
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,7 +47,6 @@ STATUS = {
 I2C_BUSES = (
     ("dsp", (0, 20), (1, 17), {0x38}),
     ("panel", (0, 27), (0, 28), {0x37, 0x54}),
-    ("radio", (1, 15), (0, 12), {0x40}),  # SCL PB15, SDA PA12
 )
 
 
@@ -111,7 +112,8 @@ class I2CBus:
         if self.reading:
             if self.clock == 9:  # end of a data byte and the master's ACK
                 self.frame.append(self.out)
-                self.pointer = (self.pointer + 1) & 0xFF
+                mask = 0xFFFF if self.address in self.wide else 0xFF
+                self.pointer = (self.pointer + 1) & mask
                 if self.master_ack:
                     self.load()
                 else:  # NACK: release SDA so the master can STOP
@@ -169,11 +171,58 @@ class I2CBus:
         self.reading = self.drive_low = False
 
 
+class RadioBus(I2CBus):
+    """D83 report FIFO on register 0x3E. A short read leaves the report pending."""
+
+    def __init__(self):
+        super().__init__("radio", (1, 15), (0, 12), {0x40})
+        self.pending: deque[bytes] = deque()
+        self.response = b""
+
+    def enqueue(self, payload: bytes) -> None:
+        """Queue a controller-visible report, without the radio's internal FF."""
+        if not 1 <= len(payload) <= 31:
+            raise ValueError("Expected 1 to 31 bytes of D83 report data")
+        self.pending.append(bytes([len(payload)]) + payload)
+
+    def load(self) -> None:
+        if len(self.frame) == 1 and self.pointer == 0x3E:
+            self.response = self.pending[0] if self.pending else b"\0"
+        if not self.response:
+            super().load()
+            return
+        index = len(self.frame) - 1
+        self.out = self.response[index] if index < len(self.response) else 0
+        self.clock = 0
+        self.drive_low = self.out < 0x80
+
+    def finish(self) -> None:
+        if self.response and self.response[0] and len(self.frame) > len(self.response):
+            self.pending.popleft()
+        self.response = b""
+        super().finish()
+
+    def demo(self) -> None:
+        """Synthetic chief reports followed by a single A100 partner announcement."""
+        for data in (
+            "3f a1 02",  # chief
+            "3f a2 03",  # radio version
+            "3f a3 03 04",  # pairing at position 4
+            "3f a3 02 04",  # pairing succeeded
+            "3f a4 02 04",  # link up
+            "3f a7 08 00",  # position 4 present, auxiliary status clear
+        ):
+            self.enqueue(bytes.fromhex(data))
+        name = b"Demo partner".ljust(15, b"\0")
+        self.enqueue(b"\x0f\x02\x01SIM000001" + name + b"\x04")
+
+
 class Board:
     """Unicorn machine with memory, peripherals and SysTick injection."""
 
     def __init__(self, image: bytes, settings: bytes | None = None, rcause: int = 0x10):
         from unicorn import UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB, Uc
+        from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP
 
         if hashlib.sha256(image).hexdigest() != V44:
             raise ValueError(
@@ -201,6 +250,8 @@ class Board:
         self.rcause = rcause  # PM.RCAUSE: 0x10 external reset starts the LS9
         self.ls9 = LS9(self)
         self.buses = [I2CBus(n, scl, sda, set(dev)) for n, scl, sda, dev in I2C_BUSES]
+        self.radio = RadioBus()
+        self.buses.append(self.radio)
         self.buses[0].wide = {0x38}  # the DSP uses 16-bit register addresses
         # Pull-ups by default. PA09 (wired P100 sense) low: no P100 attached.
         self.inputs = {0: 0xFFFFFFFF & ~(1 << 9), 1: 0xFFFFFFFF}
@@ -210,6 +261,8 @@ class Board:
             uc.mmio_map(start, 0x10000, self._read, None, self._write, None)
         self._install_exception_return()
         self.vectors = struct.unpack_from("<48I", image, 0)
+        uc.reg_write(UC_ARM_REG_SP, self.vectors[0])
+        uc.reg_write(UC_ARM_REG_PC, self.vectors[1] | 1)
         install_region_tracking(self)
 
     # --- memory-mapped peripherals ---------------------------------------
@@ -303,6 +356,8 @@ class Board:
     def _port_in(self, group: int) -> int:
         state = self.port[group]
         value = (state["out"] & state["dir"]) | (self.inputs[group] & ~state["dir"])
+        if group == 0 and self.radio.pending:
+            value &= ~(1 << 5)  # PA05 active low until the FIFO drains
         for bus in self.buses:
             for pin, level in ((bus.scl, bus.level[0]), (bus.sda, bus.level[1])):
                 if pin[0] == group and not level:
@@ -408,15 +463,25 @@ class Board:
         self.in_handler = True
 
     # --- running ----------------------------------------------------------
+    def gesture(self, *masks: int, hold_ms: int = 80, release_ms: int = 520) -> None:
+        """Drive successive MBR3 button states, then release for V44 debounce."""
+        panel = self.buses[1].registers(0x37)
+        try:
+            for mask in masks:
+                panel[0xAA] = mask
+                self.run(hold_ms)
+        finally:
+            panel[0xAA] = 0
+        self.run(release_ms)
+
     def systick_enabled(self) -> bool:
         return self.scs.get(SYSTICK - 0xE000E000, 0) & 0b11 == 0b11
 
     def run(self, milliseconds: int, per_ms: int = 48_000) -> None:
-        from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP
+        """Advance the existing machine so reports can be queued between runs."""
+        from unicorn.arm_const import UC_ARM_REG_PC
 
         uc = self.uc
-        uc.reg_write(UC_ARM_REG_SP, self.vectors[0])
-        uc.reg_write(UC_ARM_REG_PC, self.vectors[1] | 1)
         for _ in range(milliseconds):
             # Up to 12 received bytes per millisecond (about 115,200 baud):
             # the handler takes one byte per SERCOM4 interrupt.
@@ -452,12 +517,11 @@ class Board:
 
 
 class LS9:
-    """Minimal stand-in for the LS9 side of the LUCI UART link.
+    """LUCI UART peer with a small, opt-in network playback model."""
 
-    Answers a few GET requests and sends ``UART_READY`` (message ID 0xAAAA)
-    and ``netstatus`` once the controller has logged ``Open POWER``. It does
-    not send the real LS9's empty per-frame acknowledgements (see service).
-    """
+    # Build 3957 normal SET path, table byte +13 clear (see HARDWARE.md).
+    # Only model known commands. Volume and tunnel data have that flag set.
+    ACK_SETS = {0x06, 0x0B, 0x0C, 0x28, 0x46, 0x5B, 0x61, 0xD1, 0xD7}
 
     def __init__(self, board: Board, ready_delay_ms: int = 500):
         self.board = board
@@ -466,37 +530,73 @@ class LS9:
         self.ready_sent = False
         self.ready_delay_ms = ready_delay_ms
         self.received: list[tuple[int, int, bytes]] = []
+        self.pending_source: bytes | None = None
+        self.playback_enabled = False
+        self.next_position: int | None = None
+        self.position_ms = 0
 
     @staticmethod
-    def frame(kind: int, msgid: int, payload: bytes = b"") -> bytes:
-        header = (
-            b"\xaa\xaa"
-            + bytes([kind])
-            + struct.pack(">HBHH", msgid, 0, 0, len(payload))
-        )
-        return header + payload
+    def frame(kind: int, msgid: int, payload: bytes = b"", *, status: int = 0) -> bytes:
+        header = struct.pack(">HBHB", 0xAAAA, kind, msgid, status)
+        body = struct.pack(">H", len(payload)) + payload
+        crc = binascii.crc_hqx(header + body, 0)
+        return header + struct.pack(">H", crc) + body
 
     def send(self, data: bytes) -> None:
         self.board.rx[4].extend(data)
 
-    # Replies to controller GET requests: message ID -> payload. Values are
-    # neutral placeholders, not data from any speaker.
-    REPLIES = {
-        0x5A: b"A100 Speaker",  # Device Name
-        0x05: b"3957",  # LS9 version
-        0xD0: b"netif:auto",  # NV read READ_netif
-    }
+    def request_playback(self, source: int) -> None:
+        """Ask V44 for the source and wait for IsAllowed before playing."""
+        self.pending_source = str(source).encode()
+        self.playback_enabled = False
+        self.position_ms = 0
+        self.next_position = None
+        self.send(self.frame(2, 0x0A, self.pending_source))
+
+    def _respond(self, kind: int, msgid: int, payload: bytes) -> None:
+        if kind == 1:
+            if msgid == 0x05:
+                self.send(self.frame(1, msgid, b"3957", status=1))
+            elif msgid == 0x5A:
+                self.send(self.frame(1, msgid, b"A100 Speaker", status=1))
+            elif msgid == 0xD0 and payload == b"READ_netif":
+                self.send(self.frame(2, msgid, b"netif:auto"))
+            return
+        if kind != 2:
+            return
+        if msgid in self.ACK_SETS:
+            self.send(self.frame(2, msgid, status=1))
+        if msgid == 0x0B and self.pending_source is not None:
+            source, self.pending_source = self.pending_source, None
+            if payload != b"1":
+                return
+            self.playback_enabled = True
+            self.send(self.frame(2, 0x32, source))
+        elif msgid == 0x28 and self.playback_enabled:
+            if payload in (b"PAUSE", b"STOP"):
+                self.next_position = None
+                self.send(self.frame(2, 0x33, b"2"))
+                return
+            if payload in (b"NEXT", b"PREV"):
+                self.position_ms = 0
+                return
+            if payload not in (b"PLAY", b"RESUME"):
+                return
+        else:
+            return
+        self.send(self.frame(2, 0x33, b"0"))
+        self.next_position = self.board.ticks
 
     def service(self) -> None:
         tx = bytes(self.board.uart[4])
         for kind, msgid, payload, end in luci_frames_at(tx, self.parsed):
             self.received.append((kind, msgid, payload))
             self.parsed = end
-            # The real LS9 also acknowledges each frame with an empty frame
-            # of the same message ID. How the controller tells those apart
-            # from requests is not known, so the stand-in only replies.
-            if kind == 0x01 and msgid in self.REPLIES:
-                self.send(self.frame(0x02, msgid, self.REPLIES[msgid]))
+            self._respond(kind, msgid, payload)
+        if self.next_position is not None and self.board.ticks >= self.next_position:
+            self.send(self.frame(2, 0x31, str(self.position_ms).encode()))
+            self.position_ms += 1000
+            self.next_position = self.board.ticks + 1000
         if self.ready_at is None and b"Open POWER" in self.board.uart[5]:
             self.ready_at = self.board.ticks + self.ready_delay_ms
         if not self.ready_sent and self.ready_at and self.board.ticks >= self.ready_at:
@@ -539,6 +639,38 @@ def luci_frames(data: bytes):
         i += 10 + length
 
 
+def playback_demo(board: Board):
+    """Run one continuous V44 session, yielding at observable checkpoints."""
+    board.run(11_000)
+    yield "boot"
+    board.ls9.request_playback(4)
+    board.run(2000)
+    yield "playing"
+    board.gesture(0x04)
+    yield "volume up"
+    board.gesture(0x10)
+    yield "volume down"
+    # Play Status can change before the last Current Time expires (timer 11).
+    board.gesture(0x01, release_ms=2520)
+    yield "pause"
+    board.gesture(0x01, release_ms=1120)
+    yield "resume"
+    board.gesture(0x02, 0x01, 0x08)
+    yield "next"
+    board.gesture(0x08, 0x01, 0x02)
+    yield "previous"
+
+    # Group 2 Standby now and Wake, inside LUCI Tunnel Data.
+    board.ls9.send(LS9.frame(2, 0x70, bytes.fromhex("00 04 00 02 4D 00")))
+    board.run(2800)
+    yield "standby pending"
+    board.run(1300)
+    yield "standby"
+    board.ls9.send(LS9.frame(2, 0x70, bytes.fromhex("00 03 00 02 33")))
+    board.run(3000)
+    yield "wake"
+
+
 def report(board: Board) -> None:
     console = board.uart[5].decode("latin1")
     print(f"Emulated {board.ticks} ms")
@@ -558,16 +690,47 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     default = Path(__file__).resolve().parents[1] / "fw/host-images/A100_ATMEL_host.bin"
     parser.add_argument("--image", type=Path, default=default)
-    parser.add_argument("--ms", type=int, default=3000, help="emulated milliseconds")
+    parser.add_argument(
+        "--ms", type=int, help="emulated milliseconds (3000, or 11000 for --radio-demo)"
+    )
+    demos = parser.add_mutually_exclusive_group()
+    demos.add_argument(
+        "--radio-demo",
+        action="store_true",
+        help="queue a synthetic A100 pairing and link sequence",
+    )
+    demos.add_argument(
+        "--playback-demo",
+        action="store_true",
+        help="run a fixed sequence of playback, panel, standby and wake inputs",
+    )
     args = parser.parse_args()
+    if args.playback_demo and args.ms is not None:
+        parser.error("--playback-demo has a fixed duration and cannot use --ms")
     try:
-        board = Board(args.image.read_bytes())
+        # A nonzero D83 version after an external reset selects factory recovery.
+        demo = args.radio_demo or args.playback_demo
+        board = Board(args.image.read_bytes(), rcause=0x40 if demo else 0x10)
+        if args.radio_demo:
+            board.radio.demo()
     except (OSError, ValueError, ImportError) as error:
         parser.error(str(error))
     try:
-        board.run(args.ms)
+        if args.playback_demo:
+            for stage in playback_demo(board):
+                power = board.uc.mem_read(0x20000151, 1)[0]
+                volume = board.uc.mem_read(0x20001334, 1)[0]
+                playing = board.uc.mem_read(0x2000002E, 1) == b"0"
+                print(
+                    f"{board.ticks:5} ms  {stage}: power={power} "
+                    f"volume={volume} playing={playing}"
+                )
+        else:
+            default_ms = 11_000 if args.radio_demo else 3000
+            board.run(default_ms if args.ms is None else args.ms)
     except RuntimeError as error:
-        print(error)
+        report(board)
+        parser.exit(1, f"{error}\n")
     report(board)
 
 

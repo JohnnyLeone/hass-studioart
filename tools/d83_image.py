@@ -9,26 +9,50 @@ See docs/D83_RADIO.md.
 import argparse
 import hashlib
 import re
+import struct
 from pathlib import Path
 
 V44 = "21ed2460b3a6e0258c3a24fc7980bb83f867990a52a4449470bb93ee1aa51803"
 UPDATE = 0x26C  # file offset of the radio update in A100_ATMEL_host.bin
 UPDATE_SIZE = 100_272
 LOAD = 0x2000  # 8051 code address of each application image
-IMAGES = {"MU": (0x3100, 0x10100), "CU": (0x10100, UPDATE_SIZE)}
+HEADERS = {"boot": 0x10, "MU": 0x3000, "CU": 0x10000}
 # MOV R0..R7, #imm opcodes plus MOV A, #imm, used for the split address loads
 IMMEDIATE = {0x74, *range(0x78, 0x80)}
 
 
+def image_bounds(update: bytes, header: int) -> tuple[int, int]:
+    """Return file offsets [start, end) using the loader and application headers."""
+    if header < 0 or header + 16 > len(update):
+        raise ValueError("Missing D83 image header")
+    length, low, load, entry = struct.unpack_from("<H2x3H", update, header + 1)
+    start = (header & ~0xFFFF) | low
+    end = start + length
+    if not load <= entry < load + length or end > len(update):
+        raise ValueError("Invalid D83 initial load")
+    if load == LOAD:
+        # Two copies of the continuation descriptor at code 0x2020 and 0x2026.
+        if (
+            length < 0x2C
+            or update[start + 32 : start + 38] != update[start + 38 : start + 44]
+        ):
+            raise ValueError("Inconsistent D83 continuation descriptors")
+        resume, last = struct.unpack_from("<HH", update, start + 32)
+        end = start + last - load + 1
+        if resume != load + length or last < resume or end > len(update):
+            raise ValueError("Invalid D83 continuation range")
+    return start, end
+
+
 def split(host: bytes) -> dict[str, bytes]:
-    """Return the bootloader and the two application images."""
+    """Return only the loaded images, excluding storage records and padding."""
     if hashlib.sha256(host).hexdigest() != V44:
         raise ValueError("Expected the carved 243,028-byte A100 V44 controller image")
     update = host[UPDATE : UPDATE + UPDATE_SIZE]
-    parts = {"boot": update[: IMAGES["MU"][0]]}
-    for name, (start, end) in IMAGES.items():
-        parts[name] = update[start:end]
-    return parts
+    return {
+        name: update[slice(*image_bounds(update, header))]
+        for name, header in HEADERS.items()
+    }
 
 
 def strings(image: bytes, minimum: int = 3):
@@ -95,10 +119,8 @@ def command_switches(image: bytes):
 
 def report(host: bytes) -> None:
     parts = split(host)
-    print(
-        f"Bootloader {len(parts['boot'])} bytes: {parts['boot'][0x15F:0x184].decode()}"
-    )
-    for name in IMAGES:
+    print(f"Bootloader {len(parts['boot'])} bytes: {parts['boot'][0x5F:0x84].decode()}")
+    for name in ("MU", "CU"):
         image = parts[name]
         entry = image[1] << 8 | image[2] if image[0] == 0x02 else None
         version = next(t for _, t in strings(image) if t.startswith("Revox WA"))

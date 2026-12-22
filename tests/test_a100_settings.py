@@ -81,14 +81,30 @@ def test_preset_boundaries(layout, model, starts):
 
 def test_journal_markers(layout):
     data = bytearray([255] * 4096)
-    assert layout.journal(data)["leading_records"] == 0
+    assert layout.journal(data)["last_checksum_ok"] is None
     data[0] = data[8] = data[24] = 0
     data[5] = 0xAA
     assert layout.journal(data) == {
         "leading_records": 2,
         "later_zero_marker": True,
         "unexpected_trailers": 1,
+        "checksum_errors": 2,
+        "last_checksum_ok": False,
     }
+
+
+def test_journal_checksums_do_not_change_marker_selection(layout):
+    data = bytearray([255] * 4096)
+    record = bytes.fromhex("00 ab 1e 61 04 aa d9 01")
+    data[:16] = record * 2
+    assert layout.journal(data)["checksum_errors"] == 0
+    data[2] ^= 1
+    assert layout.journal(data)["last_checksum_ok"]
+    data[15] ^= 1
+    result = layout.journal(data)
+    assert result["leading_records"] == 2
+    assert result["checksum_errors"] == 2
+    assert not result["last_checksum_ok"]
 
 
 def test_wrong_block(layout):

@@ -1773,10 +1773,23 @@ binary payloads are not printed.
 python3 tools/host_link_log.py SPEAKER_IP --live 30
 ```
 
-**Every frame is acknowledged.** After each controller frame, the LS9 sends
-an empty frame (10-byte header, length 0) with the same message ID. Only one
-port 50007 request is in flight at a time. The next one follows about
-100 ms after the controller's reply.
+**Acknowledgements depend on the command.** The log shows empty 10-byte
+replies with the same ID. It omits the outgoing status byte. In build 3957
+the normal successful SET path at `0x1A708` checks byte 13 of the message
+record. If clear, `0x1A716`–`0x1A72A` passes type 2, status 1, the original
+ID and remote, and an empty payload to `0x19D60`. This includes `IsAllowed`
+and `Play Control`. The UART writer and serializer above give the predicted
+`IsAllowed` ACK `AA AA 02 00 0B 01 83 BB 00 00`. This is a reconstruction,
+not a wire capture. The flag is set for volume and tunnel data, which skip
+this generic ACK. GET can return data directly with type 1, status 1
+(`0x1A638`). Special handlers and errors have separate paths.
+
+V44 checks the length at `0x33F02` and dispatches on ID and type at
+`0x23A40` without a global status check. An empty type 2 `0x0B` cancels
+timer 6 and runs the handover at `0x23BB2`. Volume and tunnel data check
+for nonzero length at `0x23BF6` and `0x23CE6`. The version handler at
+`0x23B16` takes type 1. Only one port 50007 request was in flight at a
+time. The next one followed about 100 ms after the controller's reply.
 
 **Port 50007 is a tunnel the controller opens.** At boot the controller
 sends `Tunnel Start` (`0x6F`) with the ASCII payload `50007`. Each port
@@ -1961,7 +1974,13 @@ to the Atmel image.
 
 **Implications for an LS9 replacement.** A `Current Time` push writes
 ASCII `0` at `0x23B98` and arms timer 11. Its callback at `0x2F47A`
-updates local state. LUCI job 11, which sends shutdown, is unrelated.
+sets the position activity byte to ASCII `2`. At `0x321D4` V44 treats
+either `Play Status` (`0x2000002F`) or position activity (`0x20000030`)
+equal to ASCII `0` as active and writes the combined result to
+`0x2000002E`. In [offline replay](CONTROLLER_REQUIREMENTS.md#playback-and-standby-replay)
+an early second tap sent another `PAUSE` even after status `2` arrived.
+After timer 11 expired, the same tap sent `RESUME`.
+LUCI job 11, which sends shutdown, is unrelated.
 Answer source requests and confirm the tunnel promptly because retry
 counts are finite.
 
@@ -2472,7 +2491,7 @@ register-style I²C slave at 7-bit address `0x40`. Each write is
 | `0xCE` | power level 0–5 | RF power (`rf power %d`) |
 | `0xCA` | `1` or `0`, then `0x1E` | Radio role: 1 = MU (secondary), 0 = CU (chief). Followed by an 800 ms wait and a radio reset. [Radio side](D83_RADIO.md#host-interface) |
 | `0xCD` | band code | Frequency band: 4 = 2.4 GHz, 5 = 5.2 GHz, 6 = 5.8 GHz. Set from the app's wireless band setting, or from the Wi-Fi channel in automatic mode (below). |
-| `0xC1` | `1`, `4` | Start pairing. `0xC1 0x00` stops it. The first data byte becomes the partner's position |
+| `0xC1` | `1`, `4` | Start pairing. The chief takes [position 4](D83_RADIO.md#what-the-a100-sends) from the second data byte. `0xC1 0x00` stops pairing |
 | `0xC2` | none | Unpair: the radio resets its link identifier to the default |
 | `0x10` | `[length] 0x0F [type] [payload …]` | Application message to the partner. Type 1 carries the settings sync, for example B100 gain and cross after a group 3 set. Type 2 carries an A100 info block (`D83 A100 default tx`). |
 
@@ -2990,7 +3009,7 @@ static analysis. No power actions were sent to investigate these branches.
 
 | Group 2 `0x4D` value | Controller path | Evidence |
 |---|---|---|
-| 0 | `0x3BC38` asks the LS9 to pause if play status is ASCII `0` and source is not 25. Arms timer 9 and builds timer status `0x028E`. | Standby and wake observed above |
+| 0 | `0x3BC38` sends `STOP` if effective status is ASCII `0` and requested source is not 25. Job 12 at `0x2850C` uses the string at `0x29040`. Arms timer 9 and builds timer status `0x028E`. | `STOP` verified in V44 emulation with source 4. AirPlay paused on the live pair above |
 | 1 | `0x3CEF4` builds `0x024E` with `{"poweroff":1}`, waits 500 ms and posts internal key `0x23`. Its handler enters power-off state 1, saves settings and requests LS9 shutdown. | Firmware only. Network wake can become unavailable |
 | 2 | `0x3A3E4` builds the same reply and waits 500 ms. It follows shutdown with the power-on sequence. | [Restart observed over USB](#a100-restart-observed-over-usb). The saved log shows `close POWER` at +2.535 s and `Open POWER` at +3.282 s |
 
