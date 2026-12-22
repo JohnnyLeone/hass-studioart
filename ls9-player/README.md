@@ -14,15 +14,88 @@ So far it contains:
 - the **Binder messages** for `libre.sourceswitch` (`src/binder.rs`): the
   service manager lookup, `PlayMySource`, `UpdatePlayerState`,
   `DisconnectMySource` and `NotifyPlaybackStopped`, and decoding of the
-  listener's callbacks into player events. Byte layouts follow the 32-bit
-  kernel ABI and ssclient's AOSP helpers, and are checked by tests
-- in-memory backends for tests (`src/fake.rs`)
-- a `probe` command that prints the kernel, architecture, binary size and
-  memory use, for the first run on the speaker
+  listener's callbacks into player events
+- the **Binder transport** (`src/transport.rs`): `BC_*`/`BR_*` encoding and
+  parsing, the call loop with nested listener callbacks, reference-count
+  acknowledgements and buffer frees, as AOSP's `binder_call` and
+  `binder_parse` in ssclient do. `BinderFocus` implements `Focus` and
+  queues callbacks as player events
+- the **ALSA layouts** (`src/alsa.rs`): tinyalsa's `hw_params` and
+  `sw_params` requests for 48 kHz stereo `S32_LE`, 4 × 1024 frames
+- the **LS9 backends** (`src/sys.rs`, built only for 32-bit Linux):
+  `/dev/binder` with its 128 KB receive mapping, and `AlsaOutput` on
+  `/dev/snd/pcmC0D0p` with tinyalsa's prepare/write/underrun handling
+- a **test tone** run (`src/tone.rs`, `src/session.rs`) that follows
+  ssclient's `tone` mode and serves callbacks between writes
+- fakes for tests (`src/fake.rs`, and `src/fake_binder.rs`, which plays the
+  kernel, the service manager and `mediaserver`)
 
-There is **no Binder transport (`/dev/binder` ioctls) and no ALSA output
-yet**. Nothing here talks to a speaker. The C [ssclient](../tools/ssclient/README.md) remains the
-reference for both.
+Byte layouts follow the LS9's 32-bit Linux 3.8 ABI and ssclient's C
+sources. Tests check every ioctl number and structure offset. The desktop
+tests run the whole Binder exchange against the scripted kernel: lookup,
+grant, denial, nested and idle callbacks, one-way callbacks, the
+interface query, failed replies, and tone runs with pause, resume and an
+AirPlay-style takeover.
+
+## On the speaker
+
+Run from `/tmp` on the chief A100 (build 3957, Linux 3.8.13-mrvl) on
+2026-12-22. `probe` found `/dev/binder` and `/dev/snd/pcmC0D0p`, and
+`selftest` passed. `tone` with the defaults:
+
+| Time | What happened |
+|---|---|
+| 0 ms | Lookup gives `libre.sourceswitch` handle 1. `PlayMySource(listener, 31)` |
+| +9 ms | Granted (reply 1). `mediaserver` logs `isAllowed waiting for host`, then `PlayMySource playing … type - 31`. `UpdatePlayerState(0)` |
+| +0.69 s | Listener callback 3, `OnVolumeChangeEvent "44"`, from `mediaserver` |
+| 1.5–5.5 s | `hw:0,0` running as `S32_LE`, 48 kHz, 2 ch, period 1024, buffer 4096. All 192,000 tone frames written. **Heard on both speakers**: the Kleernet partner follows |
+| +5.53 s | `UpdatePlayerState(1)`, then `DisconnectMySource`. `mediaserver` clears the source and logs `binderDied` when the process exits |
+
+A 60 s `tone` run (`tone 31 60`) with the touch keys and the volume
+knob, the same day:
+
+| Time | What happened |
+|---|---|
+| 0.10 s | Granted, playing. Volume callback `44` |
+| 4.48 s | Touch Play/Pause: `OnPlayControlEvent "PAUSE"`. The player stops writing and reports state 2 within 1 ms. The tone stopped |
+| 9.27 s | Touch Play/Pause: `"RESUME"`, state 0. The tone came back after the paused stream was prepared again |
+| 13.8–25.4 s | Volume turned down to 22, up to 92 and back to 38: 44 `OnVolumeChangeEvent` callbacks, about one per step of 2–4. The player records them and keeps writing full scale |
+| 33.7 / 35.0 s | Pause and resume again, mirrored the same way |
+| 46.5 / 48.5 s | `"NEXT"` and `"PREVIOUS"` arrive and are ignored (no playlist) |
+| 67.5 s | 60 s of tone written (2,880,000 frames, the paused time added on top). Stopped and released |
+
+No AirPlay session reached the speaker during that run. A second 60 s
+run tested the takeover:
+
+| Time | What happened |
+|---|---|
+| 0.08 s | Granted, playing |
+| 7.06 s | AirPlay started from a phone: `mediaserver` logs `PlayMySource … current - <ours> type - 1` and asks the controller |
+| 7.19 s | Our listener gets callback 1 (stop). The player closes `hw:0,0` and sends `NotifyPlaybackStopped`, which returns 0, 2 ms later. No `DisconnectMySource` |
+| +60 ms after the request | `mediaserver` logs `SS Notify Playback stopage` and grants AirPlay (`playing … type - 1`). The player exits (`binderDied`) |
+| 9.2 s after the grant | AirPlay releases the output itself |
+
+So the Rust player hands over to AirPlay the way ssclient and the stock
+renderers do.
+
+No binder errors in `dmesg`. The kernel reports `VmSize` 616 kB for the
+process. `VmRSS` and `VmHWM` read 4 kB both from inside and from outside
+the process, so that counter can't be trusted on this kernel.
+
+The first attempt failed: `PlayMySource` got `BR_FAILED_REPLY`, and
+`dmesg` showed `refcount change on invalid ref 1` and `got transaction to
+invalid handle`. The client had freed the lookup reply before acquiring the
+handle. Freeing a buffer releases the references it carries, so the only
+reference went with it. The client now acquires first and then frees, as
+ssclient does. The fake kernel enforces this, and a test replays the failure.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `probe` | Kernel, architecture, binary size, memory, and whether `/dev/binder` and `/dev/snd/pcmC0D0p` exist |
+| `selftest` | Scripted handover against in-memory backends |
+| `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover or the stop key, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
 
 ## Rules the state machine keeps
 
@@ -47,16 +120,19 @@ cargo run -- selftest
 cargo run -- probe
 ```
 
+`tone` refuses to run on a desktop.
+
 ## ARMv7 build for the LS9
 
 ```sh
 ./build-armv7.sh
 ```
 
-It builds in an emulated `linux/arm/v7` Alpine container, runs the tests,
-`selftest` and `probe` there, and copies the binary to `ls9-player-armv7`.
+It builds in an emulated `linux/arm/v7` Alpine container, runs clippy, the
+tests, `selftest` and `probe` there, checks that `tone` fails cleanly
+without `/dev/binder`, and copies the binary to `ls9-player-armv7`.
 The binary is a static, non-PIE musl executable (ARMv7, EABI5,
-hard-float, about 228 KB):
+hard-float, about 290 KB):
 
 - static musl avoids the LS9's glibc 2.27 and its library set
 - non-PIE: QEMU's user-mode emulation crashed the static-PIE test binary
@@ -69,8 +145,6 @@ speaker.
 
 ## Next
 
-1. Run `ls9-player-armv7 probe` and `selftest` from `/tmp` on build 3957
-   and record the size and memory use (step 2 of the plan).
-2. Add the Binder transport (`BINDER_WRITE_READ` with the messages from
-   `src/binder.rs`) and the ALSA output behind the traits, then play a
-   local clip (step 3).
+1. Test a process crash during playback and confirm stock playback can
+   resume (step 4).
+2. Play a local clip, then add Sendspin.

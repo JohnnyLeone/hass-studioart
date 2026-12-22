@@ -1,13 +1,22 @@
 //! Temporary audio player for the Libre LS9 module in the Revox STUDIOART A100.
 //!
-//! First step of docs/LS9_USERSPACE.md: the playback state machine, tested on
-//! a desktop with in-memory backends. [`binder`] builds and parses the focus
-//! service's Binder messages. The Binder transport and the ALSA output for
-//! the LS9 come next and plug in through [`player::Focus`] and
-//! [`player::Output`].
+//! Following docs/LS9_USERSPACE.md: the playback state machine
+//! ([`player`]), the focus service's Binder messages ([`binder`]) and
+//! transport ([`transport`]), ALSA layouts ([`alsa`]) and a test tone
+//! ([`tone`], [`session`]). Everything but [`sys`] is plain Rust and runs on
+//! a desktop against the fakes. [`sys`] talks to `/dev/binder` and
+//! `/dev/snd` and is built only for 32-bit Linux, where those layouts match
+//! the LS9's kernel.
 
+pub mod alsa;
 pub mod binder;
 pub mod control;
 pub mod fake;
+pub mod fake_binder;
 pub mod player;
 pub mod probe;
+pub mod session;
+#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+pub mod sys;
+pub mod tone;
+pub mod transport;
