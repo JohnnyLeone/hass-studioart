@@ -1,5 +1,9 @@
 # Replacement A100 controller: requirements
 
+Controller replacement is deferred. The [current LS9 plan](LS9_USERSPACE.md)
+keeps V44 in charge of the hardware. The emulator remains useful for
+checking the controller side of the Linux interface.
+
 This page collects what an open replacement for the A100's controller
 firmware has to do to work with the stock LS9, the stock DSP programs, the
 stock Kleernet radio and stock partner speakers. Each requirement links to
