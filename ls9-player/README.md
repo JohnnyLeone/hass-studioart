@@ -48,7 +48,7 @@ Run from `/tmp` on the chief A100 (build 3957, Linux 3.8.13-mrvl) on
 | 0 ms | Lookup gives `libre.sourceswitch` handle 1. `PlayMySource(listener, 31)` |
 | +9 ms | Granted (reply 1). `mediaserver` logs `isAllowed waiting for host`, then `PlayMySource playing … type - 31`. `UpdatePlayerState(0)` |
 | +0.69 s | Listener callback 3, `OnVolumeChangeEvent "44"`, from `mediaserver` |
-| 1.5–5.5 s | `hw:0,0` running as `S32_LE`, 48 kHz, 2 ch, period 1024, buffer 4096. All 192,000 tone frames written |
+| 1.5–5.5 s | `hw:0,0` running as `S32_LE`, 48 kHz, 2 ch, period 1024, buffer 4096. All 192,000 tone frames written. **Heard on both speakers**: the Kleernet partner follows |
 | +5.53 s | `UpdatePlayerState(1)`, then `DisconnectMySource`. `mediaserver` clears the source and logs `binderDied` when the process exits |
 
 No binder errors in `dmesg`. The kernel reports `VmSize` 616 kB for the
@@ -118,7 +118,6 @@ speaker.
 
 ## Next
 
-1. Confirm by ear that the tone plays on both speakers (Kleernet
-   partner). Check touch pause/resume and an AirPlay takeover during a
-   longer `tone` run (step 4 coexistence checks).
+1. Check touch pause/resume and an AirPlay takeover during a longer
+   `tone` run (step 4 coexistence checks).
 2. Play a local clip, then add Sendspin.
