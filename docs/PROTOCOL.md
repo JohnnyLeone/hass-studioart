@@ -246,8 +246,10 @@ boost 0. AirPlay stayed active at volume 50. The TCP replies report
 the A100's state. V44 builds its reply before sending the radio command.
 The [firmware trace](HARDWARE.md#paired-b100-controls) shows that the
 B100 saves the code, but an A100 accepting a fresh B100 info report
-can overwrite it, as can changing Bass Boost. A power cycle and acoustic
-response remain untested.
+can overwrite it, as can changing Bass Boost. Recheck `cross` after
+either partner joins or leaves. In the [offline V44 replay](CONTROLLER_REQUIREMENTS.md#dual-partner-replay),
+loss of the second A100 alone reset 42 to 70 with boost on. A live
+power cycle and acoustic response remain untested.
 
 ## Port 7777 — event/push channel
 

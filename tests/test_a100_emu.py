@@ -1,5 +1,6 @@
 """Synthetic bus tests and an optional offline V44 controller boot."""
 
+import json
 import runpy
 from pathlib import Path
 from types import SimpleNamespace
@@ -404,6 +405,69 @@ def test_unpair_during_outage_prevents_recovery(paired_radio):
     assert not radio.paired and not radio.linked and not radio.pending
 
 
+def test_independent_presence_and_unpair(paired_radio):
+    radio = paired_radio
+    sub = radio.subwoofer = emu["B100"]()
+    radio.advance(True)
+    assert read_report(radio) == b"?\xa4\x02\x01"
+    assert read_report(radio) == b"?\xa7\x09\x01"
+    assert read_report(radio) == sub.info()
+    radio.partner = False
+    for _ in range(600):
+        radio.advance(True)
+    sub.online = False
+    for _ in range(400):
+        radio.advance(True)
+    assert read_report(radio) == b"?\xa4\x01\x04"
+    assert read_report(radio) == b"?\xa4\x01\x01"
+    assert read_report(radio) == b"?\xa7\x01\x01"
+    radio_write(radio, "10 03 0f 01 01")
+    assert not radio.pending  # sub still present but unreachable
+    for _ in range(600):
+        radio.advance(True)
+    assert read_report(radio) == b"?\xa7\0\0"
+    radio.partner = sub.online = True
+    radio.advance(True)
+    assert read_report(radio) == b"?\xa4\x02\x04"
+    assert read_report(radio) == b"?\xa4\x02\x01"
+    assert read_report(radio) == b"?\xa7\x09\x01"
+    assert read_report(radio) == sub.info()
+    radio_write(radio, "c2")
+    assert read_report(radio) == b"?\xa4\x01\x04"
+    assert read_report(radio) == b"?\xa4\x01\x01"
+    assert read_report(radio) == b"?\xa7\0\0"
+    radio.advance(True)
+    assert not radio.pending and not radio.paired and radio.subwoofer is None
+
+
+def test_subwoofer_settings_and_reset():
+    sub = emu["B100"]()
+    radio = emu["AutomaticRadio"](subwoofer=sub)
+    radio.advance(True)
+    while radio.pending:
+        read_report(radio)
+    radio_write(radio, "10 0d 0f 01 05" + " 00" * 9 + " 2a")
+    assert not radio.pending and sub.cross == 14
+    for cmd, value in [(5, 42), (5, 101), (6, 50), (6, 255), (8, 0x82)]:
+        header = bytes([15, 1, cmd]) + sub.ID
+        radio_write(radio, f"10 0d {header.hex()} {value:02x}")
+        assert read_report(radio) == header
+    radio_write(radio, "10 03 0f 01 01")
+    assert read_report(radio) == (
+        bytes.fromhex("0f 01 01 0f 03 2a 32 82") + b"TESTSUB01Demo sub\0\0\0\0"
+    )
+    radio_write(radio, "10 07 0f 10 01 00 46 19 00")
+    assert not radio.pending
+    radio.advance(False)
+    assert not sub.linked
+    radio.advance(True)
+    assert read_report(radio) == b"?\xa1\x02"
+    assert read_report(radio) == b"?\xa2\x03"
+    assert read_report(radio) == b"?\xa4\x02\x01"
+    assert read_report(radio) == b"?\xa7\x01\x01"
+    assert read_report(radio)[5:8] == bytes([70, 25, 0])
+
+
 def test_radio_reports_and_active_low_ready():
     board = emu["Board"].__new__(emu["Board"])
     board.radio = bus = emu["RadioBus"]()
@@ -526,6 +590,69 @@ def test_local_controller_recovery(local_image):
         data for _, data, read in radio.log if not read and data[:1] in ([0xC1], [0xC2])
     ]
     assert commands == [[0xC1, 1, 4]]
+
+
+def test_local_controller_dual(local_image):
+    dsp = runpy.run_path(str(Path(__file__).parents[1] / "tools/a100_dsp.py"))
+    radio = emu["AutomaticRadio"](subwoofer=emu["B100"]())
+    board = emu["Board"](local_image, rcause=0x40, radio=radio)
+    # Presence mask, boost, raw crossover, new full DSP download (if any).
+    expected = {
+        "both": (9, 0, 14, "DSP20E"),
+        "boost": (9, 1, 70, "DSP21E"),
+        "custom crossover": (9, 1, 42, None),
+        "B100 only": (1, 1, 70, None),
+        "A100 back": (9, 1, 70, None),
+        "A100 only": (8, 1, 70, "DSP20E"),
+        "B100 back": (9, 1, 70, "DSP21E"),
+        "boost off": (9, 0, 14, "DSP20E"),
+    }
+    ls9_start = dsp_start = radio_start = uart_start = 0
+    for stage in emu["dual_demo"](board):
+        mask, boost, cross, program = expected.pop(stage)
+        assert board.uc.mem_read(0x20001BC5, 1)[0] == mask
+        assert board.uc.mem_read(0x20000161, 1)[0] == (boost and mask & 1)
+        lists = [
+            json.loads(p[5:])["paired"]
+            for _, msgid, p in board.ls9.received[ls9_start:]
+            if msgid == 0x70 and p[2:5] == b"\0\x03\x04"
+        ]
+        partners = {p["type"]: p for p in lists[-1]}
+        assert ("A100" in partners) == bool(mask & 8)
+        assert ("B100" in partners) == bool(mask & 1)
+        if mask & 1:
+            sub = partners["B100"]
+            assert (sub["ID"], sub["boost"], sub["cross"]) == (
+                "TESTSUB01",
+                boost,
+                cross,
+            )
+        assert radio.subwoofer.cross == cross
+        if stage == "B100 only":
+            writes = [bytes(x) for _, x, read in radio.log[radio_start:] if not read]
+            assert b"B100:crossover 42" in board.uart[5][uart_start:]
+            assert writes.index(b"\x10\x03\x0f\x01\x01") < writes.index(
+                b"\x10\x0d\x0f\x01\x05TESTSUB01\x46"
+            )
+        downloads = {
+            bytes(data)
+            for _, data, read in board.buses[0].log[dsp_start:]
+            if not read and len(data) > 100 and data[:2] in ([8, 0], [0, 0])
+        }
+        if program:
+            addr, size, params, length = dsp["PROGRAMS"][program]
+            addr -= dsp["BASE"]
+            params -= dsp["BASE"]
+            assert downloads == {
+                b"\x08\0" + local_image[addr : addr + size],
+                b"\0\0" + local_image[params : params + length],
+            }
+        else:
+            assert not downloads
+        ls9_start, dsp_start = len(board.ls9.received), len(board.buses[0].log)
+        radio_start, uart_start = len(radio.log), len(board.uart[5])
+    assert not expected
+    assert not any(x and x[0] in (0xC1, 0xC2) for _, x, read in radio.log if not read)
 
 
 def test_local_controller_radio(local_board):

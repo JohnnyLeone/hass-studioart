@@ -602,7 +602,7 @@ subcommand 5. Even a rejected value takes the reply path, so check the
 returned value. This changes the B100 crossover code. The test did not
 establish a corresponding change to the A100's own high-pass filter.
 
-**Why a custom crossover can change on reconnect (static).** The B100 saves
+**Why a custom crossover can change on reconnect.** The B100 saves
 the code, but the A100 decides what to send when the link comes back.
 
 1. B100 V15 sends a full info report on radio events `? A3 02` and
@@ -616,8 +616,13 @@ the code, but the A100 decides what to send when the link comes back.
    sends a gain correction of zero only if the magnitude exceeds 12.
 
 An ordinary settings acknowledgement lacks the full report and skips
-this path. A live power cycle has yet to confirm the sequence. Check
-the reported code after a relink before reapplying a custom cutoff.
+this path. V44 compares the **whole presence mask** at `0x2B33C`, then
+checks the B100 bit at `0x2B378`. In the [dual partner replay](CONTROLLER_REQUIREMENTS.md#dual-partner-replay),
+losing just the A100 changed the mask from `09` to `01`. V44 sent
+`10 03 0F 01 01`, logged `B100:crossover 42` from the simulated sub,
+then sent `10 0D 0F 01 05` + ID + `46` (70 decimal) with boost on.
+The B100 stayed connected and V44 did not reload its own DSP. A live
+relink remains untested.
 
 **Where the crossover frequency is decided (static, 2026-12-20).** The
 A100 side passes the code through unchanged:

@@ -18,7 +18,7 @@ The Home Assistant integration is the practical result along the way.
 | A100 DSP (programs, map, dynamics) | ✅ Reconstructed | [HARDWARE.md](HARDWARE.md#a100-dsp-chip-and-programs) |
 | Kleernet radio (commands, pairing, storage) | 🟡 V44 pairing, presence changes and three-second info retry verified offline. Radio tick period unmeasured | [D83_RADIO.md](D83_RADIO.md#link-loss-and-recovery-on-the-chief) |
 | B100 subwoofer | ✅ Decoded, simulator | [HARDWARE.md](HARDWARE.md#b100-firmware-v15) |
-| Controller emulator | 🟡 Stock V44 handles link loss, automatic reconnection and A100 partner recovery after app restart, pairing timeout, lost LS9 ACKs, touch playback and standby | [Link recovery](CONTROLLER_REQUIREMENTS.md#link-loss-and-recovery) · [Retries](CONTROLLER_REQUIREMENTS.md#automatic-radio-and-lost-acknowledgements) · [Playback and standby](CONTROLLER_REQUIREMENTS.md#playback-and-standby-replay) |
+| Controller emulator | 🟡 Verified independent A100 and B100 outages, DSP downloads and crossover reset on V44. Also covers restart, pairing timeout, lost ACKs, touch playback and standby | [Dual partners](CONTROLLER_REQUIREMENTS.md#dual-partner-replay) · [Link recovery](CONTROLLER_REQUIREMENTS.md#link-loss-and-recovery) · [Retries](CONTROLLER_REQUIREMENTS.md#automatic-radio-and-lost-acknowledgements) · [Playback and standby](CONTROLLER_REQUIREMENTS.md#playback-and-standby-replay) |
 | Replacement controller requirements | 🟡 First version | [CONTROLLER_REQUIREMENTS.md](CONTROLLER_REQUIREMENTS.md) |
 | Recovery path (SWD or bootloader) | ⛔ Not started, needs the board | — |
 | Replacement controller firmware | ⬜ Not started | — |
@@ -26,7 +26,7 @@ The Home Assistant integration is the practical result along the way.
 ## Next steps
 
 1. Measure the D83 tick period and check LS9 reply bytes on the UART.
-   Test independent A100 and B100 presence changes on the same chief.
+   Replay delayed B100 info replies and a chief restart with both partners.
 2. Open an A100 and locate the controller's SWD pads. Read out the
    bootloader without writing.
 3. Start the replacement firmware skeleton against the emulator.
