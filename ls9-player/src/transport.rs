@@ -547,7 +547,11 @@ impl<D: Driver> BinderFocus<D> {
 
 impl<D: Driver> Focus for BinderFocus<D> {
     fn request(&mut self, source: u32) -> Result<bool, Error> {
-        Ok(self.focus_call(FocusCall::PlayMySource(source))? == Some(1))
+        let granted = self.focus_call(FocusCall::PlayMySource(source))? == Some(1);
+        if granted {
+            self.say(&crate::supervisor::claimed_line(source));
+        }
+        Ok(granted)
     }
 
     fn report(&mut self, state: Reported) -> Result<(), Error> {
@@ -557,10 +561,12 @@ impl<D: Driver> Focus for BinderFocus<D> {
 
     fn release(&mut self) {
         let _ = self.focus_call(FocusCall::DisconnectMySource);
+        self.say(crate::supervisor::RELEASED_LINE);
     }
 
     fn notify_stopped(&mut self) {
         let _ = self.focus_call(FocusCall::NotifyPlaybackStopped);
+        self.say(crate::supervisor::RELEASED_LINE);
     }
 }
 

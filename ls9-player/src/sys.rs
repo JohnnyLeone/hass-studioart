@@ -10,6 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::raw::{c_int, c_short, c_uint, c_ulong};
 use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::alsa::{self, PcmConfig};
 use crate::player::{Error, Format, Output};
@@ -39,6 +40,40 @@ extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
+    fn signal(signum: c_int, handler: usize) -> usize;
+    fn kill(pid: c_int, signum: c_int) -> c_int;
+}
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGTERM: i32 = 15;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_: c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Turn SIGHUP, SIGINT and SIGTERM into a flag, so the player can report
+/// stopped and release instead of dying with the output held.
+pub fn catch_stop_signals() {
+    for signum in [SIGHUP, SIGINT, SIGTERM] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe {
+            signal(signum, on_stop_signal as extern "C" fn(c_int) as usize);
+        }
+    }
+}
+
+/// A stop signal has arrived.
+pub fn stop_requested() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+/// Send `signum` to process `pid`.
+pub fn send_signal(pid: u32, signum: i32) -> bool {
+    // SAFETY: plain kill(2).
+    unsafe { kill(pid as c_int, signum) == 0 }
 }
 
 const PROT_READ: c_int = 1;

@@ -1,0 +1,160 @@
+//! Crash recovery for the player process.
+//!
+//! On the A100, a player that dies while holding the output leaves the V44
+//! controller with a stale source: `mediaserver` clears its own focus on
+//! `binderDied` but sends the controller neither `Play Status` 1 nor
+//! `Current Source` 0 (crash test, 2026-12-22). The next stock renderer
+//! still gets the output, but until then the amplifier stays unmuted with
+//! no audio and the app shows our source as playing.
+//!
+//! `ls9-player supervise <command> …` runs the player as a child and reads
+//! its log. The focus client logs a line when it gains the output and when
+//! it gives it up. If the child exits while holding the output, the
+//! supervisor claims the same source and releases it at once, which sends
+//! the controller the stop and source-clear messages a clean exit would
+//! have sent.
+//!
+//! It recovers only when the child held the output at exit and nobody else
+//! has opened the PCM since. A claim when another renderer is playing would
+//! take the output away from it.
+
+use crate::player::{Error, Focus, Reported};
+
+const CLAIMED_PREFIX: &str = "state: claimed source=";
+/// Logged by the focus client after `DisconnectMySource` or
+/// `NotifyPlaybackStopped`.
+pub const RELEASED_LINE: &str = "state: released";
+
+/// Logged by the focus client when `PlayMySource` is granted.
+pub fn claimed_line(source: u32) -> String {
+    format!("{CLAIMED_PREFIX}{source}")
+}
+
+/// Follows the child's log to know whether it holds the output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tracker {
+    held: Option<u32>,
+}
+
+impl Tracker {
+    /// Feed one log line. Lines may carry a timestamp before the marker.
+    pub fn observe(&mut self, line: &str) {
+        if let Some(at) = line.find(CLAIMED_PREFIX) {
+            let rest = &line[at + CLAIMED_PREFIX.len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(source) = digits.parse() {
+                self.held = Some(source);
+            }
+        } else if line.trim_end().ends_with(RELEASED_LINE) {
+            self.held = None;
+        }
+    }
+
+    /// The source the child holds, if any.
+    pub fn held(&self) -> Option<u32> {
+        self.held
+    }
+}
+
+/// Whether another process has the PCM open, from
+/// `/proc/asound/card0/pcm0p/sub0/status`. "closed" means free.
+pub fn pcm_busy(status: &str) -> bool {
+    !status.trim_start().starts_with("closed")
+}
+
+/// What recovery did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// The child had released the output.
+    NotNeeded,
+    /// Another renderer has the PCM open: left alone.
+    OutputBusy,
+    /// Claimed, reported stopped and released.
+    Cleared,
+    /// The service refused the claim: another renderer holds the focus.
+    Denied,
+}
+
+/// Decide and, if needed, clear the stale source: claim `held`, report
+/// stopped and release. `focus` is only touched when recovery runs.
+pub fn recover<F: Focus>(
+    held: Option<u32>,
+    pcm_status: &str,
+    focus: impl FnOnce() -> Result<F, Error>,
+) -> Result<Recovery, Error> {
+    let Some(source) = held else {
+        return Ok(Recovery::NotNeeded);
+    };
+    if pcm_busy(pcm_status) {
+        return Ok(Recovery::OutputBusy);
+    }
+    let mut focus = focus()?;
+    if !focus.request(source)? {
+        return Ok(Recovery::Denied);
+    }
+    let _ = focus.report(Reported::Stopped);
+    focus.release();
+    Ok(Recovery::Cleared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{self, Call, FakeFocus};
+
+    #[test]
+    fn tracker_follows_claim_and_release_lines() {
+        let mut t = Tracker::default();
+        t.observe("  0.009 PlayMySource(31) returned Some(1)");
+        assert_eq!(t.held(), None);
+        t.observe(&format!("  0.009 {}", claimed_line(31)));
+        assert_eq!(t.held(), Some(31));
+        t.observe("  0.686 callback code 0x3 from pid 1074: Event(Volume(44))");
+        assert_eq!(t.held(), Some(31));
+        t.observe(&format!("  5.529 {RELEASED_LINE}"));
+        assert_eq!(t.held(), None);
+        t.observe(&claimed_line(7));
+        assert_eq!(t.held(), Some(7));
+    }
+
+    #[test]
+    fn pcm_status_closed_means_free() {
+        assert!(!pcm_busy("closed\n"));
+        assert!(pcm_busy("state: RUNNING\nowner_pid   : 1217\n"));
+    }
+
+    #[test]
+    fn nothing_happens_without_a_held_source_or_with_a_busy_pcm() {
+        let log = fake::log();
+        let never = || -> Result<FakeFocus, Error> { panic!("must not connect") };
+        assert_eq!(recover(None, "closed", never), Ok(Recovery::NotNeeded));
+        assert_eq!(
+            recover(Some(31), "state: RUNNING", never),
+            Ok(Recovery::OutputBusy)
+        );
+        assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn stale_source_is_claimed_reported_stopped_and_released() {
+        let log = fake::log();
+        let result = recover(Some(31), "closed", || Ok(FakeFocus::granting(&log)));
+        assert_eq!(result, Ok(Recovery::Cleared));
+        assert_eq!(
+            *log.borrow(),
+            [
+                Call::Request(31),
+                Call::Report(Reported::Stopped),
+                Call::Release
+            ]
+        );
+    }
+
+    #[test]
+    fn a_denied_claim_is_left_alone() {
+        let log = fake::log();
+        let result = recover(Some(31), "closed", || Ok(FakeFocus::denying(&log)));
+        assert_eq!(result, Ok(Recovery::Denied));
+        assert_eq!(*log.borrow(), [Call::Request(31)]);
+    }
+}

@@ -52,11 +52,13 @@ const PERIOD_FRAMES: usize = 1024;
 
 /// Claim the output, report playing, wait for the unmute, play the tone
 /// while serving callbacks, then report stopped and release. Ends early
-/// when the service takes the output away or the user presses stop.
+/// when the service takes the output away, the user presses stop, or
+/// `should_stop` turns true (a signal), always releasing cleanly.
 pub fn play_tone<D: Driver, O: Output>(
     focus: BinderFocus<D>,
     output: O,
     options: ToneOptions,
+    should_stop: &dyn Fn() -> bool,
 ) -> Result<ToneOutcome, Error> {
     let mut player = Player::new(focus, output).with_source(options.source);
     let mut events = Vec::new();
@@ -70,7 +72,7 @@ pub fn play_tone<D: Driver, O: Output>(
                 serve_error = Some(error);
                 break;
             }
-            if left.is_zero() {
+            if left.is_zero() || should_stop() {
                 break;
             }
         }
@@ -94,7 +96,9 @@ pub fn play_tone<D: Driver, O: Output>(
     let mut frames = 0u64;
     let mut tail = options.tail_frames;
     while player.state() != State::Idle {
-        if player.state() == State::Paused {
+        if should_stop() {
+            player.stop();
+        } else if player.state() == State::Paused {
             player.focus_mut().serve(250)?;
         } else if tone.remaining() > 0 {
             let count = tone.fill(&mut buf, PERIOD_FRAMES);

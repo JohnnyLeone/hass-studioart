@@ -27,6 +27,9 @@ So far it contains:
   `/dev/snd/pcmC0D0p` with tinyalsa's prepare/write/underrun handling
 - a **test tone** run (`src/tone.rs`, `src/session.rs`) that follows
   ssclient's `tone` mode and serves callbacks between writes
+- **crash recovery** (`src/supervisor.rs`): follows the player's log to
+  know whether it holds the output, and after an unclean exit claims and
+  releases once so the controller learns playback stopped
 - fakes for tests (`src/fake.rs`, and `src/fake_binder.rs`, which plays the
   kernel, the service manager and `mediaserver`)
 
@@ -92,9 +95,24 @@ A crash leaves the output usable: the next stock renderer gets it at once,
 with no stop callback to the dead listener. Until then the controller still
 holds source 31 as playing, with the amplifier unmuted and no audio.
 A clean release (`UpdatePlayerState(1)`, then `DisconnectMySource`) sends
-`Play Status` 1 and `Current Source` 0 instead. A supervisor that restarts
-the player, or claims and releases once after an unclean exit, would clear
-that state.
+`Play Status` 1 and `Current Source` 0 instead.
+
+**Supervisor.** `supervise tone 31 60`, then `kill -9` of the child 5 s in:
+
+| Time | What happened |
+|---|---|
+| 5.31 s | Child killed while holding source 31. `mediaserver` logs `binderDied` at once |
+| +250 ms | The supervisor claims source 31: `PlayMySource … current - (nil)`, granted in 10 ms. `Current Source` 31 goes to the controller |
+| +0 ms | `UpdatePlayerState(1)`: `Play Status` 1. `DisconnectMySource`: `Current Source` 0. The supervisor exits |
+
+So after a crash the controller gets the same stop and source-clear
+messages as after a clean exit, about 260 ms later. No binder errors.
+
+`kill` (SIGTERM) on the supervisor 4 s in: it forwards SIGTERM, and the child
+reports stopped, releases and exits with code 0 within 20 ms. The supervisor
+sees the release and does not need to recover. `kill -2` (SIGINT) on a bare
+`tone` stops it the same way. The LS9's shell is `ash`, and its `kill -INT`
+didn't deliver the signal, so use the numbers.
 
 No binder errors in `dmesg`. The kernel reports `VmSize` 616 kB for the
 process. `VmRSS` and `VmHWM` read 4 kB both from inside and from outside
@@ -113,7 +131,8 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 |---|---|
 | `probe` | Kernel, architecture, binary size, memory, and whether `/dev/binder` and `/dev/snd/pcmC0D0p` exist |
 | `selftest` | Scripted handover against in-memory backends |
-| `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover or the stop key, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
+| `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover, the stop key, or SIGINT, SIGTERM or SIGHUP, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
+| `supervise <command> …` | LS9 only. Run `ls9-player <command> …` as a child and pass its output through. Forward SIGINT, SIGTERM and SIGHUP to it as SIGTERM. If the child exits while holding the output and no other process has the PCM open, wait 250 ms, then claim the same source, report stopped and release. Exits with the child's code |
 
 ## Rules the state machine keeps
 
@@ -150,7 +169,7 @@ It builds in an emulated `linux/arm/v7` Alpine container, runs clippy, the
 tests, `selftest` and `probe` there, checks that `tone` fails cleanly
 without `/dev/binder`, and copies the binary to `ls9-player-armv7`.
 The binary is a static, non-PIE musl executable (ARMv7, EABI5,
-hard-float, about 290 KB):
+hard-float, about 350 KB):
 
 - static musl avoids the LS9's glibc 2.27 and its library set
 - non-PIE: QEMU's user-mode emulation crashed the static-PIE test binary
@@ -163,6 +182,7 @@ speaker.
 
 ## Next
 
-1. Decide how to clear the controller's state after a crash: a
-   supervisor that restarts the player, or claims and releases once.
-2. Play a local clip, then add Sendspin.
+1. Play a local clip, then add Sendspin. Run the player under
+   `supervise`.
+2. Restart policy and start at boot come later, after the coexistence
+   tests and with rollback (docs/LS9_USERSPACE.md).
