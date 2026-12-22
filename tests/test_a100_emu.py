@@ -127,6 +127,26 @@ def test_ls9_ack_and_get_reply(peer):
     assert not rx  # flagged IDs skip the normal SET acknowledgement
 
 
+def test_ls9_restart_stops_old_stream_and_rearms_ready(peer):
+    board = peer.board
+    for _ in range(2):
+        board.uart[5] += b"Open POWER..."
+        peer.service()
+        board.ticks += 500
+        peer.service()
+        peer.service()
+        assert [i for _, i, _ in emu["luci_frames"](board.rx[4])] == [0xAAAA, 0x7C]
+        peer.request_playback(4)
+        board.uart[4].extend(peer.frame(2, 0x0B, b"1"))
+        peer.service()
+        assert peer.playback_enabled
+        board.rx[4].clear()
+        board.uart[5] += b"close POWER..."
+        board.ticks += 1000
+        peer.service()
+        assert not board.rx[4] and not peer.playback_enabled
+
+
 def test_ls9_playback_feedback(peer):
     def exchange(data=b"", elapsed=0):
         peer.board.uart[4].extend(data)
@@ -309,6 +329,81 @@ def test_automatic_radio_pairing_timeout_restart_and_cancel():
     assert not radio.pending and not radio.linked
 
 
+@pytest.fixture
+def paired_radio():
+    radio = emu["AutomaticRadio"](tick_ms=2)
+    radio.advance(True)
+    radio_write(radio, "c1 01 04")
+    for _ in range(200):
+        radio.advance(True)
+    while radio.pending:
+        read_report(radio)
+    assert radio.paired and radio.linked
+    return radio
+
+
+def test_link_loss_and_presence_expiry(paired_radio):
+    radio = paired_radio
+    for duration in (999, 1000):
+        radio.partner = False
+        for _ in range(duration):
+            radio.advance(True)
+        assert read_report(radio) == b"?\xa4\x01\x04"
+        assert radio.paired and not radio.linked
+        if duration == 1000:
+            assert read_report(radio) == b"?\xa7\0\0"
+        assert not radio.pending
+        radio.partner = True
+        for _ in range(1100):
+            radio.advance(True)
+        assert read_report(radio) == b"?\xa4\x02\x04"
+        if duration == 1000:
+            assert read_report(radio) == b"?\xa7\x08\0"
+        assert radio.linked and not radio.pending
+
+
+def test_radio_reset_retains_pairing_and_waits_for_info_exchange(paired_radio):
+    radio = paired_radio
+    radio.partner = False
+    radio.advance(True)
+    radio.advance(False)
+    assert radio.paired and not radio.pending and not radio.linked
+    radio.advance(True)
+    assert read_report(radio) == b"?\xa1\x02"
+    assert read_report(radio) == b"?\xa2\x03"
+    assert not radio.pending
+    radio.partner = True
+    radio.advance(True)
+    assert read_report(radio) == b"?\xa4\x02\x04"
+    assert read_report(radio) == b"?\xa7\x08\0"
+    info = "10 1c 0f 02 01" + " 00" * 25
+    radio.respond_info = False
+    radio_write(radio, info)
+    radio.respond_info = True
+    radio_write(radio, info[:-3])
+    assert not radio.pending
+    radio_write(radio, info)
+    assert read_report(radio).startswith(b"\x0f\x02\x01SIM000001")
+    assert not radio.pending
+
+
+def test_unpair_during_outage_prevents_recovery(paired_radio):
+    radio = paired_radio
+    radio.partner = False
+    radio.advance(True)
+    radio_write(radio, "c2")
+    assert read_report(radio) == b"?\xa4\x01\x04"
+    assert read_report(radio) == b"?\xa7\0\0"
+    radio.partner = True
+    radio.advance(True)
+    assert not radio.pending
+    radio.advance(False)
+    radio.advance(True)
+    read_report(radio)
+    read_report(radio)
+    assert not radio.paired and not radio.linked and not radio.pending
+
+
 def test_radio_reports_and_active_low_ready():
     board = emu["Board"].__new__(emu["Board"])
     board.radio = bus = emu["RadioBus"]()
@@ -385,6 +480,52 @@ def test_local_controller_retry(local_image):
     assert len(lost) == 7
     assert all(990 <= lost[i + 1] - lost[i] <= 1010 for i in range(5))
     assert b'"source":1,"state":1' in board.uart[5]
+
+
+def test_local_controller_recovery(local_image):
+    radio = emu["AutomaticRadio"]()
+    board = emu["Board"](local_image, rcause=0x40, radio=radio)
+    states = {}
+    requests = {}
+    lists = {}
+    start = 0
+    for stage in emu["recovery_demo"](board):
+        assert radio.paired
+        status = board.uc.mem_read(0x20001BC0, 10)
+        partner = board.uc.mem_read(0x20001B8C, 34)
+        states[stage] = (status[3], status[5], partner[0x1C], partner[0x21])
+        requests[stage] = sum(
+            data[:5] == [0x10, 0x1C, 0x0F, 2, 1]
+            for _, data, read in radio.log
+            if not read
+        )
+        lists[stage] = [
+            p[5:]
+            for _, msgid, p in board.ls9.received[start:]
+            if msgid == 0x70 and p[2:5] == b"\0\x03\x04"
+        ]
+        start = len(board.ls9.received)
+        if stage == "restarting":
+            assert not radio.running and not radio.linked
+            assert partner == bytes(34)
+
+    for stage in ("paired", "reconnected", "restored"):
+        assert states[stage] == (2, 8, 1, 1)
+        assert b'"name":"Demo partner","ID":"SIM000001"' in lists[stage][-1]
+    assert states["brief loss"] == (1, 8, 1, 1)
+    assert states["brief recovery"] == states["paired"]
+    assert states["expired"] == (1, 0, 0, 0)
+    assert b'"paired":[]' in lists["expired"][-1]
+    assert states["awaiting info"] == (2, 8, 1, 0)
+    assert requests["awaiting info"] == requests["expired"] + 1
+    assert requests["reconnected"] == requests["awaiting info"] + 1
+    assert requests["restored"] > requests["restarting"]
+    assert board.uart[5].count(b"LS9 Reboot OK") == 2
+    assert board.uart[5].count(b"D83_pair_success") == 1
+    commands = [
+        data for _, data, read in radio.log if not read and data[:1] in ([0xC1], [0xC2])
+    ]
+    assert commands == [[0xC1, 1, 4]]
 
 
 def test_local_controller_radio(local_board):

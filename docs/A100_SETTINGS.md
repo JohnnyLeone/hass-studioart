@@ -178,8 +178,11 @@ page was found. The following **relative** offsets come from Atmel.
 Unassigned offsets remain unknown. Atmel `0x2B350` tests status byte
 `0x20001BC5` against `0x0C` for an A100 and bit 0 for a subwoofer.
 `0x2B3AA` retries missing information. `0x3B05C` invalidates the presence
-and info flags. A partner responding after restart can thus repopulate
-[the app's partner list](PROTOCOL.md) without a stored copy of that list.
+and info flags. In [offline V44 replay](CONTROLLER_REQUIREMENTS.md#link-loss-and-recovery),
+an empty A7 mask cleared both flags while the old name and serial remained
+in RAM. The app restart cleared the identity bytes too. After the radio
+reopened, a synthetic peer restored [the app's partner list](PROTOCOL.md)
+through the information exchange, without another pairing command.
 
 ### D83 nonvolatile storage
 

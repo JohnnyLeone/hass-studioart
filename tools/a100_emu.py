@@ -217,6 +217,9 @@ class RadioBus(I2CBus):
         self.enqueue(bytes.fromhex("3f a3 02 04"))  # pairing succeeded
         self.enqueue(bytes.fromhex("3f a4 02 04"))  # link up
         self.enqueue(bytes.fromhex("3f a7 08 00"))  # position 4 present
+        self.partner_info()
+
+    def partner_info(self) -> None:
         name = b"Demo partner".ljust(15, b"\0")
         self.enqueue(b"\x0f\x02\x01SIM000001" + name + b"\x04")
 
@@ -232,7 +235,11 @@ class AutomaticRadio(RadioBus):
         self.partner = partner
         self.role = self.saved_role = 2 if chief else 1
         self.running = False
+        self.paired = False  # retained chief association, independent of link
         self.linked = False
+        self.missing_ms = 0
+        self.respond_info = True
+        self.awaiting_info = False
         self.position = 4
         self.elapsed: int | None = None
 
@@ -242,12 +249,18 @@ class AutomaticRadio(RadioBus):
             self.running = enabled
             self.elapsed = None
             self.linked = False
+            self.missing_ms = 0
+            self.awaiting_info = False
             self.pending.clear()
             self.response = b""
             if enabled:
                 self.role = self.saved_role
                 self.enqueue(bytes([0x3F, 0xA1, self.role]))
                 self.enqueue(b"\x3f\xa2\x03")
+        if not enabled:
+            return
+        if self.paired and self.role == 2:
+            self._update_link()
         if self.elapsed is None:
             return
         self.elapsed += 1
@@ -261,8 +274,30 @@ class AutomaticRadio(RadioBus):
             and self.elapsed % (100 * self.tick_ms) == 0
         ):
             self.elapsed = None
+            self.paired = True
             self.linked = True
+            self.missing_ms = 0
+            self.awaiting_info = False
             self.partner_reports()
+
+    def _update_link(self) -> None:
+        """A4 tracks the link. A7 expires five divided ticks after loss."""
+        if not self.partner:
+            if self.linked:
+                self.linked = False
+                self.enqueue(b"\x3f\xa4\x01\x04")
+                self.missing_ms = 5 * 100 * self.tick_ms
+            if self.missing_ms:
+                self.missing_ms -= 1
+                if not self.missing_ms:
+                    self.enqueue(b"\x3f\xa7\x00\x00")
+        elif not self.linked and self.elapsed is None:
+            self.linked = True
+            self.enqueue(b"\x3f\xa4\x02\x04")
+            if not self.missing_ms:
+                self.enqueue(b"\x3f\xa7\x08\x00")
+                self.awaiting_info = True
+            self.missing_ms = 0
 
     def stop_pairing(self) -> None:
         self.elapsed = None
@@ -284,10 +319,23 @@ class AutomaticRadio(RadioBus):
                     self.enqueue(bytes([0x3F, 0xA3, 3, position]))
                 case [0xC2]:
                     self.elapsed = None
+                    self.paired = False
                     if self.linked:
-                        self.linked = False
                         self.enqueue(b"\x3f\xa4\x01\x04")
+                    if self.linked or self.missing_ms:
                         self.enqueue(b"\x3f\xa7\x00\x00")
+                    self.linked = False
+                    self.missing_ms = 0
+                    self.awaiting_info = False
+                case [0x10, 0x1C, 0x0F, 2, 1, *data] if len(data) == 25:
+                    if (
+                        self.linked
+                        and self.partner
+                        and self.awaiting_info
+                        and self.respond_info
+                    ):
+                        self.partner_info()
+                        self.awaiting_info = False
         super().finish()
 
 
@@ -616,6 +664,7 @@ class LS9:
         self.parsed = 0
         self.ready_at: int | None = None
         self.ready_sent = False
+        self.power_cursor = 0
         self.ready_delay_ms = ready_delay_ms
         self.received: list[tuple[int, int, bytes]] = []
         self.ack_losses: dict[int, int] = {}
@@ -693,13 +742,28 @@ class LS9:
             self.received.append((kind, msgid, payload))
             self.parsed = end
             self._respond(kind, msgid, payload)
+        # A V44 app restart closes and reopens power on the same board.
+        console = self.board.uart[5]
+        if self.ready_at is not None:
+            closed = console.find(b"close POWER", self.power_cursor)
+            if closed >= 0:
+                self.power_cursor = closed + len(b"close POWER")
+                self.ready_at = self.next_position = self.pending_source = None
+                self.ready_sent = self.playback_enabled = False
+        if self.ready_at is None:
+            opened = console.find(b"Open POWER", self.power_cursor)
+            if opened >= 0:
+                self.power_cursor = opened + len(b"Open POWER")
+                self.ready_at = self.board.ticks + self.ready_delay_ms
         if self.next_position is not None and self.board.ticks >= self.next_position:
             self.send(self.frame(2, 0x31, str(self.position_ms).encode()))
             self.position_ms += 1000
             self.next_position = self.board.ticks + 1000
-        if self.ready_at is None and b"Open POWER" in self.board.uart[5]:
-            self.ready_at = self.board.ticks + self.ready_delay_ms
-        if not self.ready_sent and self.ready_at and self.board.ticks >= self.ready_at:
+        if (
+            not self.ready_sent
+            and self.ready_at is not None
+            and self.board.ticks >= self.ready_at
+        ):
             self.send(self.frame(0x02, 0xAAAA, bytes(5)))  # UART_READY
             self.send(self.frame(0x02, 0x7C, b"0#1,0#2,0#3,0#4,0"))  # netstatus
             self.ready_sent = True
@@ -800,6 +864,36 @@ def retry_demo(board: Board):
     yield "pairing retry"
 
 
+def recovery_demo(board: Board):
+    """Pair once, lose the link, then restart V44 through the app tunnel."""
+    radio = board.radio
+    board.run(11_000)
+    board.ls9.send(LS9.frame(2, 0x70, bytes.fromhex("00 03 00 03 01")))
+    board.run(1600)
+    yield "paired"
+    radio.partner = False
+    board.run(300)
+    yield "brief loss"
+    radio.partner = True
+    board.run(700)
+    yield "brief recovery"
+    radio.partner = False
+    board.run(1400)
+    yield "expired"
+    radio.respond_info = False
+    radio.partner = True
+    board.run(1200)
+    yield "awaiting info"
+    radio.respond_info = True
+    board.run(3000)
+    yield "reconnected"
+    board.ls9.send(LS9.frame(2, 0x70, bytes.fromhex("00 04 00 02 4D 02")))
+    board.run(4000)
+    yield "restarting"
+    board.run(8500)
+    yield "restored"
+
+
 def report(board: Board) -> None:
     console = board.uart[5].decode("latin1")
     print(f"Emulated {board.ticks} ms")
@@ -838,15 +932,23 @@ def main() -> None:
         action="store_true",
         help="exercise D83 role change, pairing timeout and lost LS9 acknowledgements",
     )
+    demos.add_argument(
+        "--recovery-demo",
+        action="store_true",
+        help="lose and recover a paired A100 link, then restart the controller",
+    )
     args = parser.parse_args()
-    if (args.playback_demo or args.retry_demo) and args.ms is not None:
-        parser.error(
-            "playback and retry demos have fixed durations and cannot use --ms"
-        )
+    fixed_demo = args.playback_demo or args.retry_demo or args.recovery_demo
+    if fixed_demo and args.ms is not None:
+        parser.error("--ms is only available for plain boot and --radio-demo")
     try:
         # A nonzero D83 version after an external reset selects factory recovery.
-        demo = args.radio_demo or args.playback_demo or args.retry_demo
-        radio = AutomaticRadio(chief=False, partner=False) if args.retry_demo else None
+        demo = args.radio_demo or fixed_demo
+        radio = None
+        if args.retry_demo:
+            radio = AutomaticRadio(chief=False, partner=False)
+        elif args.recovery_demo:
+            radio = AutomaticRadio()
         board = Board(
             args.image.read_bytes(), rcause=0x40 if demo else 0x10, radio=radio
         )
@@ -855,7 +957,16 @@ def main() -> None:
     except (OSError, ValueError, ImportError) as error:
         parser.error(str(error))
     try:
-        if args.retry_demo:
+        if args.recovery_demo:
+            for stage in recovery_demo(board):
+                status = board.uc.mem_read(0x20001BC0, 10)
+                partner = board.uc.mem_read(0x20001B8C, 34)
+                print(
+                    f"{board.ticks:5} ms  {stage}: A4={status[3]} "
+                    f"mask={status[5]:02X} present={partner[0x1C]} "
+                    f"info={partner[0x21]} paired={board.radio.paired}"
+                )
+        elif args.retry_demo:
             for stage in retry_demo(board):
                 status = board.uc.mem_read(0x20001BC0, 10)
                 requests = board.ls9.received.count((2, 0x0B, b"1"))
