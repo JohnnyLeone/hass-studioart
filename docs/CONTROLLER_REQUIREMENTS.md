@@ -297,15 +297,49 @@ two partner flags alongside the radio model's retained pairing.
 
 `AutomaticRadio.partner` controls reachability. Pairing survives a reset
 of the same model instance, and `C2` forgets it even during an outage.
-The model uses a boolean for one chief association and a fixed peer
-identity. It does not persist a D83 flash journal across emulator runs.
+The model uses a boolean for the A100 association and an optional B100
+with a fixed ID. It does not persist a D83 flash journal across emulator runs.
 At the default assumed clock the mask expires after 500 ms. A returning
 peer is reachable immediately. Both are model choices.
 
+### Dual partner replay
+
+Run V44 as chief with two previously paired partners. The demo sends
+group 3 commands through the emulated LS9 and polls paired status after
+each step.
+
+```sh
+/tmp/a100-emu/bin/python tools/a100_emu.py --dual-demo
+```
+
+| Action | A7 mask | Partners in V44 reply `04` | B100 raw crossover | Full DSP download |
+|---|---|---|---|---|
+| Boot with Bass Boost off | `09` | A100, B100 | 14 | DSP20E |
+| Enable Bass Boost (`12`) | `09` | A100, B100 | 70 | DSP21E |
+| Set crossover (`0B`) | `09` | A100, B100 | 42 | None |
+| A100 disappears | `01` | B100 | 70 | None |
+| A100 returns | `09` | A100, B100 | 70 | None |
+| B100 disappears | `08` | A100 | Absent | DSP20E |
+| B100 returns | `09` | A100, B100 | 70 | DSP21E |
+| Disable Bass Boost | `09` | A100, B100 | 14 | DSP20E |
+
+The private-image test compares the I²C program and parameter writes
+byte for byte with the [V44 images](HARDWARE.md#a100-dsp-chip-and-programs).
+The chief resumes DSP21E without another boost or pairing command.
+Even the loss of the other A100 can [reset a custom crossover](HARDWARE.md#paired-b100-controls)
+as the chief asks the still-connected B100 for its settings again.
+
+Only the chief runs stock code. The simulated radio gives positions 4
+and 1 independent expiry timers and reports their combined presence.
+It assumes the sub sets bit 0 of the second A7 mask, which V44 ignores.
+The synthetic [V15 peer](HARDWARE.md#b100-firmware-v15) announces itself
+on link up, answers info requests and addressed crossover, phase and
+gain writes, and accepts A100 sync frames. It does not run the sub's DSP
+or model its flash, mute or pairing procedure.
+
 ### Remaining limitations
 
-The emulator still lacks LS9 error and special-case replies, concurrent
-A100 and B100 link recovery, ADC channels
+The emulator still lacks LS9 error and special-case replies, ADC channels
 other than a fixed battery reading, the RTC and EIC interrupts, deep sleep,
 the real speed of the bit-banged buses (the DSP download takes about 0.5 s
 here against 0.76 s on the speaker) and cycle-accurate timing (48,000

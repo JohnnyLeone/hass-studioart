@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import binascii
 import hashlib
+import json
 import struct
 from collections import deque
 from dataclasses import dataclass, field
@@ -212,27 +213,78 @@ class RadioBus(I2CBus):
             self.enqueue(bytes.fromhex(data))
         self.partner_reports()
 
-    def partner_reports(self) -> None:
-        """One synthetic A100 partner at position 4."""
+    def partner_reports(self, mask: int = 8) -> None:
+        """One synthetic A100 partner at position 4 joins the group."""
         self.enqueue(bytes.fromhex("3f a3 02 04"))  # pairing succeeded
         self.enqueue(bytes.fromhex("3f a4 02 04"))  # link up
-        self.enqueue(bytes.fromhex("3f a7 08 00"))  # position 4 present
+        self.report_presence(mask)
         self.partner_info()
+
+    def report_presence(self, mask: int) -> None:
+        # Assume the sub sets speaker type bit 0. V44 reads only the first mask.
+        self.enqueue(bytes([0x3F, 0xA7, mask, mask & 1]))
 
     def partner_info(self) -> None:
         name = b"Demo partner".ljust(15, b"\0")
         self.enqueue(b"\x0f\x02\x01SIM000001" + name + b"\x04")
 
 
+@dataclass
+class B100:
+    """Synthetic, already paired V15/3 sub at position 1."""
+
+    online: bool = True
+    linked: bool = False
+    missing_ms: int = 0
+    cross: int = 14
+    phase: int = 25
+    gain: int = 0  # signed magnitude, 0 dB
+    ID = b"TESTSUB01"
+
+    def info(self) -> bytes:
+        settings = bytes([15, 3, self.cross, self.phase, self.gain])
+        return b"\x0f\x01\x01" + settings + self.ID + b"Demo sub".ljust(12, b"\0")
+
+    def receive(self, payload: bytes) -> bytes | None:
+        """Return the full info or the short ID reply for addressed settings."""
+        if payload == b"\x0f\x01\x01":
+            return self.info()
+        if len(payload) == 7 and payload[:3] == b"\x0f\x10\x01":
+            self.cross, self.phase, self.gain = payload[4:]
+            return None
+        if len(payload) != 13 or payload[:2] != b"\x0f\x01" or payload[3:12] != self.ID:
+            return None
+        command, value = payload[2], payload[12]
+        if command == 5:
+            if value <= 100:
+                self.cross = value
+        elif command == 6:
+            if value <= 100:
+                self.phase = value
+        elif command == 8:
+            self.gain = value
+        else:
+            return None
+        return payload[:12]
+
+
 class AutomaticRadio(RadioBus):
     """Controller-facing D83 model. The real radio tick period is unknown."""
 
-    def __init__(self, *, chief: bool = True, partner: bool = True, tick_ms: int = 1):
+    def __init__(
+        self,
+        *,
+        chief: bool = True,
+        partner: bool = True,
+        tick_ms: int = 1,
+        subwoofer: B100 | None = None,
+    ):
         super().__init__()
         if tick_ms < 1:
             raise ValueError("Radio tick must be at least one emulated millisecond")
         self.tick_ms = tick_ms
         self.partner = partner
+        self.subwoofer = subwoofer
         self.role = self.saved_role = 2 if chief else 1
         self.running = False
         self.paired = False  # retained chief association, independent of link
@@ -251,6 +303,9 @@ class AutomaticRadio(RadioBus):
             self.linked = False
             self.missing_ms = 0
             self.awaiting_info = False
+            if self.subwoofer:
+                self.subwoofer.linked = False
+                self.subwoofer.missing_ms = 0
             self.pending.clear()
             self.response = b""
             if enabled:
@@ -259,8 +314,8 @@ class AutomaticRadio(RadioBus):
                 self.enqueue(b"\x3f\xa2\x03")
         if not enabled:
             return
-        if self.paired and self.role == 2:
-            self._update_link()
+        if self.role == 2 and (self.paired or self.subwoofer):
+            self._update_links()
         if self.elapsed is None:
             return
         self.elapsed += 1
@@ -278,26 +333,43 @@ class AutomaticRadio(RadioBus):
             self.linked = True
             self.missing_ms = 0
             self.awaiting_info = False
-            self.partner_reports()
+            self.partner_reports(self._presence())
 
-    def _update_link(self) -> None:
-        """A4 tracks the link. A7 expires five divided ticks after loss."""
-        if not self.partner:
-            if self.linked:
-                self.linked = False
-                self.enqueue(b"\x3f\xa4\x01\x04")
-                self.missing_ms = 5 * 100 * self.tick_ms
-            if self.missing_ms:
-                self.missing_ms -= 1
-                if not self.missing_ms:
-                    self.enqueue(b"\x3f\xa7\x00\x00")
-        elif not self.linked and self.elapsed is None:
-            self.linked = True
-            self.enqueue(b"\x3f\xa4\x02\x04")
-            if not self.missing_ms:
-                self.enqueue(b"\x3f\xa7\x08\x00")
+    def _presence(self) -> int:
+        mask = 8 if self.linked or self.missing_ms else 0
+        sub = self.subwoofer
+        if sub and (sub.linked or sub.missing_ms):
+            mask |= 1
+        return mask
+
+    def _link(
+        self, position: int, online: bool, linked: bool, remaining: int
+    ) -> tuple[bool, int]:
+        """Report A4 immediately and retain presence for five divided ticks."""
+        if online != linked:
+            self.enqueue(bytes([0x3F, 0xA4, 2 if online else 1, position]))
+            remaining = 0 if online else 500 * self.tick_ms
+        return online, max(0, remaining - 1)
+
+    def _update_links(self) -> None:
+        before = self._presence()
+        if self.paired and (self.elapsed is None or self.linked or not self.partner):
+            self.linked, self.missing_ms = self._link(
+                4, self.partner, self.linked, self.missing_ms
+            )
+        sub = self.subwoofer
+        announce = sub and sub.online and not sub.linked
+        if sub:
+            sub.linked, sub.missing_ms = self._link(
+                1, sub.online, sub.linked, sub.missing_ms
+            )
+        after = self._presence()
+        if after != before:
+            self.report_presence(after)
+            if after & 8 and not before & 8:
                 self.awaiting_info = True
-            self.missing_ms = 0
+        if sub and announce:
+            self.enqueue(sub.info())
 
     def stop_pairing(self) -> None:
         self.elapsed = None
@@ -322,8 +394,11 @@ class AutomaticRadio(RadioBus):
                     self.paired = False
                     if self.linked:
                         self.enqueue(b"\x3f\xa4\x01\x04")
-                    if self.linked or self.missing_ms:
+                    if self.subwoofer and self.subwoofer.linked:
+                        self.enqueue(b"\x3f\xa4\x01\x01")
+                    if self._presence():
                         self.enqueue(b"\x3f\xa7\x00\x00")
+                    self.subwoofer = None
                     self.linked = False
                     self.missing_ms = 0
                     self.awaiting_info = False
@@ -336,6 +411,12 @@ class AutomaticRadio(RadioBus):
                     ):
                         self.partner_info()
                         self.awaiting_info = False
+                case [0x10, size, *payload] if size == len(payload):
+                    sub = self.subwoofer
+                    if sub and sub.online and sub.linked:
+                        reply = sub.receive(bytes(payload))
+                        if reply:
+                            self.enqueue(reply)
         super().finish()
 
 
@@ -894,6 +975,51 @@ def recovery_demo(board: Board):
     yield "restored"
 
 
+def dual_demo(board: Board):
+    """Poll group 3 after each change on a chief with two paired partners."""
+    radio = board.radio
+    radio.paired = True
+    sub = radio.subwoofer
+
+    def command(cmd: int, value: int | None = None) -> None:
+        payload = b""
+        if value is not None:
+            payload = json.dumps(
+                {"ID": sub.ID.decode(), "value": value}, separators=(",", ":")
+            ).encode()
+        frame = struct.pack(">HHB", 3 + len(payload), 3, cmd) + payload
+        board.ls9.send(LS9.frame(2, 0x70, frame))
+
+    def poll(ms: int) -> None:
+        board.run(ms)
+        command(0x03)
+        board.run(300)
+
+    poll(11_000)
+    yield "both"
+    command(0x12, 1)
+    poll(3400)
+    yield "boost"
+    command(0x0B, 42)
+    poll(600)
+    yield "custom crossover"
+    radio.partner = False
+    poll(1800)
+    yield "B100 only"
+    radio.partner = True
+    poll(1600)
+    yield "A100 back"
+    sub.online = False
+    poll(4000)
+    yield "A100 only"
+    sub.online = True
+    poll(3400)
+    yield "B100 back"
+    command(0x12, 0)
+    poll(3400)
+    yield "boost off"
+
+
 def report(board: Board) -> None:
     console = board.uart[5].decode("latin1")
     print(f"Emulated {board.ticks} ms")
@@ -937,8 +1063,15 @@ def main() -> None:
         action="store_true",
         help="lose and recover a paired A100 link, then restart the controller",
     )
+    demos.add_argument(
+        "--dual-demo",
+        action="store_true",
+        help="exercise separate A100 and B100 outages and Bass Boost on one chief",
+    )
     args = parser.parse_args()
-    fixed_demo = args.playback_demo or args.retry_demo or args.recovery_demo
+    fixed_demo = (
+        args.playback_demo or args.retry_demo or args.recovery_demo or args.dual_demo
+    )
     if fixed_demo and args.ms is not None:
         parser.error("--ms is only available for plain boot and --radio-demo")
     try:
@@ -949,6 +1082,8 @@ def main() -> None:
             radio = AutomaticRadio(chief=False, partner=False)
         elif args.recovery_demo:
             radio = AutomaticRadio()
+        elif args.dual_demo:
+            radio = AutomaticRadio(subwoofer=B100())
         board = Board(
             args.image.read_bytes(), rcause=0x40 if demo else 0x10, radio=radio
         )
@@ -957,7 +1092,15 @@ def main() -> None:
     except (OSError, ValueError, ImportError) as error:
         parser.error(str(error))
     try:
-        if args.recovery_demo:
+        if args.dual_demo:
+            for stage in dual_demo(board):
+                mask = board.uc.mem_read(0x20001BC5, 1)[0]
+                mode = board.uc.mem_read(0x20000161, 1)[0]
+                print(
+                    f"{board.ticks:5} ms  {stage}: mask={mask:02X} "
+                    f"DSP mode={mode} B100 cross={board.radio.subwoofer.cross}"
+                )
+        elif args.recovery_demo:
             for stage in recovery_demo(board):
                 status = board.uc.mem_read(0x20001BC0, 10)
                 partner = board.uc.mem_read(0x20001B8C, 34)
