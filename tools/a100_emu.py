@@ -208,19 +208,100 @@ class RadioBus(I2CBus):
             "3f a1 02",  # chief
             "3f a2 03",  # radio version
             "3f a3 03 04",  # pairing at position 4
-            "3f a3 02 04",  # pairing succeeded
-            "3f a4 02 04",  # link up
-            "3f a7 08 00",  # position 4 present, auxiliary status clear
         ):
             self.enqueue(bytes.fromhex(data))
+        self.partner_reports()
+
+    def partner_reports(self) -> None:
+        """One synthetic A100 partner at position 4."""
+        self.enqueue(bytes.fromhex("3f a3 02 04"))  # pairing succeeded
+        self.enqueue(bytes.fromhex("3f a4 02 04"))  # link up
+        self.enqueue(bytes.fromhex("3f a7 08 00"))  # position 4 present
         name = b"Demo partner".ljust(15, b"\0")
         self.enqueue(b"\x0f\x02\x01SIM000001" + name + b"\x04")
+
+
+class AutomaticRadio(RadioBus):
+    """Controller-facing D83 model. The real radio tick period is unknown."""
+
+    def __init__(self, *, chief: bool = True, partner: bool = True, tick_ms: int = 1):
+        super().__init__()
+        if tick_ms < 1:
+            raise ValueError("Radio tick must be at least one emulated millisecond")
+        self.tick_ms = tick_ms
+        self.partner = partner
+        self.role = self.saved_role = 2 if chief else 1
+        self.running = False
+        self.linked = False
+        self.position = 4
+        self.elapsed: int | None = None
+
+    def advance(self, enabled: bool) -> None:
+        """Sample PA16/PB08 and advance a pending pairing by one board ms."""
+        if enabled != self.running:
+            self.running = enabled
+            self.elapsed = None
+            self.linked = False
+            self.pending.clear()
+            self.response = b""
+            if enabled:
+                self.role = self.saved_role
+                self.enqueue(bytes([0x3F, 0xA1, self.role]))
+                self.enqueue(b"\x3f\xa2\x03")
+        if self.elapsed is None:
+            return
+        self.elapsed += 1
+        # Model the active window after state 1, not the initial 120 count.
+        if self.elapsed >= 60 * 100 * self.tick_ms:
+            self.stop_pairing()
+        elif (
+            self.role == 2
+            and self.partner
+            and self.position == 4
+            and self.elapsed % (100 * self.tick_ms) == 0
+        ):
+            self.elapsed = None
+            self.linked = True
+            self.partner_reports()
+
+    def stop_pairing(self) -> None:
+        self.elapsed = None
+        self.enqueue(bytes([0x3F, 0xA3, 1, self.position]))
+
+    def finish(self) -> None:
+        # Process complete host writes only, never the length-prefixed reads.
+        if self.running and self.frame and self.frame[0] == 0x80:
+            match self.frame[1:]:
+                case [0xC5]:
+                    self.enqueue(b"\x3f\xa2\x03")
+                case [0xCA, role, 0x1E]:
+                    self.saved_role = 1 if role else 2  # applied on reset
+                case [0xC1, 0]:
+                    self.stop_pairing()
+                case [0xC1, start, position] if start:
+                    self.position = position
+                    self.elapsed = 0
+                    self.enqueue(bytes([0x3F, 0xA3, 3, position]))
+                case [0xC2]:
+                    self.elapsed = None
+                    if self.linked:
+                        self.linked = False
+                        self.enqueue(b"\x3f\xa4\x01\x04")
+                        self.enqueue(b"\x3f\xa7\x00\x00")
+        super().finish()
 
 
 class Board:
     """Unicorn machine with memory, peripherals and SysTick injection."""
 
-    def __init__(self, image: bytes, settings: bytes | None = None, rcause: int = 0x10):
+    def __init__(
+        self,
+        image: bytes,
+        settings: bytes | None = None,
+        rcause: int = 0x10,
+        *,
+        radio: RadioBus | None = None,
+    ):
         from unicorn import UC_ARCH_ARM, UC_MODE_MCLASS, UC_MODE_THUMB, Uc
         from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP
 
@@ -250,7 +331,7 @@ class Board:
         self.rcause = rcause  # PM.RCAUSE: 0x10 external reset starts the LS9
         self.ls9 = LS9(self)
         self.buses = [I2CBus(n, scl, sda, set(dev)) for n, scl, sda, dev in I2C_BUSES]
-        self.radio = RadioBus()
+        self.radio = radio if radio is not None else RadioBus()
         self.buses.append(self.radio)
         self.buses[0].wide = {0x38}  # the DSP uses 16-bit register addresses
         # Pull-ups by default. PA09 (wired P100 sense) low: no P100 attached.
@@ -497,6 +578,13 @@ class Board:
                 budget -= 2000
             self._step(uc.reg_read(UC_ARM_REG_PC), budget)
             self.ticks += 1
+            if isinstance(self.radio, AutomaticRadio):
+                self.radio.advance(
+                    bool(
+                        self.port[0]["out"] & (1 << 16)
+                        and self.port[1]["out"] & (1 << 8)
+                    )
+                )
             if not self.in_handler and self.systick_enabled():
                 self.take_exception(VECTOR_SYSTICK)
 
@@ -530,6 +618,8 @@ class LS9:
         self.ready_sent = False
         self.ready_delay_ms = ready_delay_ms
         self.received: list[tuple[int, int, bytes]] = []
+        self.ack_losses: dict[int, int] = {}
+        self.dropped: list[tuple[int, int]] = []
         self.pending_source: bytes | None = None
         self.playback_enabled = False
         self.next_position: int | None = None
@@ -544,6 +634,12 @@ class LS9:
 
     def send(self, data: bytes) -> None:
         self.board.rx[4].extend(data)
+
+    def drop_acks(self, msgid: int, count: int) -> None:
+        """Lose only the next count empty SET replies for this ID."""
+        if msgid not in self.ACK_SETS or count < 0:
+            raise ValueError("Expected a modelled SET acknowledgement and count >= 0")
+        self.ack_losses[msgid] = count
 
     def request_playback(self, source: int) -> None:
         """Ask V44 for the source and wait for IsAllowed before playing."""
@@ -565,7 +661,11 @@ class LS9:
         if kind != 2:
             return
         if msgid in self.ACK_SETS:
-            self.send(self.frame(2, msgid, status=1))
+            if self.ack_losses.get(msgid, 0):
+                self.ack_losses[msgid] -= 1
+                self.dropped.append((self.board.ticks, msgid))
+            else:
+                self.send(self.frame(2, msgid, status=1))
         if msgid == 0x0B and self.pending_source is not None:
             source, self.pending_source = self.pending_source, None
             if payload != b"1":
@@ -671,6 +771,35 @@ def playback_demo(board: Board):
     yield "wake"
 
 
+def retry_demo(board: Board):
+    """Start as a secondary, let pairing expire, then retry with a partner."""
+    pair = LS9.frame(2, 0x70, bytes.fromhex("00 03 00 03 01"))
+    board.run(11_000)
+    yield "boot"
+    board.ls9.send(pair)
+    board.run(4700)
+    yield "role change"
+    board.run(1100)
+    yield "pairing"
+
+    # Keep renderer notifications flowing even when all six ACKs are lost.
+    board.ls9.drop_acks(0x0B, 6)
+    board.ls9.request_playback(4)
+    board.run(4500)
+    yield "before timeout"
+    board.run(2300)
+    yield "timeout"
+
+    board.ls9.drop_acks(0x0B, 1)
+    board.ls9.request_playback(1)
+    board.run(2700)
+    yield "ACK recovery"
+    board.radio.partner = True
+    board.ls9.send(pair)
+    board.run(1700)
+    yield "pairing retry"
+
+
 def report(board: Board) -> None:
     console = board.uart[5].decode("latin1")
     print(f"Emulated {board.ticks} ms")
@@ -704,19 +833,38 @@ def main() -> None:
         action="store_true",
         help="run a fixed sequence of playback, panel, standby and wake inputs",
     )
+    demos.add_argument(
+        "--retry-demo",
+        action="store_true",
+        help="exercise D83 role change, pairing timeout and lost LS9 acknowledgements",
+    )
     args = parser.parse_args()
-    if args.playback_demo and args.ms is not None:
-        parser.error("--playback-demo has a fixed duration and cannot use --ms")
+    if (args.playback_demo or args.retry_demo) and args.ms is not None:
+        parser.error(
+            "playback and retry demos have fixed durations and cannot use --ms"
+        )
     try:
         # A nonzero D83 version after an external reset selects factory recovery.
-        demo = args.radio_demo or args.playback_demo
-        board = Board(args.image.read_bytes(), rcause=0x40 if demo else 0x10)
+        demo = args.radio_demo or args.playback_demo or args.retry_demo
+        radio = AutomaticRadio(chief=False, partner=False) if args.retry_demo else None
+        board = Board(
+            args.image.read_bytes(), rcause=0x40 if demo else 0x10, radio=radio
+        )
         if args.radio_demo:
             board.radio.demo()
     except (OSError, ValueError, ImportError) as error:
         parser.error(str(error))
     try:
-        if args.playback_demo:
+        if args.retry_demo:
+            for stage in retry_demo(board):
+                status = board.uc.mem_read(0x20001BC0, 10)
+                requests = board.ls9.received.count((2, 0x0B, b"1"))
+                print(
+                    f"{board.ticks:5} ms  {stage}: role={status[0]} "
+                    f"A3={status[2]} A4={status[3]} pairing={status[9]} "
+                    f"IsAllowed={requests} dropped={len(board.ls9.dropped)}"
+                )
+        elif args.playback_demo:
             for stage in playback_demo(board):
                 power = board.uc.mem_read(0x20000151, 1)[0]
                 volume = board.uc.mem_read(0x20001334, 1)[0]

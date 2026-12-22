@@ -239,10 +239,46 @@ or `PAUSE`. It resets the position on track changes. The test verifies
 the controller's commands and state transitions. It does not run Spotify,
 decode audio or establish how a real renderer handles `STOP`.
 
+### Automatic radio and lost acknowledgements
+
+Run the failure and recovery scenario with the same private image.
+
+```sh
+/tmp/a100-emu/bin/python tools/a100_emu.py --retry-demo
+```
+
+The demo starts with a secondary and no partner. `AutomaticRadio` watches
+PA16 and PB08, announces the selected role and version when both go high,
+and responds to controller writes on I²C. It handles role selection
+(`CA`, applied on reset), version query (`C5`), pairing start and stop
+(`C1`) and link removal (`C2`). The earlier `--radio-demo` still uses a
+preloaded FIFO. Both run with system reset.
+
+| Input | Stock V44 response |
+|---|---|
+| Empty group 3 `01` on a secondary | Sends `CA 00 1E`, reopens the radio as chief and sends `C1 01 04` after the [controller delay](D83_RADIO.md#pairing-from-the-app) |
+| No partner during the active window | Reads `3F A3 01 04`, logs `D83_pair_stop` and returns to idle without sending `C1 00` |
+| Drop six `IsAllowed` ACKs on source 4 | Sends `IsAllowed 1` six times including the original. Still reports playback when the renderer pushes continue |
+| Drop just the first ACK on source 1 | Sends twice. The second ACK cancels [timer 6](HARDWARE.md#controller-timers-on-a100-v44) |
+| Repeat group 3 `01` with a partner present | Sends another `C1 01 04`, consumes success and link reports and builds the `SIM000001` record |
+
+The radio clock is a **simulation assumption**. `AutomaticRadio(tick_ms=1)`
+uses one emulated millisecond per radio tick, making the 60 × 100 tick
+window six seconds. A synthetic A100 at position 4 responds on the next
+100-tick chief retry. The model omits RF traffic, flash writes and the
+hardware delay after a radio ACK. The timeout and manual stop use the
+same A3 result. The tests distinguish them by the controller writes.
+
+`board.ls9.drop_acks(0x0B, 6)` suppresses only that many empty SET replies
+and records their board ticks in `board.ls9.dropped`. The LS9 still
+processes the request. Current Source, Play Status and Current Time
+arrive independently. An active playback report alone cannot establish
+that the acknowledgement reached V44.
+
 ### Remaining limitations
 
 The emulator still lacks LS9 error and special-case replies, automatic
-responses to radio commands, ADC channels
+radio reconnection after reset, ADC channels
 other than a fixed battery reading, the RTC and EIC interrupts, deep sleep,
 the real speed of the bit-banged buses (the DSP download takes about 0.5 s
 here against 0.76 s on the speaker) and cycle-accurate timing (48,000
