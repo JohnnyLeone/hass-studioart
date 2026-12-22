@@ -59,7 +59,7 @@ knob, the same day:
 | 0.10 s | Granted, playing. Volume callback `44` |
 | 4.48 s | Touch Play/Pause: `OnPlayControlEvent "PAUSE"`. The player stops writing and reports state 2 within 1 ms. The tone stopped |
 | 9.27 s | Touch Play/Pause: `"RESUME"`, state 0. The tone came back after the paused stream was prepared again |
-| 13.8–25.4 s | Volume turned down to 22, up to 92 and back to 38: 42 `OnVolumeChangeEvent` callbacks, about one per step of 2–4. The player records them and keeps writing full scale |
+| 13.8–25.4 s | Volume turned down to 22, up to 92 and back to 38: 44 `OnVolumeChangeEvent` callbacks, about one per step of 2–4. The player records them and keeps writing full scale |
 | 33.7 / 35.0 s | Pause and resume again, mirrored the same way |
 | 46.5 / 48.5 s | `"NEXT"` and `"PREVIOUS"` arrive and are ignored (no playlist) |
 | 67.5 s | 60 s of tone written (2,880,000 frames, the paused time added on top). Stopped and released |
