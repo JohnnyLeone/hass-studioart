@@ -102,7 +102,8 @@ order at `0x0800CB70` agree with the Atmel build.
    starting the LS9. Key `0x13` selects action 1 while the state is ≤1.
 
 Atmel `0x39E88` evaluates [PM.RCAUSE](https://github.com/arduino/ArduinoModule-CMSIS-Atmel/blob/master/CMSIS-Atmel/CMSIS/Device/ATMEL/samd21/include/component/pm.h#L449-L460)
-in priority order. Power-on or brownout (`mask 0x07`) clears the saved
+in priority order (SAM D21 header shown; the SAM D20 uses the same reset
+cause bits). Power-on or brownout (`mask 0x07`) clears the saved
 reset flag at settings offset `0x12`. Watchdog or system reset (`0x60`)
 runs a volume sanity check and sets mode 2. External reset (`0x10`)
 sets mode 1. These modes are separate from the power byte.

@@ -92,14 +92,24 @@ fn stop_closes_releases_once_and_repeats_are_harmless() {
 }
 
 #[test]
-fn airplay_takeover_closes_and_releases_without_reporting() {
+fn airplay_takeover_closes_and_confirms_without_releasing() {
     let (log, mut player) = granted();
     player.start().unwrap();
     player.handle(Event::FocusLost);
+    player.handle(Event::FocusLost); // repeated: nothing more
     assert_eq!(player.last_end(), Some(Ended::FocusLost));
     assert_eq!(player.write(&FRAME), 0);
-    assert_eq!(calls(&log)[3..], [Call::Close, Call::Release]);
-    // The player can claim the output again later.
+    // As tools/ssclient: NotifyPlaybackStopped, no DisconnectMySource.
+    assert_eq!(calls(&log)[3..], [Call::Close, Call::NotifyStopped]);
+    drop(player);
+    assert_eq!(count(&log, &Call::Release), 0);
+}
+
+#[test]
+fn player_can_claim_again_after_a_takeover() {
+    let (_log, mut player) = granted();
+    player.start().unwrap();
+    player.handle(Event::FocusLost);
     player.start().unwrap();
     assert_eq!(player.state(), State::Playing);
 }

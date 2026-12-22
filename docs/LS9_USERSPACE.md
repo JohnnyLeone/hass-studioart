@@ -41,7 +41,10 @@ volume, stop, AirPlay takeover, output and focus errors, disconnects and
 drops. The ARMv7 half of step 2 is built: a static, non-PIE musl binary
 (EABI5, hard-float, about 228 KB) whose tests, `selftest` and `probe`
 pass under ARMv7 emulation. Running it from `/tmp` on build 3957 is the
-next check.
+next check. For step 3 the Binder messages are built and tested, and a
+lost focus is now confirmed with `NotifyPlaybackStopped` instead of a
+release, matching the client that worked on the speaker. The Binder
+transport and ALSA output are next.
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
