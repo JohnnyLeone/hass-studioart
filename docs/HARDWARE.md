@@ -1,9 +1,9 @@
 # A100 hardware and open firmware research
 
-Start by reproducing the network side on a computer. Keep the original speaker
-controller in charge of power, battery, amplifier and radio functions until we
-can verify their interfaces independently. The [wire protocol](PROTOCOL.md)
-gives us a way to test an implementation against Home Assistant now.
+The [implementation and recovery plan](LS9_USERSPACE.md) starts with
+a temporary player on stock LS9 Linux. V44 retains control of power,
+battery, amplifier and radio functions. The [wire protocol](PROTOCOL.md)
+describes the existing Home Assistant interface.
 
 ## What we know
 
@@ -2745,12 +2745,8 @@ For an A100 recovery set, prefer the A100's own boot objects from its
 `mtd1`, not the Invoke files. The Invoke kit's `99_IMAGE` is documented as
 permanently bricking the device. Never use it.
 
-**Backup status.** Read-only copies of `block0`, both bootloaders, both
-`tz_en` copies, `bootimgs`, `bsl` and `FENV.bin` from the chief A100 are kept
-with SHA-256 sums in the private `fw/` folder. Earlier dumps cover
-`factory_setting`, `fenv`, `cenv` and `senv`. Still missing are
-`bootimgs_B`, `rootfs`, `app`, `fw_stat` and `localstorage`, and nothing yet
-covers the controller.
+The [backup inventory](LS9_USERSPACE.md#backup-inventory) records what
+has been verified and which live partitions are still missing.
 
 ### Factory settings file
 
@@ -2809,8 +2805,8 @@ A100's identical LS9 platform.
   AES-encrypted and RSA-checked kernel and Android-style init. The squashfs
   root filesystem is not signature-checked. The A100 boots the same way
   (`root=/dev/mtdblock9 rootfstype=squashfs`, no verity), and its rootfs
-  already has `flash_image` and `usb_update`. A custom A100 root filesystem on
-  the stock kernel is therefore feasible without a signing key.
+  already has `flash_image` and `usb_update`. Whether a replacement root
+  filesystem boots on the A100 remains unverified.
 - **A newer kernel through kexec.** The stock kernel loads unsigned modules.
   Encore loads a `kexec` module (amonakov/kexec-module, `vermagic` must match)
   and starts its Linux 6.1 port from the running stock kernel. The A100 also
@@ -2839,9 +2835,9 @@ replace `mcu/` with a host-link backend. That backend would:
 | **Stock LS9 plus added services** | Everything stock, plus whatever runs alongside `luci_service` | 40 MiB rootfs (the Invoke has 90 MiB), glibc 2.27 userland |
 | **Encore-style LS9 rootfs** | An open, auditable network stack | AirPlay, Cast and DLNA, which Encore lists as wanted but missing. Needs the host-link backend above, which must send the messages in [What the controller does with LS9 messages](#what-the-controller-does-with-ls9-messages). |
 
-Whichever route is chosen, **do not flash anything until USB recovery works
-on an A100**: the module's boot button, a USB wire past the Exar hub, and
-`1286:8174` enumerating.
+USB detection alone cannot demonstrate recovery. Follow the
+[recovery checklist](LS9_USERSPACE.md#before-any-flash-trial) before
+testing a custom image.
 
 ### Spotify: librespot or Soloist
 
@@ -2977,13 +2973,9 @@ up. A Cast software update can also rewrite `/chrome`. A second, edited copy
 of `cast_receiver.sh` and `process.json` in `/lsync/data1` is kept up to date
 by `LibreManager` (`sed -i`), but build 3957 never runs that script.
 
-**Practical route.** Keep the program on `/lsync`, which is persistent and
-mounted without `noexec`. Start it after each boot from outside, over the
-root telnet shell (`startup.sh` starts `telnet` when NV `telnet` is 1) or SSH.
-Home Assistant could do this when it sees the speaker restart. Flashing a
-changed root filesystem is the alternative. It is not signature-checked, but it
-must not be tried before USB recovery works (see
-[What this means for recovery](#what-this-means-for-recovery)).
+The first player will run manually from `/tmp`. For later persistence,
+`/lsync` is mounted without `noexec`, but storage alone does not solve
+startup or [application rollback](LS9_USERSPACE.md#deployment-and-failure-handling).
 
 ### Power actions on V44
 
@@ -3052,6 +3044,9 @@ three-way branch is at `0x0801B110`. Timer 9 checks state 3 at
 battery timeout has been verified on a live speaker.
 
 ## Next experiments
+
+This is the research backlog. See [next steps](PROGRESS.md#next-steps)
+for the current implementation priorities.
 
 1. **Bass Boost below 125 Hz.** The in-room run found no change above
    125 Hz. Repeat with the microphone near-field at the woofer, or with a
