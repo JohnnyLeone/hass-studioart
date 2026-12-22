@@ -2472,7 +2472,7 @@ register-style I²C slave at 7-bit address `0x40`. Each write is
 | `0xCE` | power level 0–5 | RF power (`rf power %d`) |
 | `0xCA` | `1` or `0`, then `0x1E` | Radio role: 1 = MU (secondary), 0 = CU (chief). Followed by an 800 ms wait and a radio reset. [Radio side](D83_RADIO.md#host-interface) |
 | `0xCD` | band code | Frequency band: 4 = 2.4 GHz, 5 = 5.2 GHz, 6 = 5.8 GHz. Set from the app's wireless band setting, or from the Wi-Fi channel in automatic mode (below). |
-| `0xC1` | `1`, `4` | Start pairing. `0xC1 0x00` stops it. The first data byte becomes the partner's position |
+| `0xC1` | `1`, `4` | Start pairing. The chief takes [position 4](D83_RADIO.md#what-the-a100-sends) from the second data byte. `0xC1 0x00` stops pairing |
 | `0xC2` | none | Unpair: the radio resets its link identifier to the default |
 | `0x10` | `[length] 0x0F [type] [payload …]` | Application message to the partner. Type 1 carries the settings sync, for example B100 gain and cross after a group 3 set. Type 2 carries an A100 info block (`D83 A100 default tx`). |
 

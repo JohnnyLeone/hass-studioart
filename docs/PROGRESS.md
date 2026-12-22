@@ -1,7 +1,7 @@
 # Progress
 
 Short status of the project. Update it with each research PR.
-Last update: 2026-12-21.
+Last updated 2026-12-22.
 
 **Goal:** open firmware for the Revox STUDIOART A100, starting with the
 controller. The stock LS9 (AirPlay 2, Cast, Spotify Connect) stays.
@@ -16,17 +16,17 @@ The Home Assistant integration is the practical result along the way.
 | Controller boot, power, timers | ✅ Reconstructed | [A100_BOOT.md](A100_BOOT.md) |
 | Controller settings and presets | ✅ Reconstructed | [A100_SETTINGS.md](A100_SETTINGS.md) |
 | A100 DSP (programs, map, dynamics) | ✅ Reconstructed | [HARDWARE.md](HARDWARE.md#a100-dsp-chip-and-programs) |
-| Kleernet radio (commands, pairing, storage) | 🟡 Mostly reconstructed | [D83_RADIO.md](D83_RADIO.md) |
+| Kleernet radio (commands, pairing, storage) | 🟡 Loader, pairing states and journal checksums traced. Radio timing unverified | [D83_RADIO.md](D83_RADIO.md) |
 | B100 subwoofer | ✅ Decoded, simulator | [HARDWARE.md](HARDWARE.md#b100-firmware-v15) |
-| Controller emulator | 🟡 Boots stock V44 through audio start-up and radio open | [Requirements](CONTROLLER_REQUIREMENTS.md#verification-in-the-emulator) |
+| Controller emulator | 🟡 Stock V44 boots through audio and processes synthetic partner arrival and removal | [Radio replay](CONTROLLER_REQUIREMENTS.md#radio-report-replay) |
 | Replacement controller requirements | 🟡 First version | [CONTROLLER_REQUIREMENTS.md](CONTROLLER_REQUIREMENTS.md) |
 | Recovery path (SWD or bootloader) | ⛔ Not started, needs the board | — |
 | Replacement controller firmware | ⬜ Not started | — |
 
 ## Next steps
 
-1. Emulator: model the LS9 acknowledgements, touch input and radio reports,
-   then drive playback, pairing and standby scenarios.
+1. Model LS9 acknowledgements and touch input. Exercise playback and standby.
+   Extend radio replay to respond to pairing commands and test timeouts.
 2. Open an A100 and locate the controller's SWD pads. Read out the
    bootloader without writing.
 3. Start the replacement firmware skeleton against the emulator.

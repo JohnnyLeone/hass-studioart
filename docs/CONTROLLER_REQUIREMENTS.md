@@ -176,9 +176,42 @@ per millisecond or the start-up handshake repeats. The DSP uses 16-bit
 register addresses, and its level readback returns 0 so the Aux-In trigger
 stays quiet. PA09 (P100 sense) is held low.
 
-**Not modelled yet:** the real LS9's per-frame acknowledgements (the
+### Radio report replay
+
+Run the controller against a scripted chief and one synthetic A100 partner.
+
+```sh
+/tmp/a100-emu/bin/python tools/a100_emu.py --radio-demo
+```
+
+The demo runs for 11,000 emulated milliseconds by default. It sets
+PM.RCAUSE to system reset (`0x40`). The original boot scenario uses
+external reset (`0x10`). In an offline run with that cause, the first
+nonzero A2 version report triggered [factory recovery](A100_BOOT.md#recovery-paths).
+The controller sent `C2` and attempted a D83 update. The emulator has no
+connection to physical flash or a speaker.
+
+The FIFO pulls PA05 low. Stock code selects register `0x3E` and reads
+one length-prefixed report per poll. The [seven inputs](D83_RADIO.md#reports-to-the-a100)
+cover CU role, version 3, pairing start and success at position 4, link
+up, presence mask `08` and a partner announcement. The controller itself
+builds the partner record and sends info, DSP, control and mute messages.
+It prints `Demo partner` with ID `SIM000001` in the paired-device JSON.
+
+The optional `test_local_controller_radio` in
+[test_a100_emu.py](../tests/test_a100_emu.py) requires Unicorn and the
+private Atmel V44 image. It also queues `3F A7 00 00` and advances the
+same board another second. Both the presence and information-valid flags
+clear in RAM. The FIFO retries a short read in full, a modelling choice
+that still needs verification on hardware. The test exercises controller
+behavior with supplied inputs. It does not execute the 8051 firmware or
+simulate the wireless exchange.
+
+### Remaining limitations
+
+The emulator still lacks the real LS9's per-frame acknowledgements (the
 dispatcher acts on any frame with a known ID, so the stand-in sends only
-replies), touch input, the radio's responses and reports, ADC channels
+replies), touch input, automatic responses to radio commands, ADC channels
 other than a fixed battery reading, the RTC and EIC interrupts, deep sleep,
 the real speed of the bit-banged buses (the DSP download takes about 0.5 s
 here against 0.76 s on the speaker) and cycle-accurate timing (48,000

@@ -106,15 +106,22 @@ def presets(data: bytes, model: str) -> list[dict]:
 
 
 def journal(data: bytes) -> dict:
-    """Inspect D83 slot markers only. Never return a link identifier."""
+    """Check the occupied prefix and its additive checksums without exposing IDs."""
     if len(data) != 4096:
         raise ValueError("Expected a 4096-byte D83 journal")
     markers = data[::8]
     count = next((i for i, m in enumerate(markers) if m), len(markers))
+    # MU 0x7A76 / CU 0x8D00 start at one and sum six bytes including 00 and AA.
+    checks = [
+        stored == 1 + sum(body)
+        for body, stored in struct.iter_unpack("<6sH", data[: count * 8])
+    ]
     return {
         "leading_records": count,
         "later_zero_marker": 0 in markers[count:],
         "unexpected_trailers": sum(x != 0xAA for x in data[5 : count * 8 : 8]),
+        "checksum_errors": checks.count(False),
+        "last_checksum_ok": checks[-1] if checks else None,
     }
 
 

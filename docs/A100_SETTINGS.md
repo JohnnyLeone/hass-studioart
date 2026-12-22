@@ -201,18 +201,42 @@ divides `0x1000` by 8. This gives **512 positions per 4 KiB block**.
 It advances past zero markers to the first nonzero one. `422D` reads
 the preceding slot using `base + (next - 1) * 8`. The writer at `4314`
 wraps to position zero and requests erase when the next index equals
-511. The transfer length is stride minus 2. That accounts for six bytes
-per slot. The last two bytes have no established meaning.
+511. The transfer length is stride minus 2. The lower-level writer
+appends a two-byte additive checksum after the six data bytes.
 
 | Byte | COCO record | Shared configuration record |
 |---|---|---|
 | `0` | Zero marker | Zero marker |
 | `1` | Fallback `0x80` | `0x12` on SET MU, `0xAB` on SET CU |
 | `2` | COCO low byte | `0x1E` in both role command paths |
-| `3` | COCO middle byte | Low nibble speaker type 0 or 1. High nibble copied separately |
+| `3` | COCO middle byte | Low nibble speaker type 0 or 1. High nibble CU band selection |
 | `4` | COCO high byte | Position. MU accepts 1–8 on load and repairs other values to 2 |
 | `5` | `0xAA` written | `0xAA` written |
-| `6–7` | Unknown | Unknown |
+| `6–7` | Little-endian checksum | Little-endian checksum |
+
+**Checksum.** MU `0x7A76–0x7AD4` and CU `0x8D00–0x8D5E` start with 1,
+add each unsigned byte of the body including the marker and trailer,
+then write the low byte followed by the high byte. MU `0x7988–0x79C0`
+and CU `0x8C12–0x8C4A` compare the sum on read. A failed link-record
+read selects the fallback at MU `0x42D5` or CU `0x4802`. No backward
+search for an older valid record was seen. The bootloader's separate
+reader at `0xA554` requests only six bytes and uses the role byte
+directly. A checksum failure and an empty journal are different cases.
+
+**Other storage.** MU `0x7ADF` writes eight bytes from XDATA `0x1026`
+to `0x2000`. CU `0x8D69` uses XDATA `0x10B5` and `0xF000`. The update
+contains an example at `0x2000` whose eight bytes sum to 382 and whose
+stored checksum is 383. The corresponding CU area is erased in this file.
+These records sit outside the [loaded code ranges](D83_RADIO.md#layout).
+They use the same sum with a longer body, separate from the slot journals.
+
+**Shared settings.** CU `0x36AF` splits byte 3 and `0x377B` applies
+the high nibble through the band table. On a changed band, the `0xCD`
+handler calls `0x34C2` to replace the high nibble while keeping the low
+one. The speaker type path at `0x34AF` preserves the high nibble instead.
+Both converge on `0x37DA` and save the link record before the shared
+record. Byte 2 also has a consumer. MU `0x4A5C` and CU `0x4FF8` select
+`0x27` if present or `0x1E` otherwise for the application configuration.
 
 MU `42A1` loads XDATA `06EB`, with fallback `80 FF FF FF` at `06EC–06EF`.
 `4433` assembles the three identifier bytes, `4481` programs `FC75–FC77`
@@ -222,10 +246,11 @@ MU `372B–375D` unpacks type and position, `3D50` changes type, and
 `3EA4–3EC4` records position on pairing. The role values follow the
 `CMD SET MU` and `CMD SET CU` log branches at `3D74–3DD2`.
 
-This identifies separate storage for link identity and role. A zero
-marker alone doesn't prove a valid pairing. Empty-block handling, recovery
-after interrupted writes and any additional radio storage still need
-independent verification.
+A zero marker alone doesn't prove a valid pairing. For an empty block
+the observed read arithmetic subtracts one even for next index zero.
+The offset calculation retains only the low 16 bits before adding the
+base (MU `0x427C`, boot `0xA5B9`). Physical address wrapping, a fully
+occupied block and recovery after interrupted writes remain unverified.
 
 The pairing exchange that fills these records (`UNIQUE_KEY`, ACK,
 `PAIR_FINISH`) and the identifier backup used on timeout are described in
@@ -249,6 +274,8 @@ python3 tools/a100_settings.py journal /path/to/one-d83-block.bin
 
 The settings report compares only explicit defaults. It shows raw flags
 before load repairs. Preset states describe JSON structure, without trying
-to play or validate a source. The journal check counts markers and flags
-unexpected trailers. No names, serials, Wi-Fi strings, preset contents or
+to play or validate a source. The journal check counts leading zero markers,
+unexpected trailers and checksum errors. It reports the last occupied
+slot's checksum separately, or null for an empty prefix. It makes no
+pairing decision. No names, serials, Wi-Fi strings, preset contents or
 link identifiers are printed.

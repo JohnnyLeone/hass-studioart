@@ -1,6 +1,7 @@
 """Synthetic 8051 bytes. No firmware required."""
 
 import runpy
+import struct
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,39 @@ def test_split_address_loads_are_found():
 def test_split_rejects_other_images():
     with pytest.raises(ValueError, match="A100 V44"):
         d83["split"](bytes(243028))
+
+
+def test_image_bounds_use_bank_and_inclusive_end():
+    update = bytearray(0x10200)
+    struct.pack_into("<H2x3H", update, 0x10001, 64, 0x100, 0x2000, 0x2010)
+    update[0x10120:0x1012C] = struct.pack("<HHH", 0x2040, 0x207F, 0) * 2
+    bounds = d83["image_bounds"]
+    assert bounds(update, 0x10000) == (0x10100, 0x10180)
+    with pytest.raises(ValueError, match="range"):
+        bounds(update[:0x1017F], 0x10000)
+    update[0x10127] ^= 1
+    with pytest.raises(ValueError, match="descriptors"):
+        bounds(update, 0x10000)
+
+
+def test_local_d83_layout_and_switches():
+    image = Path(__file__).parents[1] / "fw/host-images/A100_ATMEL_host.bin"
+    if not image.is_file():
+        pytest.skip("Optional private A100 controller image absent")
+    parts = d83["split"](image.read_bytes())
+    assert {k: len(v) for k, v in parts.items()} == {
+        "boot": 2904,
+        "MU": 29789,
+        "CU": 34476,
+    }
+    assert struct.unpack_from("<I", parts["boot"], 0xB54) == (0x1F000,)
+    for role, start, pair, finish in (
+        ("MU", 0x3C61, 0x3CB8, 0x3EE7),
+        ("CU", 0x4080, 0x40D0, 0x448C),
+    ):
+        ((pc, cases),) = d83["command_switches"](parts[role])
+        assert pc == start and cases[1] == pair
+        assert cases[0x15 if role == "MU" else 0x14] == finish
 
 
 def test_command_switch_decodes_chained_tests():
