@@ -275,10 +275,37 @@ processes the request. Current Source, Play Status and Current Time
 arrive independently. An active playback report alone cannot establish
 that the acknowledgement reached V44.
 
+### Link loss and recovery
+
+Run the app restart and reconnection scenario with the private Atmel
+V44 image and Unicorn. All commands stay within the emulator.
+
+```sh
+/tmp/a100-emu/bin/python tools/a100_emu.py --recovery-demo
+```
+
+In this 31.7-second session V44 pairs once with a synthetic position 4
+A100. The demo prints the controller's A4 link status, presence mask and
+two partner flags alongside the radio model's retained pairing.
+
+| Stage | Expected result |
+|---|---|
+| 300 ms outage | A4 reports loss and recovery. Mask `08` and both partner flags survive. |
+| 1,400 ms outage | The simulated presence counter expires. V44 clears both flags and sends `"paired":[]`. |
+| Partner returns, first info reply withheld | V44 sees the partner before it has valid information. Its [three-second retry](D83_RADIO.md#link-loss-and-recovery-on-the-chief) restores the ID and name. |
+| App restart via group 2 `4D 02` | V44 closes the radio and clears the partner record. A second LS9 startup handshake runs. The radio reopens and the same partner returns without another `C1` write. |
+
+`AutomaticRadio.partner` controls reachability. Pairing survives a reset
+of the same model instance, and `C2` forgets it even during an outage.
+The model uses a boolean for one chief association and a fixed peer
+identity. It does not persist a D83 flash journal across emulator runs.
+At the default assumed clock the mask expires after 500 ms. A returning
+peer is reachable immediately. Both are model choices.
+
 ### Remaining limitations
 
-The emulator still lacks LS9 error and special-case replies, automatic
-radio reconnection after reset, ADC channels
+The emulator still lacks LS9 error and special-case replies, concurrent
+A100 and B100 link recovery, ADC channels
 other than a fixed battery reading, the RTC and EIC interrupts, deep sleep,
 the real speed of the bit-banged buses (the DSP download takes about 0.5 s
 here against 0.76 s on the speaker) and cycle-accurate timing (48,000

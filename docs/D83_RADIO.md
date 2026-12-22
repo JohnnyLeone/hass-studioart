@@ -185,6 +185,29 @@ second mask (`0x3D6F`). Each position refreshes a counter at
 counter decrements to 1 (`0x393A`, `0x397A`). A100 uses only the first
 mask, testing bit 0 for a sub and bits 2–3 for an A100.
 
+### Link loss and recovery on the chief
+
+The [V44 recovery demo](CONTROLLER_REQUIREMENTS.md#link-loss-and-recovery)
+separates three signals on the A100 chief.
+
+| Report | Atmel V44 response |
+|---|---|
+| `3F A4 01 04` | `0x374B8` stores link status 1 at `0x20001BC3` and position 4 at `0x20001BC6`. The partner stays present while the mask is still `08`. |
+| `3F A7 00 00` | `0x340F2` stores mask zero at `0x20001BC5`. On the change, `0x2B3E2` clears the [presence and info flags](A100_SETTINGS.md#pairing-records). Group 3 `04` reports an empty list. |
+| `3F A4 02 04`, then `3F A7 08 00` | A4 restores link status 2. The changed mask sets presence, records the tick at `0x2000393C` and sends the A100 information block at `0x2B374`. |
+
+With the information flag still clear, V44 tests for **more than 3,000 ms**
+at `0x2B392` and calls `0x301B0(1)` again at `0x2B428`. Both writes start
+with `10 1C 0F 02 01`. The synthetic peer answers the second exchange
+with `0F 02 01`, its nine-byte ID, 15-byte name field and position. V44
+copies the identity, sets the information flag at `0x2AAD2` and sends
+DSP, control and mute state. A new A3 pairing success is unnecessary.
+
+The simulated radio sends A4 immediately when the peer disappears. It
+assumes a freshly refreshed presence counter, so five divided ticks pass
+before the empty A7. The actual counter phase and RF detection delay are
+unknown. The three-second retry is measured in controller milliseconds.
+
 ## Host interface
 
 The radio is an I²C slave at 7-bit address `0x40`. Its interrupt routine at
