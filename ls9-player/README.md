@@ -64,8 +64,19 @@ knob, the same day:
 | 46.5 / 48.5 s | `"NEXT"` and `"PREVIOUS"` arrive and are ignored (no playlist) |
 | 67.5 s | 60 s of tone written (2,880,000 frames, the paused time added on top). Stopped and released |
 
-No AirPlay session reached the speaker during the run, so the takeover
-with the Rust player is still untested.
+No AirPlay session reached the speaker during that run. A second 60 s
+run tested the takeover:
+
+| Time | What happened |
+|---|---|
+| 0.08 s | Granted, playing |
+| 7.06 s | AirPlay started from a phone: `mediaserver` logs `PlayMySource … current - <ours> type - 1` and asks the controller |
+| 7.19 s | Our listener gets callback 1 (stop). The player closes `hw:0,0` and sends `NotifyPlaybackStopped`, which returns 0, 2 ms later. No `DisconnectMySource` |
+| +60 ms after the request | `mediaserver` logs `SS Notify Playback stopage` and grants AirPlay (`playing … type - 1`). The player exits (`binderDied`) |
+| 9.2 s after the grant | AirPlay releases the output itself |
+
+So the Rust player hands over to AirPlay the way ssclient and the stock
+renderers do.
 
 No binder errors in `dmesg`. The kernel reports `VmSize` 616 kB for the
 process. `VmRSS` and `VmHWM` read 4 kB both from inside and from outside
@@ -134,6 +145,6 @@ speaker.
 
 ## Next
 
-1. Check an AirPlay takeover during a longer `tone` run (last step 4
-   coexistence check from ssclient).
+1. Test a process crash during playback and confirm stock playback can
+   resume (step 4).
 2. Play a local clip, then add Sendspin.

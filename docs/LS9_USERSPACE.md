@@ -50,8 +50,11 @@ in 9 ms, the volume callback arrived, 4 s of tone went to `hw:0,0` in the
 expected format and was heard on both speakers, and the output was
 reported stopped and released. In a 60 s run the touch Play/Pause key
 paused and resumed it twice, and volume, next and previous callbacks
-arrived ([run log](../ls9-player/README.md#on-the-speaker)). An AirPlay
-takeover with the Rust player is still to check.
+arrived. Starting AirPlay from a phone took the output over: the player
+closed `hw:0,0` and confirmed with `NotifyPlaybackStopped` 2 ms after the
+stop callback, and AirPlay was granted
+([run log](../ls9-player/README.md#on-the-speaker)). Of the step 4 checks,
+crash recovery remains.
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
