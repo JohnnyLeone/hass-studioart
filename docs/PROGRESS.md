@@ -12,7 +12,7 @@ Prove independent recovery before testing a replacement root filesystem.
 |---|---|---|
 | Home Assistant integration | ✅ Released (v0.18.0) | [README](../README.md) |
 | Network protocol (ports 50007, 7777) | ✅ Mostly mapped | [PROTOCOL.md](PROTOCOL.md) |
-| LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust player and Sendspin pending | [First implementation](LS9_USERSPACE.md#first-implementation) |
+| LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust state machine with desktop tests and a static ARMv7 build; not yet run on the speaker. Binder, ALSA and Sendspin pending | [ls9-player](../ls9-player/README.md) · [First implementation](LS9_USERSPACE.md#first-implementation) |
 | LS9 backup | 🟡 Nine files verified against existing checksums. Five live partition copies missing | [Inventory](LS9_USERSPACE.md#backup-inventory) |
 | LS9 recovery | ⛔ Independent boot and restore unproven on A100. No verified rootfs rollback | [Recovery checklist](LS9_USERSPACE.md#before-any-flash-trial) |
 | LS9 ↔ controller link | ✅ Reconstructed, partly verified live. Normal SET acknowledgement path traced in build 3957 | [UART replies](HARDWARE.md#traffic-observed-on-the-link) |
@@ -29,8 +29,9 @@ Prove independent recovery before testing a replacement root filesystem.
 
 ## Next steps
 
-1. Implement desktop playback and handover tests. Verify a minimal
-   ARMv7 Linux binary runs from RAM before adding the audio backend.
+1. Run the ARMv7 `ls9-player` (`probe`, `selftest`) from `/tmp` on build
+   3957 and record its size and memory use. Then add the Binder focus
+   client and the ALSA output behind the player's traits.
 2. In parallel, complete the per-unit backups and verify independent LS9
    recovery. Keep one speaker as the stock reference.
 3. Test temporary playback, crash handling and AirPlay takeover before

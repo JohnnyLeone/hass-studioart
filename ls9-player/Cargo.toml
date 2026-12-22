@@ -1,0 +1,19 @@
+[package]
+name = "ls9-player"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+description = "Temporary audio player for the Libre LS9 module in the Revox STUDIOART A100"
+publish = false
+
+# Standard library only. Dependencies need a check against the LS9's
+# environment first (Linux 3.8.13, glibc 2.27, 32 MiB /tmp).
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

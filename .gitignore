@@ -20,3 +20,7 @@ fw/
 # serials) — never commit.
 *.pcap
 *.pcapng
+
+# Rust build output
+ls9-player/target/
+ls9-player/ls9-player-armv7

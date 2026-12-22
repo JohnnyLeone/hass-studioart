@@ -52,3 +52,17 @@ jobs:
           python-version: "3.13"
       - run: pip install pytest-homeassistant-custom-component
       - run: pytest -q tests_ha
+
+  rust:
+    name: Rust LS9 player
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ls9-player
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo run --quiet -- selftest

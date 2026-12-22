@@ -35,10 +35,18 @@ on a development machine without a speaker.
    can resume. Reboot and check that only the stock services start.
    Keep the second A100 on stock software as a reference.
 
+**Status (2026-12-22).** Step 1 is done in [`ls9-player`](../ls9-player/README.md):
+the state machine with desktop tests for grant, denial, pause, resume,
+volume, stop, AirPlay takeover, output and focus errors, disconnects and
+drops. The ARMv7 half of step 2 is built: a static, non-PIE musl binary
+(EABI5, hard-float, about 228 KB) whose tests, `selftest` and `probe`
+pass under ARMv7 emulation. Running it from `/tmp` on build 3957 is the
+next check.
+
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
-AirPlay. The Rust service, crash recovery and Sendspin player remain
-unimplemented. Defer startup changes, a local web API and MQTT until
+AirPlay. The Rust Binder and ALSA backends, crash recovery and the
+Sendspin player remain unimplemented. Defer startup changes, a local web API and MQTT until
 the temporary player passes the coexistence tests.
 
 The [controller emulator](CONTROLLER_REQUIREMENTS.md#verification-in-the-emulator)

@@ -285,7 +285,8 @@ radio firmware have their own pages: [A100 boot](docs/A100_BOOT.md),
 [A100 settings](docs/A100_SETTINGS.md) and [D83 radio](docs/D83_RADIO.md).
 See [research progress](docs/PROGRESS.md) and the
 [LS9 implementation and recovery plan](docs/LS9_USERSPACE.md).
-The first target is a temporary player on stock Linux. The
+The first target is a temporary player on stock Linux. Its Rust code
+starts in [ls9-player](ls9-player/README.md). The
 [controller replacement](docs/CONTROLLER_REQUIREMENTS.md) is deferred.
 
 [`tools/revox_cli.py`](tools/revox_cli.py) is a dependency-free CLI that
