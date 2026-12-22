@@ -53,8 +53,12 @@ paused and resumed it twice, and volume, next and previous callbacks
 arrived. Starting AirPlay from a phone took the output over: the player
 closed `hw:0,0` and confirmed with `NotifyPlaybackStopped` 2 ms after the
 stop callback, and AirPlay was granted
-([run log](../ls9-player/README.md#on-the-speaker)). Of the step 4 checks,
-crash recovery remains.
+([run log](../ls9-player/README.md#on-the-speaker)). After a `SIGKILL`
+during playback, the kernel closed the PCM and `mediaserver` cleared the
+focus on `binderDied`, and AirPlay then got the output at once. But
+`mediaserver` told the controller nothing, so it kept source 31 as playing
+until AirPlay claimed the output. The player needs a supervisor, or a
+claim-and-release after an unclean exit, to clear that state.
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to

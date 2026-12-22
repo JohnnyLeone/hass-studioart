@@ -78,6 +78,24 @@ run tested the takeover:
 So the Rust player hands over to AirPlay the way ssclient and the stock
 renderers do.
 
+**Crash test.** A `tone 31 60` run was killed with `SIGKILL` 5 s in,
+while `hw:0,0` was running:
+
+| Time | What happened |
+|---|---|
+| 0 | `PlayMySource(31)` granted. The LS9 sends the controller `IsAllowedRequest` 31 (MID 10), `Current Source` 31 (MID 50) and `Play Status` 0 (MID 51) |
+| 5.2 s | `kill -9`. Within 0.2 s the process is gone and the PCM is `closed`: the kernel closes the device with the process |
+| +0 ms | `mediaserver` logs `binderDied who = <ours> mCurrentSource = <ours>`. It sends nothing to the controller: no `Current Source` 0, no `Play Status` 1 |
+| +60 s | AirPlay started from a phone. `PlayMySource … current - (nil) type - 1`: `mediaserver` had already cleared its current source. Granted in 40 ms, `Current Source` 1 and `Play Status` 0 go to the controller, and the PCM runs again |
+
+A crash leaves the output usable: the next stock renderer gets it at once,
+with no stop callback to the dead listener. Until then the controller still
+holds source 31 as playing, with the amplifier unmuted and no audio.
+A clean release (`UpdatePlayerState(1)`, then `DisconnectMySource`) sends
+`Play Status` 1 and `Current Source` 0 instead. A supervisor that restarts
+the player, or claims and releases once after an unclean exit, would clear
+that state.
+
 No binder errors in `dmesg`. The kernel reports `VmSize` 616 kB for the
 process. `VmRSS` and `VmHWM` read 4 kB both from inside and from outside
 the process, so that counter can't be trusted on this kernel.
@@ -145,6 +163,6 @@ speaker.
 
 ## Next
 
-1. Test a process crash during playback and confirm stock playback can
-   resume (step 4).
+1. Decide how to clear the controller's state after a crash: a
+   supervisor that restarts the player, or claims and releases once.
 2. Play a local clip, then add Sendspin.
