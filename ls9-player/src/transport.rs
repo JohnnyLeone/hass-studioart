@@ -321,6 +321,9 @@ pub struct Reply {
     pub data: Vec<u8>,
     /// Offsets of Binder objects in `data`.
     pub objects: Vec<u32>,
+    /// Receive buffer still to free. Freeing releases the references the
+    /// reply carries, so take your own (`BC_ACQUIRE`) first.
+    pub buffer: u32,
 }
 
 impl Reply {
@@ -356,12 +359,26 @@ impl<D: Driver> BinderFocus<D> {
             log,
         };
         let reply = focus.call(SERVICE_MANAGER, CHECK_SERVICE, lookup_request(SERVICE_NAME))?;
-        focus.service = reply
+        let handle = reply
             .handle()
-            .ok_or_else(|| Error(format!("{SERVICE_NAME} not registered")))?;
-        focus.say(&format!("{SERVICE_NAME} handle {}", focus.service));
+            .ok_or_else(|| Error(format!("{SERVICE_NAME} not registered")));
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(error) => {
+                focus.free(&reply);
+                return Err(error);
+            }
+        };
+        focus.service = handle;
+        focus.say(&format!("{SERVICE_NAME} handle {handle}"));
+        // As ssclient's lookup: acquire before freeing the reply, whose
+        // release would otherwise drop the only reference to the handle.
         focus.driver.write_read(
-            &[Command::Acquire(focus.service), Command::EnterLooper],
+            &[
+                Command::Acquire(handle),
+                Command::FreeBuffer(reply.buffer),
+                Command::EnterLooper,
+            ],
             false,
         )?;
         Ok(focus)
@@ -400,6 +417,7 @@ impl<D: Driver> BinderFocus<D> {
     fn focus_call(&mut self, call: FocusCall) -> Result<Option<u32>, Error> {
         let (code, parcel) = focus_request(call, self.listener);
         let reply = self.call(self.service, code, parcel)?;
+        self.free(&reply);
         let value = reply_value(&reply.data);
         self.say(&format!("{call:?} returned {value:?}"));
         Ok(value)
@@ -422,10 +440,27 @@ impl<D: Driver> BinderFocus<D> {
         }
     }
 
+    /// `BC_FREE_BUFFER` for a reply from [`call`](Self::call).
+    fn free(&mut self, reply: &Reply) {
+        let _ = self
+            .driver
+            .write_read(&[Command::FreeBuffer(reply.buffer)], false);
+    }
+
     /// `binder_parse`: handle every return in the buffer. Gives back the
-    /// reply, if one came.
+    /// reply, if one came, with its buffer not yet freed.
     fn process(&mut self, bytes: &[u8]) -> Result<Option<Reply>, Error> {
         let mut reply = None;
+        let result = self.process_into(bytes, &mut reply);
+        if result.is_err() {
+            if let Some(reply) = reply.take() {
+                self.free(&reply);
+            }
+        }
+        result.map(|()| reply)
+    }
+
+    fn process_into(&mut self, bytes: &[u8], reply: &mut Option<Reply>) -> Result<(), Error> {
         for ret in parse_returns(bytes)? {
             match ret {
                 Return::Noop
@@ -447,15 +482,19 @@ impl<D: Driver> BinderFocus<D> {
                 Return::Transaction(txn) => self.incoming(txn)?,
                 Return::Reply(txn) => {
                     let received = self.received(&txn);
-                    self.driver
-                        .write_read(&[Command::FreeBuffer(txn.buffer)], false)?;
+                    let keep =
+                        reply.is_none() && txn.flags & TF_STATUS_CODE == 0 && received.is_ok();
+                    if !keep {
+                        self.driver
+                            .write_read(&[Command::FreeBuffer(txn.buffer)], false)?;
+                    }
                     let received = received?;
                     if txn.flags & TF_STATUS_CODE != 0 {
                         let status = reply_value(&received.data).unwrap_or(0) as i32;
                         return Err(Error(format!("binder: call failed with status {status}")));
                     }
-                    if reply.is_none() {
-                        reply = Some(received);
+                    if keep {
+                        *reply = Some(received);
                     }
                 }
                 Return::DeadReply => return Err(Error("binder: target is dead".into())),
@@ -464,7 +503,7 @@ impl<D: Driver> BinderFocus<D> {
                 Return::DeadBinder(_) => self.events.push_back(Event::Disconnected),
             }
         }
-        Ok(reply)
+        Ok(())
     }
 
     fn received(&self, txn: &Txn) -> Result<Reply, Error> {
@@ -474,7 +513,11 @@ impl<D: Driver> BinderFocus<D> {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        Ok(Reply { data, objects })
+        Ok(Reply {
+            data,
+            objects,
+            buffer: txn.buffer,
+        })
     }
 
     /// A transaction on our listener: decode, queue the event, answer.
@@ -628,6 +671,7 @@ mod tests {
         let reply = Reply {
             data,
             objects: vec![0],
+            buffer: 0,
         };
         assert_eq!(reply.handle(), Some(5));
         assert_eq!(Reply::default().handle(), None);

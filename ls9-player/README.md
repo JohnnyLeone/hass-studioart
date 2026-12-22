@@ -37,8 +37,30 @@ grant, denial, nested and idle callbacks, one-way callbacks, the
 interface query, failed replies, and tone runs with pause, resume and an
 AirPlay-style takeover.
 
-**Nothing has run on a speaker yet.** The C [ssclient](../tools/ssclient/README.md)
-remains the proven reference.
+## On the speaker
+
+Run from `/tmp` on the chief A100 (build 3957, Linux 3.8.13-mrvl) on
+2026-12-22. `probe` found `/dev/binder` and `/dev/snd/pcmC0D0p`, and
+`selftest` passed. `tone` with the defaults:
+
+| Time | What happened |
+|---|---|
+| 0 ms | Lookup gives `libre.sourceswitch` handle 1. `PlayMySource(listener, 31)` |
+| +9 ms | Granted (reply 1). `mediaserver` logs `isAllowed waiting for host`, then `PlayMySource playing … type - 31`. `UpdatePlayerState(0)` |
+| +0.69 s | Listener callback 3, `OnVolumeChangeEvent "44"`, from `mediaserver` |
+| 1.5–5.5 s | `hw:0,0` running as `S32_LE`, 48 kHz, 2 ch, period 1024, buffer 4096. All 192,000 tone frames written |
+| +5.53 s | `UpdatePlayerState(1)`, then `DisconnectMySource`. `mediaserver` clears the source and logs `binderDied` when the process exits |
+
+No binder errors in `dmesg`. The kernel reports `VmSize` 616 kB for the
+process. `VmRSS` and `VmHWM` read 4 kB both from inside and from outside
+the process, so that counter can't be trusted on this kernel.
+
+The first attempt failed: `PlayMySource` got `BR_FAILED_REPLY`, and
+`dmesg` showed `refcount change on invalid ref 1` and `got transaction to
+invalid handle`. The client had freed the lookup reply before acquiring the
+handle. Freeing a buffer releases the references it carries, so the only
+reference went with it. The client now acquires first and then frees, as
+ssclient does. The fake kernel enforces this, and a test replays the failure.
 
 ## Commands
 
@@ -96,8 +118,7 @@ speaker.
 
 ## Next
 
-1. Run `ls9-player-armv7 probe` and `selftest` from `/tmp` on build 3957
-   and record the size and memory use (step 2 of the plan).
-2. Run `ls9-player-armv7 tone` there and compare with ssclient's tone run:
-   grant, unmute, the tone on both speakers, release (step 3).
-3. Play a local clip, then add Sendspin.
+1. Confirm by ear that the tone plays on both speakers (Kleernet
+   partner). Check touch pause/resume and an AirPlay takeover during a
+   longer `tone` run (step 4 coexistence checks).
+2. Play a local clip, then add Sendspin.

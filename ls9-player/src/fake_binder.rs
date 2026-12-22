@@ -53,6 +53,13 @@ pub struct Kernel {
     buffers: HashMap<u32, Vec<u8>>,
     next_buffer: u32,
     listener: Option<u32>,
+    /// Our strong references on the service handle, as the kernel counts
+    /// them: one per unfreed reply that carries it, plus each `BC_ACQUIRE`.
+    service_refs: u32,
+    /// Unfreed reply buffers that carry the service handle.
+    handle_buffers: Vec<u32>,
+    /// Kernel complaints, as `dmesg` would show them.
+    pub errors: Vec<String>,
     waits: usize,
 }
 
@@ -120,7 +127,14 @@ impl Kernel {
                 .iter()
                 .flat_map(|w| w.to_le_bytes())
                 .collect();
-            return self.reply_bytes(object, &[0]);
+            let reply = self.reply_bytes(object, &[0]);
+            self.service_refs += 1;
+            self.handle_buffers.push(0x10_0000 + self.next_buffer);
+            return reply;
+        }
+        if self.service_refs == 0 {
+            self.errors.push("got transaction to invalid handle".into());
+            return br::FAILED_REPLY.to_le_bytes().to_vec();
         }
         if self.fail_code == Some(code) {
             return br::FAILED_REPLY.to_le_bytes().to_vec();
@@ -219,6 +233,19 @@ impl Driver for FakeBinder {
                 }
                 Command::FreeBuffer(ptr) => {
                     k.buffers.remove(ptr);
+                    if let Some(i) = k.handle_buffers.iter().position(|b| b == ptr) {
+                        // Releasing the buffer drops the reference it carried.
+                        k.handle_buffers.remove(i);
+                        k.service_refs -= 1;
+                    }
+                }
+                Command::Acquire(handle) => {
+                    if *handle == SERVICE_HANDLE && k.service_refs > 0 {
+                        k.service_refs += 1;
+                    } else {
+                        k.errors
+                            .push(format!("refcount change on invalid ref {handle}"));
+                    }
                 }
                 _ => {}
             }

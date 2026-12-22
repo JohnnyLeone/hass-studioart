@@ -40,17 +40,21 @@ the state machine with desktop tests for grant, denial, pause, resume,
 volume, stop, AirPlay takeover, output and focus errors, disconnects and
 drops. The ARMv7 half of step 2 is built: a static, non-PIE musl binary
 (EABI5, hard-float, about 290 KB) whose lints, tests, `selftest` and
-`probe` pass under ARMv7 emulation. Running it from `/tmp` on build 3957
-is the next check. For step 3 the Binder transport and the ALSA output
-are written, following ssclient's C sources byte for byte, and a
-`tone` command repeats ssclient's tone run. A lost focus is confirmed with
-`NotifyPlaybackStopped` instead of a release, as the C client did. A
-scripted kernel and focus service test the whole Binder exchange on a
-desktop. None of it has run on a speaker yet.
+`probe` pass under ARMv7 emulation, and on build 3957 from `/tmp`. For
+step 3 the Binder transport and the ALSA output follow ssclient's C
+sources, and a `tone` command repeats ssclient's tone run. A lost focus is
+confirmed with `NotifyPlaybackStopped` instead of a release, as the C
+client did. A scripted kernel and focus service test the whole Binder
+exchange on a desktop. **On 2026-12-22 `tone` ran on the chief A100**: granted
+in 9 ms, the volume callback arrived, 4 s of tone went to `hw:0,0` in the
+expected format, and the output was reported stopped and released
+([run log](../ls9-player/README.md#on-the-speaker)). Hearing it on both
+speakers, touch controls and an AirPlay takeover with the Rust player are
+still to check.
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
-AirPlay. The Rust backends still need that check on the speaker. Crash
+AirPlay. The Rust player has repeated the tone run. Crash
 recovery and the Sendspin player remain unimplemented. Defer startup changes, a local web API and MQTT until
 the temporary player passes the coexistence tests.
 

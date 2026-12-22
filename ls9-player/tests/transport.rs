@@ -48,13 +48,60 @@ fn connect_looks_up_the_service_then_acquires_and_enters_the_looper() {
     };
     assert_eq!((*target, *code), (0, 2));
     assert_eq!(parcel, &ls9_player::binder::lookup_request(SERVICE_NAME));
-    assert!(k.writes.contains(&Command::FreeBuffer(0x10_1000)));
-    let tail = &k.writes[k.writes.len() - 2..];
+    // Acquire before freeing the reply: freeing releases its reference.
+    let tail = &k.writes[k.writes.len() - 3..];
     assert_eq!(
         tail,
-        [Command::Acquire(SERVICE_HANDLE), Command::EnterLooper]
+        [
+            Command::Acquire(SERVICE_HANDLE),
+            Command::FreeBuffer(0x10_1000),
+            Command::EnterLooper
+        ]
     );
     assert_eq!(k.unfreed(), 0);
+    assert!(k.errors.is_empty(), "{:?}", k.errors);
+}
+
+#[test]
+fn freeing_the_lookup_reply_first_invalidates_the_handle() {
+    // The order the first speaker run used: the kernel drops the handle and
+    // fails the next call, as dmesg showed on build 3957.
+    let (mut driver, kernel) = FakeBinder::new(true, true);
+    let lookup = Command::Transaction {
+        target: 0,
+        code: 2,
+        parcel: ls9_player::binder::lookup_request(SERVICE_NAME),
+    };
+    driver.write_read(&[lookup], true).unwrap();
+    driver
+        .write_read(
+            &[
+                Command::FreeBuffer(0x10_1000),
+                Command::Acquire(SERVICE_HANDLE),
+            ],
+            false,
+        )
+        .unwrap();
+    let mut focus_call = Parcel::new();
+    focus_call.put_local_object(LISTENER).put_u32(31);
+    let reply = driver
+        .write_read(
+            &[Command::Transaction {
+                target: SERVICE_HANDLE,
+                code: 1,
+                parcel: focus_call,
+            }],
+            true,
+        )
+        .unwrap();
+    assert!(reply.ends_with(&ls9_player::transport::br::FAILED_REPLY.to_le_bytes()));
+    assert_eq!(
+        kernel.borrow().errors,
+        [
+            "refcount change on invalid ref 7",
+            "got transaction to invalid handle"
+        ]
+    );
 }
 
 #[test]
@@ -80,6 +127,7 @@ fn granted_request_acks_listener_references_and_frees_every_buffer() {
         ptr: LISTENER,
         cookie: 0
     }));
+    assert!(k.errors.is_empty(), "{:?}", k.errors);
     assert_eq!(k.unfreed(), 0);
 }
 
