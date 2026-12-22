@@ -95,9 +95,11 @@ STM32 controller variant follows the same logic at different addresses.
 
 ### Power and board (must)
 
-- Rails and enables: PA01 + PB30 (LS9), PA17 (radio), PA21 (LED driver),
-  PA08 (amplifier), PB07 (speaker enable), PB16 (amplifier mute), PB14
-  (charger), with the stock [output order](A100_BOOT.md#output-order).
+- Rails and enables: PA01 + PB30 (switched in standby, load not
+  identified), PA17 (probably radio), PA21 (LED driver), PA08 (amplifier),
+  PB07 (speaker enable), PB16 (probably amplifier mute), PB14 (charger),
+  with the stock [output order](A100_BOOT.md#output-order). Check the
+  "probably" entries on the board.
 - Battery ADC on PA10, adapter sense PB22 (EXTINT6), wake PA23 (EXTINT7),
   wired P100 sense PA09 ([pin map](HARDWARE.md#controller-firmware-image)).
 - Standby, deep sleep and shutdown as in [power transitions](A100_BOOT.md#power-transitions)

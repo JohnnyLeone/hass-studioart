@@ -753,8 +753,8 @@ handling](HARDWARE.md#controller-firmware-image).
 ## Resolved from firmware (verify on hardware before relying on them)
 
 Decompiling `luci_service` (see *The port-7777 protocol is Libre "LUCI"*)
-identified the message IDs for several previously-open items. These are
-firmware-derived, not yet replayed on a live speaker:
+identified the message IDs for several previously-open items. They are
+firmware-derived unless a bullet says it was verified on the wire:
 
 - **Pair/unpair flow** — two separate mechanisms, don't conflate them:
   - **Kleernet (ATMEL, port 50007):** **`group 3 / 0x05` + the partner's
@@ -821,23 +821,25 @@ a sparse namespace — everything above `0x58` is silent. The full map:
 |---|---|
 | `0x03` / `0x04` / `0x05` | multi-room state, **unpair by serial** |
 | `0x06` / `0x07` / `0x08` | B100 gain, read `6` |
-| `0x09` / `0x0A` / `0x0B` | B100 crossover, 14 or 70 when paired |
-| `0x0C` / `0x0D` / `0x0E` | B100 phase, percentage |
+| `0x09` / `0x0A` / `0x0B` | B100 crossover code 0–100 (Bass Boost selects 14 or 70) |
+| `0x0C` / `0x0D` / `0x0E` | B100 phase code 0–100 |
 | `0x0F` | Check P100 (action, no reply) |
 | `0x10` / `0x11` / `0x12` | Bass Boost, read `0` or `1` |
 | `0x56` / `0x57` / `0x58` | Kleernet config (`D83Fre`, `DisAutoAux`) |
 
-`0x01` is also sent by the StudioART app (seen on the mirror) but never answers,
-so it is probably an action rather than a get.
+`0x01` is also sent by the StudioART app (seen on the mirror) and never
+answers: it starts Kleernet pairing (the controller writes `C1 01 04` to the
+radio, see [D83 radio](D83_RADIO.md#what-the-a100-sends)).
 
 So there is no hidden Kleernet RSSI/link-quality register to find — if that data
 is exposed at all, it is inside the `paired[]` array or on the ATMEL MCU only.
 `revox_cli.py <ip> kleernet` prints the four group 3 audio values. They
 stayed constant across an A100-only unpair/re-pair cycle. The
 [B100 test](#paired-b100-settings) identified both fields. Things that
-plausibly exist but have never been looked for: Kleernet link quality/RSSI,
-radio TX power, the pair/unpair flow on the *Kleernet* side (distinct from the
-DDMS `SETFREE` on 7777), channel/slot assignment, and per-partner link stats.
+plausibly exist but have not been found: Kleernet link quality/RSSI and
+per-partner link stats. Radio TX power (register `0xCE`), the Kleernet
+pairing exchange and partner positions are now in
+[D83 radio](D83_RADIO.md).
 Two ways to hunt:
 
 ```bash

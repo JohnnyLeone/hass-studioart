@@ -14,6 +14,7 @@ pub enum Call {
     Request(u32),
     Report(Reported),
     Release,
+    NotifyStopped,
     Open(Format),
     Write(usize),
     Close,
@@ -70,6 +71,10 @@ impl Focus for FakeFocus {
 
     fn release(&mut self) {
         self.log.borrow_mut().push(Call::Release);
+    }
+
+    fn notify_stopped(&mut self) {
+        self.log.borrow_mut().push(Call::NotifyStopped);
     }
 }
 

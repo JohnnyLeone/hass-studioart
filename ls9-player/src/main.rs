@@ -58,7 +58,8 @@ fn selftest() -> ExitCode {
     }
     ok &= calls.first() == Some(&Call::Request(31))
         && calls.get(1) == Some(&Call::Report(Reported::Playing))
-        && calls.iter().filter(|c| **c == Call::Release).count() == 1;
+        && calls.contains(&Call::NotifyStopped)
+        && !calls.contains(&Call::Release);
 
     let denied = fake::log();
     let mut player = Player::new(FakeFocus::denying(&denied), FakeOutput::new(&denied));

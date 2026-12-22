@@ -120,8 +120,8 @@ last column are inferences unless the log states them.
 | `DSP20E Stereo`, `DSP20E LR`, `DSP LR` | | Stereo mode before pairing, normal channel order |
 | `DSP20E loudness` | 1 | Stored Loudness flag |
 | `DSP20E Volume dB` / `Volume` | −28.4318 / 27 | Stored volume on the documented curve |
-| `DSP20E GainAdjust` | `0dB`, then `else` | A gain trim branch. Purpose unknown. |
-| `DSP20E delay` | 912 | Possibly samples, 19 ms at 48 kHz. Unconfirmed. |
+| `DSP20E GainAdjust` | `0dB`, then `else` | The two [gain trims](#a100-dsp-chip-and-programs): makeup 0 dB, then the per-source gain for a network source |
+| `DSP20E delay` | 912 | Samples, 19 ms at 48 kHz, confirmed by the [parameter map](#a100-dsp-chip-and-programs) |
 | `DSP20E ch` | 1 | Matches the partner's `channel` 1 |
 | `DSPD amp mute` | 0 before `READY_FINISH`, 1 again 1.4 s later | Probably an amplifier mute, separate from `DSP20E Mute` |
 | `DSP20E Mono` | | Applied after the Kleernet partner linked |
@@ -187,8 +187,8 @@ What that means for a paired B100:
 - **Bass Boost off:** the A100 keeps its stereo program and the B100 sits
   at 50 Hz (code 14). The sub only extends the bottom octave.
 - **Bass Boost on:** the A100 switches to the 2.1 program, and the B100
-  moves to 123 Hz (code 70). This is presumably a real 2.1 split with a
-  high-pass in the A100, but the program contents were not decoded.
+  moves to 123 Hz (code 70). The 2.1 program high-passes the A100 at
+  about 85 Hz instead of 42 Hz (see [filters and bass dynamics](#a100-dsp-chip-and-programs)).
 
 The mode also travels in partner messages. The A100 partner handler
 stores a mode of 0–2 from an incoming message (`0x2ABF4`), so a secondary
@@ -377,7 +377,7 @@ up to 3840 samples) and volume at word 24 with word 23 as the ramp
   `0x0241` from its getter (`0x3D898`). The boost does **not** change
   when the Aux-In trigger fires. The trigger's level detector taps the
   Analog IN pair before this gain (see
-  [Analog IN detection](#a100-dsp-chip-and-programs) below).
+  [Analog IN detection](#a100-dsp-chip-and-programs) above).
 - **Extra makeup (words 60–62).** These three words select one of three
   paths (0, 10 or 20.5 dB). Any source change resets the choice to 0 dB
   (`0x2F760`). Only source 30 selects 10 dB, or 20.5 dB when a byte of
@@ -636,7 +636,8 @@ A100 side passes the code through unchanged:
   firmware at `0x2A6C` (100 272 bytes, header
   `DARR83_CU-MU_BOOTLOADER_7674_01.00.22`, `library 0.48`, 8051 code). The
   shell's `D83 download` routine (`0x32A30`) flashes it to the module in
-  256-byte chunks. One image serves both roles, chief (CU) and partner (MU).
+  256-byte chunks. It holds a bootloader plus separate chief (CU) and
+  partner (MU) applications ([D83 radio](D83_RADIO.md#layout)).
   A scan for monotonic tables of 14 or more 8-, 16- or 32-bit values found
   none, so the module passes the settings on without filtering.
 - **S100 controller, Studioart app, update server.** The S100 has its
@@ -2098,9 +2099,10 @@ on the LS9.
    to the Sendspin server
 4. play through `AudioTrack` or `tinyalsa`
 
-It has to link the LS9's own `libbinder`, `libutils` and `libmedia`, which are
-built against glibc 2.27 and LLVM `libc++`. A raw Binder client that skips
-those libraries is the alternative. The `sourcetype` should be a source
+Linking the LS9's own `libbinder`, `libutils` and `libmedia` (glibc 2.27,
+LLVM `libc++`) is not needed: [ssclient](../tools/ssclient/README.md) is a
+raw Binder client without them, and [ls9-player](../ls9-player/README.md)
+builds the same messages in Rust. The `sourcetype` should be a source
 number the controller handles sensibly. Sources 2 and 12 make it send
 `DMR Start`, and sources above 30 change how the previous/next keys are
 routed.
@@ -2203,17 +2205,19 @@ Findings for the Atmel image:
   The [V44 settings map](A100_SETTINGS.md) also covers factory defaults,
   presets and differences between the Atmel and STM32 builds.
 - **Likely part.** A 32 KB RAM top, flash starting at `0x0` and a settings
-  page near 256 KB fit a SAM D21-class part with 256 KB flash and 32 KB RAM.
-  That is an inference. Read the chip marking to confirm.
+  page near 256 KB fit a 256 KB / 32 KB part. The interrupt table and SERCOM
+  layout make it a SAM D20 (see [MCU family](#controller-firmware-image)
+  below). Read the chip marking to confirm.
 - **Bass Boost depends on a paired subwoofer.** The controller stores the
   flag and logs `FlashA bass_boost`. With a [paired B100](#paired-b100-controls)
   the controller also changes the subwoofer crossover over Kleernet.
   The A100-only measurements above still apply to that configuration.
 - **Multi-room JSON.** The builder for group 3 `0x03` also sends `SETSTEREO`
   to the LS9, which confirms the traffic finding in code.
-- **Several hardware options.** Log prefixes `DSP20E`, `DSP21E`, `DSPA`,
-  `DSPD` and `DSPTE` suggest the firmware supports more than one DSP or
-  amplifier.
+- **Log prefixes.** `DSP20E`, `DSP21E` and `DSPTE` name the three
+  [DSP programs](#a100-dsp-chip-and-programs) for one DSP (stereo, 2.1 and
+  test). `DSPA` logs the program mode and `DSPD` the amplifier and
+  parameter set-up.
 
 **MCU family.** Besides the vector table and the memory layout, the image
 references the SAM D2x peripheral map: PORT (40 times), NVMCTRL, ADC, RTC,
@@ -2243,9 +2247,9 @@ section concluded SAMD21. The marking still has to be read.
 5. stop
 
 Parameters are 4-byte words in 5.23 fixed point (`0x00800000` = 1.0). That is
-SigmaDSP-style parameter RAM. The 7-bit address `0x38` fits the Analog Devices
-ADAU144x range better than the ADAU1701 (`0x34`–`0x37`). Treat the part
-number as unconfirmed.
+SigmaDSP-style parameter RAM. The boot register sequence identifies an
+[ADAU1761-family part](#a100-dsp-chip-and-programs) at 7-bit `0x38`. The
+chip marking is still unread.
 
 Every setter exists twice, for two DSP program variants that a type byte
 selects. The A100's log lines `DSP20E …` come from one of them.
@@ -2265,9 +2269,10 @@ selects. The A100's log lines `DSP20E …` come from one of them.
 | Volume-cap path | `0x17`, `0x18` |
 
 A replacement controller can drive the same DSP program with these writes.
-It can also load a new DSP program to add a real equaliser, but that needs
-the DSP's program-RAM layout, which this firmware does not reveal. The stock
-program may also come from a boot EEPROM.
+It can also load a new DSP program to add a real equaliser. The controller
+downloads all three stock programs itself, and their filter and parameter
+layout is [decoded](#a100-dsp-chip-and-programs). A new program needs the
+instruction semantics, which are only partly known.
 
 **Pin map.** Recovered from the PORT register writes (`DIRSET`, `DIRCLR`,
 `OUTSET`, `OUTCLR`) in the image. The names come from the code paths that use
@@ -3049,8 +3054,9 @@ This is the research backlog. See [next steps](PROGRESS.md#next-steps)
 for the current implementation priorities.
 
 1. **Bass Boost below 125 Hz.** The in-room run found no change above
-   125 Hz. Repeat with the microphone near-field at the woofer, or with a
-   measurement microphone, to settle the 31–100 Hz region.
+   125 Hz. The firmware explains it: without a B100 the A100 stays on the
+   stereo program. A near-field or measurement-microphone run would only
+   confirm that.
 2. **UART capture.** The firmware puts the link on the controller's PB12 (TX)
    and PB13 (RX) at 115 200 baud and says the controller's CRCs are zero.
    Confirm both with a logic analyser on the board.
@@ -3074,7 +3080,9 @@ for the current implementation priorities.
    at low volume before and after the L/R switch. Keep the Wi-Fi multi-room
    setting constant during this test.
 7. **Group 3 app replies.** The B100 settings page used group 3 commands
-   below `0x13`. Check the unmapped higher reply IDs with an S100.
+   below `0x13`. The S100 firmware identifies six higher ones
+   ([S100 partner settings](PROTOCOL.md#s100-partner-settings)). Confirm
+   them with an S100 capture.
 8. **Native Sendspin player.** The focus and output layer works
    ([`tools/ssclient`](../tools/ssclient/README.md)). Next: add Sendspin's
    network side (static ALSA-only build, `/dev/urandom` instead of

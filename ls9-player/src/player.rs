@@ -7,9 +7,12 @@
 //! 2. report playing (`UpdatePlayerState(0)`) so the V44 controller unmutes
 //! 3. open the PCM output and deliver audio
 //!
-//! On a stop request, focus loss (another renderer such as AirPlay takes
-//! over), an output error or a disconnect, the player closes the output and
-//! releases its claim. Repeated stop events are harmless.
+//! On a stop request, an output error or a disconnect, the player closes
+//! the output and releases its claim (`DisconnectMySource`). When the service
+//! takes the output away (listener callback 1, for example an AirPlay
+//! takeover), the player closes the output and confirms with
+//! `NotifyPlaybackStopped` instead, as the C reference client does. Repeated
+//! stop events are harmless.
 
 use std::fmt;
 
@@ -68,6 +71,10 @@ pub trait Focus {
     fn report(&mut self, state: Reported) -> Result<(), Error>;
     /// Give up the claim (`DisconnectMySource`). Must tolerate repeats.
     fn release(&mut self);
+    /// Confirm a stop the service asked for (`NotifyPlaybackStopped`).
+    /// Used after listener callback 1, when another renderer took the
+    /// output. The C reference client answers that callback this way.
+    fn notify_stopped(&mut self);
 }
 
 /// The PCM output (`hw:0,0` through ALSA on the LS9).
@@ -213,7 +220,12 @@ impl<F: Focus, O: Output> Player<F, O> {
     /// Handle a callback from the focus service.
     pub fn handle(&mut self, event: Event) {
         match event {
-            Event::FocusLost if self.state != State::Idle => self.end(Ended::FocusLost),
+            Event::FocusLost if self.state != State::Idle => {
+                // The service already moved the output: confirm, don't release.
+                self.claimed = false;
+                self.end(Ended::FocusLost);
+                self.focus.notify_stopped();
+            }
             Event::Disconnected if self.state != State::Idle => self.end(Ended::Disconnected),
             Event::FocusLost | Event::Disconnected => {}
             Event::Volume(volume) => self.volume = Some(volume.min(100)),
