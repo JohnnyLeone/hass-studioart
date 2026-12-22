@@ -54,7 +54,7 @@ UTF-8 JSON object.
 | 2 | `0x8D` | `0x8E` | `0x8F` | **Standby timer** | Two-byte delay in minutes, high byte first. `FF FF` cancels. |
 | 2 | `0x99`* | `0x9A` | `0x9B` | **Kleernet wireless band** ✓ | `0` = automatic, `1` = 2.4G, `2` = 5.2G, `3` = 5.8G (device-verified); state = `D83Fre` in the Kleernet JSON |
 | 2 | — | `0x9D` | `0x9E` | **Disable auto aux** ✓ | `1` = Aux-In trigger **off** (inverted!) — verified on a live speaker; state = `DisAutoAux` in the Kleernet JSON |
-| 3 | `0x01` | — | — | **Enter Kleernet pairing mode** (probable) | empty payload, never answers. Sent by the app after an unpair; the partner reappeared ~11 s later with no further network traffic |
+| 3 | `0x01` | — | — | **Enter Kleernet pairing mode** | Empty payload, no direct reply. [V44 starts pairing](D83_RADIO.md#pairing-from-the-app), switching to chief first if necessary. Repeating the request restarts pairing on a chief. |
 | 3 | `0x03` | `0x04` | `0x05` | **Multi-room state / UNPAIR a speaker** ✓ | get returns JSON `{"state":2,"LRreverse":0,"paired":[{"type":"A100","name":"…","ID":"…","volume":48,"channel":1,"battery":255}]}`. The **set `0x05` UNPAIRS** the partner whose **serial number** is given as bare ASCII (e.g. `SAAD11958`) — packet-capture verified, `paired[]` empties ~4 s later. It does *not* pair. A partner's `volume` follows the chief's volume (it lags by one poll during a ramp) |
 | 3 | `0x06` | `0x07` | `0x08` | **B100 gain** ✓ | Raw 0–12 maps to −6 to +6 dB. The A100 stores it as signed dB, and the B100 applies it on a fixed ×0.17 trim ([firmware](HARDWARE.md#b100-firmware-v15)) |
 | 3 | `0x09` | `0x0A` | `0x0B` | **B100 crossover** ✓ | Raw 0–100, f = round(40 Hz × 1.0162^code), 40–200 Hz. Direct writes verified at 15, 42 and 14. Toggling Bass Boost selects 14 (50 Hz) or 70 (123 Hz) |
@@ -752,9 +752,8 @@ firmware-derived, not yet replayed on a live speaker:
 - **Pair/unpair flow** — two separate mechanisms, don't conflate them:
   - **Kleernet (ATMEL, port 50007):** **`group 3 / 0x05` + the partner's
     serial in ASCII UNPAIRS** it (packet-capture verified, ~4 s to take
-    effect). Pairing is *not* a network command — the app only sends
-    `group 3 / 0x01` (probably "enter pairing mode") and the bind then happens
-    over the Kleernet radio.
+    effect). The app sends `group 3 / 0x01` to enter pairing mode.
+    The bind then happens over the Kleernet radio.
   - **DDMS (Libre, port 7777):** `SETFREE` on op `0x64` (`ddms`) leaves a
     Wi-Fi group, alongside `SETMASTER`/`SETSLAVE`/`JOIN*`/`DROP*`; the
     `SETSTEREO`/`SETLEFT`/`SETRIGHT` the integration already sends stay on
@@ -795,12 +794,12 @@ What this establishes:
   like "pair" because the payload is the partner's serial; correlating with
   `paired[]` before and after shows it *removes* that partner. The effect is
   **not immediate** — about four seconds — so poll rather than assuming.
-- **Pairing does not happen over the network.** Between the unpair and the
+- **The app starts pairing over the network.** Between the unpair and the
   partner reappearing, the app sent exactly one control command (`0x01`) and
   three `READ_fwdownload_xml` queries on port 7777. Nothing else. The bind
-  itself runs over the **Kleernet radio** between the two speakers, so `0x01`
-  is most likely "enter pairing mode" — probable, not proven, since a button on
-  the speaker could equally have started it.
+  itself runs over the **Kleernet radio** between the two speakers.
+  [Offline V44 replay](D83_RADIO.md#pairing-from-the-app) confirmed that
+  `0x01` alone triggers the radio command `C1 01 04`.
 - **`channel` passes through `0` while binding** and settles at `1`, so a
   transient `channel: 0` means "pairing in progress".
 - **`0x67` stayed `FREE,STEREO` for the entire cycle** — paired, unpaired and

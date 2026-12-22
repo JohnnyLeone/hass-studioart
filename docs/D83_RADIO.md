@@ -253,6 +253,28 @@ pairing. The second entry at `0x3A43C` can force the idle path. It requests
 CU role for an MU and starts pairing for a CU. Callers include the binary
 handler (`0x22CDE`) and `0x2ED08`.
 
+### Pairing from the app
+
+The empty group 3 `0x01` request calls `0x3A43C` with argument 1 at
+`0x22CDC`. It clears the controller's pairing state at `0x20001BC9`
+before testing the role. A chief writes `C1 01 04` even if already pairing.
+In an offline V44 probe, three consecutive requests produced three starts
+and no `C1 00`. The app command cannot be used as a stop toggle.
+
+A secondary writes `CA 00 1E`, reopens the driver and enters state 1.
+The controller calls `0x3B0A4` at `0x34068`, before its 50 ms poll check.
+Outside state 1 it refreshes the timestamp at `0x20003940` and clears
+the latch at `0x20003944`. In state 1, elapsed time **over 5,000 ms**
+sets the latch and calls `0x3947C` once. The wait includes the blocking
+role change. This is a controller delay before pairing starts, separate
+from the radio's [active window](#state-transitions-and-persistence).
+
+V44 stores the A3 result at `0x20001BC2`. Start (3) sets the controller
+pairing state to 2. Stop (1) and success (2) both return it to 0.
+Only success triggers the partner information write at `0x38C4C`.
+The [retry demo](CONTROLLER_REQUIREMENTS.md#automatic-radio-and-lost-acknowledgements)
+exercises both outcomes through the normal I²C read path.
+
 **Positions.** In `C1 01 04`, `01` starts pairing and `04` requests
 **position 4**. CU `0x4068–0x407A` saves pointers to command +2 in
 direct RAM `21:22` and +1 in R6:R7. `0x40D0` tests +1. `0x40EE` reads

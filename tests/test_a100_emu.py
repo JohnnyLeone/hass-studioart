@@ -161,6 +161,35 @@ def test_ls9_playback_feedback(peer):
         ]
 
 
+def test_ls9_lost_ack_keeps_notifications_and_unrelated_replies(peer):
+    peer.drop_acks(0x0B, 1)
+    peer.request_playback(4)
+    peer.board.rx[4].clear()
+    allowed = peer.frame(2, 0x0B, b"1")
+    peer.board.uart[4].extend(peer.frame(2, 6, b"44") + allowed[:-1])
+    peer.service()
+    assert not peer.dropped
+    peer.board.ticks = 10
+    peer.board.uart[4].extend(allowed[-1:])
+    peer.service()
+    peer.board.ticks = 1011
+    peer.board.uart[4].extend(allowed)
+    peer.service()
+    assert peer.dropped == [(10, 0x0B)]
+    assert list(emu["luci_frames"](peer.board.rx[4])) == [
+        (2, 6, b""),
+        (2, 0x32, b"4"),
+        (2, 0x33, b"0"),
+        (2, 0x31, b"0"),
+        (2, 0x0B, b""),
+        (2, 0x31, b"1000"),
+    ]
+    with pytest.raises(ValueError):
+        peer.drop_acks(0x70, 1)
+    with pytest.raises(ValueError):
+        peer.drop_acks(0x0B, -1)
+
+
 def test_panel_gesture():
     board = emu["Board"].__new__(emu["Board"])
     panel = emu["I2CBus"]("panel", (0, 27), (0, 28), {0x37})
@@ -218,6 +247,68 @@ def read_report(bus, limit=None):
     return data
 
 
+def radio_write(bus, data):
+    m = Master(bus)
+    m.start()
+    assert m.write(0x80)
+    for byte in bytes.fromhex(data):
+        assert m.write(byte)
+    m.stop()
+
+
+def test_automatic_radio_reset_and_commands():
+    radio = emu["AutomaticRadio"](chief=False)
+    radio.advance(True)
+    assert read_report(radio) == b"?\xa1\x01"
+    assert read_report(radio) == b"?\xa2\x03"
+    radio_write(radio, "c5")
+    assert read_report(radio) == b"?\xa2\x03"
+    radio_write(radio, "ca 00 1e")
+    radio.advance(True)
+    assert radio.role == 1 and not radio.pending
+    radio.advance(False)
+    radio.advance(True)
+    assert read_report(radio) == b"?\xa1\x02"
+    assert read_report(radio) == b"?\xa2\x03"
+    radio_write(radio, "c1 01 04")
+    assert read_report(radio) == b"?\xa3\x03\x04"
+    for _ in range(99):
+        radio.advance(True)
+    assert not radio.pending
+    radio.advance(True)
+    assert read_report(radio) == b"?\xa3\x02\x04"
+    assert read_report(radio) == b"?\xa4\x02\x04"
+    assert read_report(radio) == b"?\xa7\x08\x00"
+    assert read_report(radio).startswith(b"\x0f\x02\x01SIM000001")
+    radio_write(radio, "c2")
+    assert read_report(radio) == b"?\xa4\x01\x04"
+    assert read_report(radio) == b"?\xa7\x00\x00"
+    assert not radio.linked and not radio.pending
+
+
+def test_automatic_radio_pairing_timeout_restart_and_cancel():
+    radio = emu["AutomaticRadio"](partner=False, tick_ms=2)
+    radio.advance(True)
+    read_report(radio)
+    read_report(radio)
+    for _ in range(2):
+        radio_write(radio, "c1 01 04")
+        assert read_report(radio) == b"?\xa3\x03\x04"
+        for _ in range(11_999):
+            radio.advance(True)
+        assert not radio.pending
+    radio.advance(True)
+    assert read_report(radio) == b"?\xa3\x01\x04"
+    radio_write(radio, "c1 01 04")
+    radio_write(radio, "c1 00")
+    assert read_report(radio) == b"?\xa3\x03\x04"
+    assert read_report(radio) == b"?\xa3\x01\x04"
+    radio.partner = True
+    for _ in range(12_001):
+        radio.advance(True)
+    assert not radio.pending and not radio.linked
+
+
 def test_radio_reports_and_active_low_ready():
     board = emu["Board"].__new__(emu["Board"])
     board.radio = bus = emu["RadioBus"]()
@@ -246,12 +337,54 @@ def test_radio_reports_and_active_low_ready():
 
 
 @pytest.fixture
-def local_board():
+def local_image():
     image = Path(__file__).parents[1] / "fw/host-images/A100_ATMEL_host.bin"
     if not image.is_file():
         pytest.skip("Optional private A100 controller image absent")
     pytest.importorskip("unicorn")
-    return emu["Board"](image.read_bytes(), rcause=0x40)
+    return image.read_bytes()
+
+
+@pytest.fixture
+def local_board(local_image):
+    return emu["Board"](local_image, rcause=0x40)
+
+
+def test_local_controller_retry(local_image):
+    radio = emu["AutomaticRadio"](chief=False, partner=False)
+    board = emu["Board"](local_image, rcause=0x40, radio=radio)
+    status = {}
+    attempts = {}
+    for stage in emu["retry_demo"](board):
+        status[stage] = board.uc.mem_read(0x20001BC0, 10)
+        attempts[stage] = board.ls9.received.count((2, 0x0B, b"1"))
+        if stage == "timeout":
+            assert not radio.linked and not radio.pending
+            assert board.uc.mem_read(0x20001B8C + 0x1C, 1) == b"\0"
+            assert b"D83_pair_stop" in board.uart[5]
+            assert b"D83_pair_success" not in board.uart[5]
+            assert b'"source":4,"state":1' in board.uart[5]
+
+    writes = [bytes(data) for _, data, read in radio.log if not read]
+    assert writes.count(b"\xca\x00\x1e") == 1
+    assert writes.count(b"\xc1\x01\x04") == 2
+    assert b"\xc1\x00" not in writes
+    assert status["boot"][:2] == b"\x01\x03"
+    assert status["role change"][:2] == b"\x02\x03"
+    assert status["role change"][9] == 1
+    for stage in ("pairing", "before timeout"):
+        assert status[stage][2] == 3 and status[stage][9] == 2
+    assert status["timeout"][2] == 1 and status["timeout"][9] == 0
+    assert status["pairing retry"][2:4] == b"\x02\x02"
+    assert status["pairing retry"][5] == 8 and status["pairing retry"][9] == 0
+    assert board.uc.mem_read(0x20001B8C, 9) == b"SIM000001"
+    assert radio.linked and not radio.pending
+    assert attempts["timeout"] == 6
+    assert attempts["ACK recovery"] == attempts["pairing retry"] == 8
+    lost = [t for t, msgid in board.ls9.dropped if msgid == 0x0B]
+    assert len(lost) == 7
+    assert all(990 <= lost[i + 1] - lost[i] <= 1010 for i in range(5))
+    assert b'"source":1,"state":1' in board.uart[5]
 
 
 def test_local_controller_radio(local_board):
