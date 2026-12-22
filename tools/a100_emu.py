@@ -11,6 +11,7 @@ unicorn``). See docs/CONTROLLER_REQUIREMENTS.md and docs/A100_BOOT.md.
 from __future__ import annotations
 
 import argparse
+import binascii
 import hashlib
 import struct
 from collections import deque
@@ -462,6 +463,17 @@ class Board:
         self.in_handler = True
 
     # --- running ----------------------------------------------------------
+    def gesture(self, *masks: int, hold_ms: int = 80, release_ms: int = 520) -> None:
+        """Drive successive MBR3 button states, then release for V44 debounce."""
+        panel = self.buses[1].registers(0x37)
+        try:
+            for mask in masks:
+                panel[0xAA] = mask
+                self.run(hold_ms)
+        finally:
+            panel[0xAA] = 0
+        self.run(release_ms)
+
     def systick_enabled(self) -> bool:
         return self.scs.get(SYSTICK - 0xE000E000, 0) & 0b11 == 0b11
 
@@ -505,12 +517,11 @@ class Board:
 
 
 class LS9:
-    """Minimal stand-in for the LS9 side of the LUCI UART link.
+    """LUCI UART peer with a small, opt-in network playback model."""
 
-    Answers a few GET requests and sends ``UART_READY`` (message ID 0xAAAA)
-    and ``netstatus`` once the controller has logged ``Open POWER``. It does
-    not send the real LS9's empty per-frame acknowledgements (see service).
-    """
+    # Build 3957 normal SET path, table byte +13 clear (see HARDWARE.md).
+    # Only model known commands. Volume and tunnel data have that flag set.
+    ACK_SETS = {0x06, 0x0B, 0x0C, 0x28, 0x46, 0x5B, 0x61, 0xD1, 0xD7}
 
     def __init__(self, board: Board, ready_delay_ms: int = 500):
         self.board = board
@@ -519,37 +530,73 @@ class LS9:
         self.ready_sent = False
         self.ready_delay_ms = ready_delay_ms
         self.received: list[tuple[int, int, bytes]] = []
+        self.pending_source: bytes | None = None
+        self.playback_enabled = False
+        self.next_position: int | None = None
+        self.position_ms = 0
 
     @staticmethod
-    def frame(kind: int, msgid: int, payload: bytes = b"") -> bytes:
-        header = (
-            b"\xaa\xaa"
-            + bytes([kind])
-            + struct.pack(">HBHH", msgid, 0, 0, len(payload))
-        )
-        return header + payload
+    def frame(kind: int, msgid: int, payload: bytes = b"", *, status: int = 0) -> bytes:
+        header = struct.pack(">HBHB", 0xAAAA, kind, msgid, status)
+        body = struct.pack(">H", len(payload)) + payload
+        crc = binascii.crc_hqx(header + body, 0)
+        return header + struct.pack(">H", crc) + body
 
     def send(self, data: bytes) -> None:
         self.board.rx[4].extend(data)
 
-    # Replies to controller GET requests: message ID -> payload. Values are
-    # neutral placeholders, not data from any speaker.
-    REPLIES = {
-        0x5A: b"A100 Speaker",  # Device Name
-        0x05: b"3957",  # LS9 version
-        0xD0: b"netif:auto",  # NV read READ_netif
-    }
+    def request_playback(self, source: int) -> None:
+        """Ask V44 for the source and wait for IsAllowed before playing."""
+        self.pending_source = str(source).encode()
+        self.playback_enabled = False
+        self.position_ms = 0
+        self.next_position = None
+        self.send(self.frame(2, 0x0A, self.pending_source))
+
+    def _respond(self, kind: int, msgid: int, payload: bytes) -> None:
+        if kind == 1:
+            if msgid == 0x05:
+                self.send(self.frame(1, msgid, b"3957", status=1))
+            elif msgid == 0x5A:
+                self.send(self.frame(1, msgid, b"A100 Speaker", status=1))
+            elif msgid == 0xD0 and payload == b"READ_netif":
+                self.send(self.frame(2, msgid, b"netif:auto"))
+            return
+        if kind != 2:
+            return
+        if msgid in self.ACK_SETS:
+            self.send(self.frame(2, msgid, status=1))
+        if msgid == 0x0B and self.pending_source is not None:
+            source, self.pending_source = self.pending_source, None
+            if payload != b"1":
+                return
+            self.playback_enabled = True
+            self.send(self.frame(2, 0x32, source))
+        elif msgid == 0x28 and self.playback_enabled:
+            if payload in (b"PAUSE", b"STOP"):
+                self.next_position = None
+                self.send(self.frame(2, 0x33, b"2"))
+                return
+            if payload in (b"NEXT", b"PREV"):
+                self.position_ms = 0
+                return
+            if payload not in (b"PLAY", b"RESUME"):
+                return
+        else:
+            return
+        self.send(self.frame(2, 0x33, b"0"))
+        self.next_position = self.board.ticks
 
     def service(self) -> None:
         tx = bytes(self.board.uart[4])
         for kind, msgid, payload, end in luci_frames_at(tx, self.parsed):
             self.received.append((kind, msgid, payload))
             self.parsed = end
-            # The real LS9 also acknowledges each frame with an empty frame
-            # of the same message ID. How the controller tells those apart
-            # from requests is not known, so the stand-in only replies.
-            if kind == 0x01 and msgid in self.REPLIES:
-                self.send(self.frame(0x02, msgid, self.REPLIES[msgid]))
+            self._respond(kind, msgid, payload)
+        if self.next_position is not None and self.board.ticks >= self.next_position:
+            self.send(self.frame(2, 0x31, str(self.position_ms).encode()))
+            self.position_ms += 1000
+            self.next_position = self.board.ticks + 1000
         if self.ready_at is None and b"Open POWER" in self.board.uart[5]:
             self.ready_at = self.board.ticks + self.ready_delay_ms
         if not self.ready_sent and self.ready_at and self.board.ticks >= self.ready_at:
@@ -592,6 +639,38 @@ def luci_frames(data: bytes):
         i += 10 + length
 
 
+def playback_demo(board: Board):
+    """Run one continuous V44 session, yielding at observable checkpoints."""
+    board.run(11_000)
+    yield "boot"
+    board.ls9.request_playback(4)
+    board.run(2000)
+    yield "playing"
+    board.gesture(0x04)
+    yield "volume up"
+    board.gesture(0x10)
+    yield "volume down"
+    # Play Status can change before the last Current Time expires (timer 11).
+    board.gesture(0x01, release_ms=2520)
+    yield "pause"
+    board.gesture(0x01, release_ms=1120)
+    yield "resume"
+    board.gesture(0x02, 0x01, 0x08)
+    yield "next"
+    board.gesture(0x08, 0x01, 0x02)
+    yield "previous"
+
+    # Group 2 Standby now and Wake, inside LUCI Tunnel Data.
+    board.ls9.send(LS9.frame(2, 0x70, bytes.fromhex("00 04 00 02 4D 00")))
+    board.run(2800)
+    yield "standby pending"
+    board.run(1300)
+    yield "standby"
+    board.ls9.send(LS9.frame(2, 0x70, bytes.fromhex("00 03 00 02 33")))
+    board.run(3000)
+    yield "wake"
+
+
 def report(board: Board) -> None:
     console = board.uart[5].decode("latin1")
     print(f"Emulated {board.ticks} ms")
@@ -614,22 +693,41 @@ def main() -> None:
     parser.add_argument(
         "--ms", type=int, help="emulated milliseconds (3000, or 11000 for --radio-demo)"
     )
-    parser.add_argument(
+    demos = parser.add_mutually_exclusive_group()
+    demos.add_argument(
         "--radio-demo",
         action="store_true",
         help="queue a synthetic A100 pairing and link sequence",
     )
+    demos.add_argument(
+        "--playback-demo",
+        action="store_true",
+        help="run a fixed sequence of playback, panel, standby and wake inputs",
+    )
     args = parser.parse_args()
+    if args.playback_demo and args.ms is not None:
+        parser.error("--playback-demo has a fixed duration and cannot use --ms")
     try:
         # A nonzero D83 version after an external reset selects factory recovery.
-        board = Board(args.image.read_bytes(), rcause=0x40 if args.radio_demo else 0x10)
+        demo = args.radio_demo or args.playback_demo
+        board = Board(args.image.read_bytes(), rcause=0x40 if demo else 0x10)
         if args.radio_demo:
             board.radio.demo()
     except (OSError, ValueError, ImportError) as error:
         parser.error(str(error))
     try:
-        default_ms = 11_000 if args.radio_demo else 3000
-        board.run(default_ms if args.ms is None else args.ms)
+        if args.playback_demo:
+            for stage in playback_demo(board):
+                power = board.uc.mem_read(0x20000151, 1)[0]
+                volume = board.uc.mem_read(0x20001334, 1)[0]
+                playing = board.uc.mem_read(0x2000002E, 1) == b"0"
+                print(
+                    f"{board.ticks:5} ms  {stage}: power={power} "
+                    f"volume={volume} playing={playing}"
+                )
+        else:
+            default_ms = 11_000 if args.radio_demo else 3000
+            board.run(default_ms if args.ms is None else args.ms)
     except RuntimeError as error:
         report(board)
         parser.exit(1, f"{error}\n")

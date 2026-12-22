@@ -38,6 +38,8 @@ STM32 controller variant follows the same logic at different addresses.
   ([link](HARDWARE.md#ls9-to-controller-link)).
 - LUCI framing `AA AA [type] [id u16] 00 00 00 [len u16] [payload]` with
   zero status and CRC ([what the controller sends](HARDWARE.md#what-the-controller-sends-to-the-ls9)).
+- Accept [LS9 replies](HARDWARE.md#traffic-observed-on-the-link) with a
+  CRC and status 1. An empty type 2 `IsAllowed` completes the handover.
 - On `UART_READY` (`0xAAAA`): send host version, device name request,
   `READ_netif`, version request, MACs and volume, in that order, then wait
   more than 2 s before audio setup ([handshake](A100_BOOT.md#ls9-handshake-and-audio-startup)).
@@ -207,11 +209,40 @@ that still needs verification on hardware. The test exercises controller
 behavior with supplied inputs. It does not execute the 8051 firmware or
 simulate the wireless exchange.
 
+### Playback and standby replay
+
+Run one continuous session with the private V44 image and Unicorn.
+
+```sh
+/tmp/a100-emu/bin/python tools/a100_emu.py --playback-demo
+```
+
+The demo boots with system reset and requests network source 4. The LS9
+model waits for V44's `IsAllowed 1`, acknowledges it, then sends current
+source, play status and one position per second. It models selected
+[SET acknowledgements and GET replies](HARDWARE.md#traffic-observed-on-the-link).
+The firmware reads the MBR3 sensor mask at I²C address `0x37`, register
+`0xAA`. Each gesture holds each mask for 80 ms, then releases all sensors.
+The emulator never injects key codes or writes controller state.
+
+| Input | Stock V44 response checked by `test_local_controller_playback` |
+|---|---|
+| Source 4 request | One `IsAllowed 1`, transition from Bluetooth to active network playback |
+| Tap `04`, then `10` | Volume 20 → 22 → 20 and matching LUCI volume messages |
+| Tap `01` twice, 2.6 s apart | `PAUSE`, then `RESUME` after the [position timeout](HARDWARE.md#controller-timers-on-a100-v44) |
+| Swipe `02 01 08`, then `08 01 02` | `NEXT`, then `PREV` |
+| Tunnel group 2 `4D 00` | `STOP`. State 3 at 2.8 s, DSP and amplifier muted and state 4 at 4.1 s |
+| Tunnel group 2 `33` | Wake reason 1, unmute, `RESUME`, state 3 and active playback at volume 20 |
+
+The mock reports ASCII `2` and stops position updates on either `STOP`
+or `PAUSE`. It resets the position on track changes. The test verifies
+the controller's commands and state transitions. It does not run Spotify,
+decode audio or establish how a real renderer handles `STOP`.
+
 ### Remaining limitations
 
-The emulator still lacks the real LS9's per-frame acknowledgements (the
-dispatcher acts on any frame with a known ID, so the stand-in sends only
-replies), touch input, automatic responses to radio commands, ADC channels
+The emulator still lacks LS9 error and special-case replies, automatic
+responses to radio commands, ADC channels
 other than a fixed battery reading, the RTC and EIC interrupts, deep sleep,
 the real speed of the bit-banged buses (the DSP download takes about 0.5 s
 here against 0.76 s on the speaker) and cycle-accurate timing (48,000
@@ -222,7 +253,7 @@ instructions per emulated millisecond).
 1. A proven recovery path (SWD pads or bootloader protocol). This is the
    critical path.
 2. Board check: chip marking, pin continuity, I²C devices.
-3. The LS9 acknowledgement format, so the replacement and the emulator can
-   tell acknowledgements from requests.
+3. Check reconstructed LS9 reply bytes against a UART trace, including
+   special handlers and errors.
 4. Unidentified radio registers and the radio's timer units
    ([D83 open items](D83_RADIO.md#what-is-not-established)).
