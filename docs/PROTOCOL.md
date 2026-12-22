@@ -208,6 +208,11 @@ fields included `ID`, `version`, `channel: 3`, `state: 1`, `gain: 6`,
 `cross: 14`, `phase: 0` and `boost: 0`. The separate `volume` field stayed
 at 0. Opening its settings page triggered a Bass Boost read.
 
+Allow for a placeholder during startup. In the [offline restart replay](CONTROLLER_REQUIREMENTS.md#delayed-b100-replies-after-restart),
+V44 returned `type: "B100"`, `name: "B100 Sub"`, `ID: ""` and
+`version: "V0/0"` before receiving the settings. Wait for a nonempty ID
+before using the zero crossover and phase fields or addressing the sub.
+
 Studioart sends compact JSON such as `{"ID":"TESTSUB01","value":25}`
 to port 50007. The reply contains the value and the same ID. The table
 uses local capture frame numbers. The ID in this example is synthetic.

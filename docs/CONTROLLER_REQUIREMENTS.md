@@ -337,6 +337,47 @@ on link up, answers info requests and addressed crossover, phase and
 gain writes, and accepts A100 sync frames. It does not run the sub's DSP
 or model its flash, mute or pairing procedure.
 
+### Delayed B100 replies after restart
+
+Run the same two-partner setup through a group 2 `4D 02` app restart.
+Before restarting, the demo enables Bass Boost and sets a custom raw
+crossover of 42. The sub has phase code 37 and gain −2 dB (radio byte
+`82`, app value 4).
+
+```sh
+/tmp/a100-emu/bin/python tools/a100_emu.py --dual-restart-demo
+```
+
+The demo sets `B100.delay_ms` to 5,200 at restart. This is a deliberate
+stress test. Each link announcement, reply and short acknowledgement
+captures its bytes when sent and enters the radio's read queue after
+the delay. The A100 partner and D83 status reports remain immediate.
+Link loss, radio reset and unpairing discard undelivered B100 replies.
+
+V44 clears both partner IDs and starts the LS9 handshake again. The
+radio retains both associations and reports mask `09`. The A100 ID
+returns first. The chief selects DSP21E and [retries B100 info](D83_RADIO.md#delayed-subwoofer-information)
+while group 3 still shows a [placeholder](PROTOCOL.md#paired-b100-settings).
+Both IDs return without pairing or unpairing. Settings can still change
+after both info flags are set.
+
+| Checkpoint at the default CPU budget | A100 / B100 info | Sub crossover | Phase | Gain |
+|---|---|---|---|---|
+| Before restart | 1 / 1 | 42 | 37 | −2 dB |
+| Radio closed | 0 / 0 | 42 | 37 | −2 dB |
+| Waiting for B100 info | 1 / 0 | 0 | 0 | 0 dB |
+| Both identities restored | 1 / 1 | 70 | 37 | −2 dB |
+| Late retry and sync complete | 1 / 1 | 70 | 0 | 0 dB |
+
+The first periodic sync sent zeros **before** the retry, so the retry
+captured zero settings. Earlier replies still carried the original
+values. V44 applied those first, replacing 42 with the boost preset
+of 70. By the time the retry reply arrived, its values were stale.
+V44 accepted it and synced `46 00 00` back to the sub. In a separate
+trace at 14,500 instructions per millisecond, the retry preceded the
+zero sync and phase and gain survived. This experiment does not measure
+RF latency or establish what a physical B100 would retain in flash.
+
 ### Remaining limitations
 
 The emulator still lacks LS9 error and special-case replies, ADC channels

@@ -208,6 +208,28 @@ assumes a freshly refreshed presence counter, so five divided ticks pass
 before the empty A7. The actual counter phase and RF detection delay are
 unknown. The three-second retry is measured in controller milliseconds.
 
+### Delayed subwoofer information
+
+The chief shares one retry timer at `0x2000393C` across both partners.
+After more than 3,000 ms (`0x2B392`), V44 checks the A100 first and
+then the B100, even when it just retried the A100 (`0x2B42C`). If the
+sub's [record](A100_SETTINGS.md#pairing-records) has presence set and
+information clear, `0x2B3D4` calls `0x31DD0(1)` to send `10 03 0F 01 01`.
+
+The periodic sync uses a separate timer. Every time more than 500 ms
+has elapsed (`0x356E8`), V44 checks for a volume change and either
+partner's presence (`0x3570E`). With steady volume and a partner
+present, every fourth check calls `0x39CA8` from `0x3578C`. It copies
+bytes `1F–21` of the sub record into `10 07 0F 10 01 00` followed by
+crossover, phase and signed-magnitude gain. There is no B100 info check
+on this path. The V15 handler at `0x080069E6–0x08006A08` compares
+these fields individually and applies changes.
+
+In the [restart replay](CONTROLLER_REQUIREMENTS.md#delayed-b100-replies-after-restart),
+this produced a sync with three zeros before the first full B100 report.
+A replacement chief should wait for valid subwoofer information before
+sending these settings.
+
 ## Host interface
 
 The radio is an I²C slave at 7-bit address `0x40`. Its interrupt routine at
