@@ -239,6 +239,7 @@ class B100:
     cross: int = 14
     phase: int = 25
     gain: int = 0  # signed magnitude, 0 dB
+    delay_ms: int = 0  # simulated return path, including link announcements
     ID = b"TESTSUB01"
 
     def info(self) -> bytes:
@@ -285,6 +286,8 @@ class AutomaticRadio(RadioBus):
         self.tick_ms = tick_ms
         self.partner = partner
         self.subwoofer = subwoofer
+        self.clock_ms = 0
+        self._delayed: dict[int, list[bytes]] = {}
         self.role = self.saved_role = 2 if chief else 1
         self.running = False
         self.paired = False  # retained chief association, independent of link
@@ -297,6 +300,7 @@ class AutomaticRadio(RadioBus):
 
     def advance(self, enabled: bool) -> None:
         """Sample PA16/PB08 and advance a pending pairing by one board ms."""
+        self.clock_ms += 1
         if enabled != self.running:
             self.running = enabled
             self.elapsed = None
@@ -307,6 +311,7 @@ class AutomaticRadio(RadioBus):
                 self.subwoofer.linked = False
                 self.subwoofer.missing_ms = 0
             self.pending.clear()
+            self._delayed.clear()
             self.response = b""
             if enabled:
                 self.role = self.saved_role
@@ -316,6 +321,8 @@ class AutomaticRadio(RadioBus):
             return
         if self.role == 2 and (self.paired or self.subwoofer):
             self._update_links()
+        for reply in self._delayed.pop(self.clock_ms, ()):
+            self.enqueue(reply)
         if self.elapsed is None:
             return
         self.elapsed += 1
@@ -334,6 +341,16 @@ class AutomaticRadio(RadioBus):
             self.missing_ms = 0
             self.awaiting_info = False
             self.partner_reports(self._presence())
+
+    def _sub_reply(self, payload: bytes) -> None:
+        """Snapshot at send time. Later requests do not postpone earlier replies."""
+        delay = self.subwoofer.delay_ms
+        if delay < 0:
+            raise ValueError("B100 delay must be nonnegative")
+        if delay:
+            self._delayed.setdefault(self.clock_ms + delay, []).append(payload)
+        else:
+            self.enqueue(payload)
 
     def _presence(self) -> int:
         mask = 8 if self.linked or self.missing_ms else 0
@@ -360,6 +377,8 @@ class AutomaticRadio(RadioBus):
         sub = self.subwoofer
         announce = sub and sub.online and not sub.linked
         if sub:
+            if sub.linked and not sub.online:
+                self._delayed.clear()
             sub.linked, sub.missing_ms = self._link(
                 1, sub.online, sub.linked, sub.missing_ms
             )
@@ -369,7 +388,7 @@ class AutomaticRadio(RadioBus):
             if after & 8 and not before & 8:
                 self.awaiting_info = True
         if sub and announce:
-            self.enqueue(sub.info())
+            self._sub_reply(sub.info())
 
     def stop_pairing(self) -> None:
         self.elapsed = None
@@ -399,6 +418,7 @@ class AutomaticRadio(RadioBus):
                     if self._presence():
                         self.enqueue(b"\x3f\xa7\x00\x00")
                     self.subwoofer = None
+                    self._delayed.clear()
                     self.linked = False
                     self.missing_ms = 0
                     self.awaiting_info = False
@@ -416,7 +436,7 @@ class AutomaticRadio(RadioBus):
                     if sub and sub.online and sub.linked:
                         reply = sub.receive(bytes(payload))
                         if reply:
-                            self.enqueue(reply)
+                            self._sub_reply(reply)
         super().finish()
 
 
@@ -975,7 +995,7 @@ def recovery_demo(board: Board):
     yield "restored"
 
 
-def dual_demo(board: Board):
+def dual_demo(board: Board, *, restart: bool = False):
     """Poll group 3 after each change on a chief with two paired partners."""
     radio = board.radio
     radio.paired = True
@@ -1003,6 +1023,26 @@ def dual_demo(board: Board):
     command(0x0B, 42)
     poll(600)
     yield "custom crossover"
+    if restart:
+        # Delay the announcement and solicited replies past V44's 3 s retry.
+        sub.delay_ms = 5200
+        board.ls9.send(LS9.frame(2, 0x70, bytes.fromhex("00 04 00 02 4D 02")))
+        board.run(4000)
+        yield "restarting"
+        # Anchor the poll to link up. DSP startup time depends on CPU budget.
+        for _ in range(60):
+            if sub.linked:
+                break
+            board.run(100)
+        else:
+            raise RuntimeError("B100 link did not return after restart")
+        poll(4200)
+        yield "awaiting B100"
+        poll(3200)  # allow the next periodic sync after full info arrives
+        yield "restored"
+        poll(8700)  # let the retry reply and all short ACKs arrive
+        yield "settled"
+        return
     radio.partner = False
     poll(1800)
     yield "B100 only"
@@ -1068,10 +1108,14 @@ def main() -> None:
         action="store_true",
         help="exercise separate A100 and B100 outages and Bass Boost on one chief",
     )
-    args = parser.parse_args()
-    fixed_demo = (
-        args.playback_demo or args.retry_demo or args.recovery_demo or args.dual_demo
+    demos.add_argument(
+        "--dual-restart-demo",
+        action="store_true",
+        help="restart a paired chief with delayed B100 replies",
     )
+    args = parser.parse_args()
+    dual = args.dual_demo or args.dual_restart_demo
+    fixed_demo = args.playback_demo or args.retry_demo or args.recovery_demo or dual
     if fixed_demo and args.ms is not None:
         parser.error("--ms is only available for plain boot and --radio-demo")
     try:
@@ -1082,8 +1126,9 @@ def main() -> None:
             radio = AutomaticRadio(chief=False, partner=False)
         elif args.recovery_demo:
             radio = AutomaticRadio()
-        elif args.dual_demo:
-            radio = AutomaticRadio(subwoofer=B100())
+        elif dual:
+            sub = B100(phase=37, gain=0x82) if args.dual_restart_demo else B100()
+            radio = AutomaticRadio(subwoofer=sub)
         board = Board(
             args.image.read_bytes(), rcause=0x40 if demo else 0x10, radio=radio
         )
@@ -1092,13 +1137,18 @@ def main() -> None:
     except (OSError, ValueError, ImportError) as error:
         parser.error(str(error))
     try:
-        if args.dual_demo:
-            for stage in dual_demo(board):
+        if dual:
+            for stage in dual_demo(board, restart=args.dual_restart_demo):
                 mask = board.uc.mem_read(0x20001BC5, 1)[0]
                 mode = board.uc.mem_read(0x20000161, 1)[0]
+                a_info = board.uc.mem_read(0x20001B8C + 0x21, 1)[0]
+                b_info = board.uc.mem_read(0x20001B58 + 0x25, 1)[0]
+                sub = board.radio.subwoofer
                 print(
                     f"{board.ticks:5} ms  {stage}: mask={mask:02X} "
-                    f"DSP mode={mode} B100 cross={board.radio.subwoofer.cross}"
+                    f"A100 info={a_info} B100 info={b_info} "
+                    f"DSP mode={mode} B100 cross={sub.cross} "
+                    f"phase={sub.phase} gain=0x{sub.gain:02X}"
                 )
         elif args.recovery_demo:
             for stage in recovery_demo(board):

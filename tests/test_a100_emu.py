@@ -468,6 +468,62 @@ def test_subwoofer_settings_and_reset():
     assert read_report(radio)[5:8] == bytes([70, 25, 0])
 
 
+def test_delayed_subwoofer_snapshots_and_ack():
+    sub = emu["B100"](delay_ms=4)
+    radio = emu["AutomaticRadio"](subwoofer=sub, tick_ms=2)
+    radio.advance(True)
+    assert [read_report(radio) for _ in range(4)] == [
+        b"?\xa1\x02",
+        b"?\xa2\x03",
+        b"?\xa4\x02\x01",
+        b"?\xa7\x01\x01",
+    ]
+    initial = sub.info()
+    radio.advance(True)
+    radio_write(radio, "10 03 0f 01 01")
+    header = b"\x0f\x01\x05" + sub.ID
+    radio_write(radio, f"10 0d {header.hex()} 2a")
+    assert sub.cross == 42
+    radio.advance(True)
+    radio_write(radio, "10 03 0f 01 01")
+    radio.advance(True)
+    assert not radio.pending
+    radio.advance(True)
+    assert read_report(radio) == initial
+    assert not radio.pending
+    radio.advance(True)
+    assert read_report(radio) == initial
+    assert read_report(radio) == header
+    radio.advance(True)
+    assert read_report(radio) == sub.info()
+    assert not radio.pending
+
+
+@pytest.mark.parametrize("event", ["reset", "loss", "unpair"])
+def test_delayed_subwoofer_discards_old_link_replies(event):
+    sub = emu["B100"](delay_ms=5)
+    radio = emu["AutomaticRadio"](subwoofer=sub)
+    radio.advance(True)
+    radio_write(radio, "10 03 0f 01 01")
+    if event == "reset":
+        radio.advance(False)
+    elif event == "loss":
+        sub.online = False
+        radio.advance(True)
+        sub.online = True
+    else:
+        radio_write(radio, "c2")
+    sub.cross = 42
+    radio.advance(True)
+    while radio.pending:
+        assert read_report(radio).startswith(b"?")
+    for _ in range(5):
+        radio.advance(True)
+    if event != "unpair":
+        assert read_report(radio) == sub.info()
+    assert not radio.pending
+
+
 def test_radio_reports_and_active_low_ready():
     board = emu["Board"].__new__(emu["Board"])
     board.radio = bus = emu["RadioBus"]()
@@ -652,6 +708,68 @@ def test_local_controller_dual(local_image):
         ls9_start, dsp_start = len(board.ls9.received), len(board.buses[0].log)
         radio_start, uart_start = len(radio.log), len(board.uart[5])
     assert not expected
+    assert not any(x and x[0] in (0xC1, 0xC2) for _, x, read in radio.log if not read)
+
+
+def test_local_controller_dual_restart(local_image):
+    sub = emu["B100"](phase=37, gain=0x82)
+    radio = emu["AutomaticRadio"](subwoofer=sub)
+    board = emu["Board"](local_image, rcause=0x40, radio=radio)
+    start = 0
+    states = {}
+    for stage in emu["dual_demo"](board, restart=True):
+        assert radio.paired and radio.subwoofer is sub
+        a = board.uc.mem_read(0x20001B8C, 49)
+        b = board.uc.mem_read(0x20001B58, 50)
+        lists = [
+            json.loads(p[5:])["paired"]
+            for _, msgid, p in board.ls9.received[start:]
+            if msgid == 0x70 and p[2:5] == b"\0\x03\x04"
+        ]
+        start = len(board.ls9.received)
+        if stage == "restarting":
+            assert not radio.running and not radio.linked and not sub.linked
+            assert a[:9] == b[:9] == bytes(9)
+            assert not (a[28] or a[33] or b[28] or b[37])
+            assert (sub.cross, sub.phase, sub.gain) == (42, 37, 0x82)
+            radio_start = len(radio.log)
+            continue
+        assert board.uc.mem_read(0x20001BC5, 1) == b"\x09"
+        assert a[:9] == b"SIM000001" and a[28] == a[33] == b[28] == 1
+        partners = {p["type"]: p for p in lists[-1]}
+        assert partners["A100"]["ID"] == "SIM000001"
+        states[stage] = partners["B100"]
+        if stage == "awaiting B100":
+            assert b[:9] == bytes(9) and b[37] == 0
+            assert board.uc.mem_read(0x20000161, 1) == b"\x01"
+            assert (sub.cross, sub.phase, sub.gain) == (0, 0, 0)
+        else:
+            assert b[:9] == sub.ID and b[37] == 1
+    before = states["custom crossover"]
+    assert (before["cross"], before["phase"], before["gain"]) == (42, 37, 4)
+    pending = states["awaiting B100"]
+    assert (pending["ID"], pending["version"], pending["cross"]) == ("", "V0/0", 0)
+    restored = states["restored"]
+    assert restored == {**before, "cross": 70}
+    # The retry captured the sub after the first zero sync. Its late reply
+    # supersedes the earlier reports, even with both identities now valid.
+    assert states["settled"] == {**restored, "phase": 0, "gain": 6}
+    assert (sub.cross, sub.phase, sub.gain) == (70, 0, 0)
+    assert not radio.pending and not radio._delayed
+    assert board.uart[5].count(b"LS9 Reboot OK") == 2
+    writes = [bytes(x) for _, x, read in radio.log[radio_start:] if not read]
+    assert sum(x.startswith(b"\x10\x1c\x0f\x02\x01") for x in writes) == 1
+    request = b"\x10\x03\x0f\x01\x01"
+    assert writes.count(request) == 2
+    first = writes.index(request)
+    retry = writes.index(request, first + 1)
+    sync = bytes.fromhex("10 07 0f 10 01 00")
+    assert first < writes.index(sync + bytes(3)) < retry
+    assert (
+        retry
+        < writes.index(sync + bytes([70, 37, 0x82]))
+        < writes.index(sync + bytes([70, 0, 0]))
+    )
     assert not any(x and x[0] in (0xC1, 0xC2) for _, x, read in radio.log if not read)
 
 
