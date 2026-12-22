@@ -51,6 +51,22 @@ Run from `/tmp` on the chief A100 (build 3957, Linux 3.8.13-mrvl) on
 | 1.5–5.5 s | `hw:0,0` running as `S32_LE`, 48 kHz, 2 ch, period 1024, buffer 4096. All 192,000 tone frames written. **Heard on both speakers**: the Kleernet partner follows |
 | +5.53 s | `UpdatePlayerState(1)`, then `DisconnectMySource`. `mediaserver` clears the source and logs `binderDied` when the process exits |
 
+A 60 s `tone` run (`tone 31 60`) with the touch keys and the volume
+knob, the same day:
+
+| Time | What happened |
+|---|---|
+| 0.10 s | Granted, playing. Volume callback `44` |
+| 4.48 s | Touch Play/Pause: `OnPlayControlEvent "PAUSE"`. The player stops writing and reports state 2 within 1 ms. The tone stopped |
+| 9.27 s | Touch Play/Pause: `"RESUME"`, state 0. The tone came back after the paused stream was prepared again |
+| 13.8–25.4 s | Volume turned down to 22, up to 92 and back to 38: 42 `OnVolumeChangeEvent` callbacks, about one per step of 2–4. The player records them and keeps writing full scale |
+| 33.7 / 35.0 s | Pause and resume again, mirrored the same way |
+| 46.5 / 48.5 s | `"NEXT"` and `"PREVIOUS"` arrive and are ignored (no playlist) |
+| 67.5 s | 60 s of tone written (2,880,000 frames, the paused time added on top). Stopped and released |
+
+No AirPlay session reached the speaker during the run, so the takeover
+with the Rust player is still untested.
+
 No binder errors in `dmesg`. The kernel reports `VmSize` 616 kB for the
 process. `VmRSS` and `VmHWM` read 4 kB both from inside and from outside
 the process, so that counter can't be trusted on this kernel.
@@ -118,6 +134,6 @@ speaker.
 
 ## Next
 
-1. Check touch pause/resume and an AirPlay takeover during a longer
-   `tone` run (step 4 coexistence checks).
+1. Check an AirPlay takeover during a longer `tone` run (last step 4
+   coexistence check from ssclient).
 2. Play a local clip, then add Sendspin.

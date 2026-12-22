@@ -48,9 +48,10 @@ client did. A scripted kernel and focus service test the whole Binder
 exchange on a desktop. **On 2026-12-22 `tone` ran on the chief A100**: granted
 in 9 ms, the volume callback arrived, 4 s of tone went to `hw:0,0` in the
 expected format and was heard on both speakers, and the output was
-reported stopped and released
-([run log](../ls9-player/README.md#on-the-speaker)). Touch controls and an
-AirPlay takeover with the Rust player are still to check.
+reported stopped and released. In a 60 s run the touch Play/Pause key
+paused and resumed it twice, and volume, next and previous callbacks
+arrived ([run log](../ls9-player/README.md#on-the-speaker)). An AirPlay
+takeover with the Rust player is still to check.
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
