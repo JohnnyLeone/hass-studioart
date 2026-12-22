@@ -223,7 +223,7 @@ fn quick(seconds: f64) -> ToneOptions {
 fn tone_follows_the_ssclient_order() {
     let (focus, kernel) = connect(true);
     let log = fake::log();
-    let outcome = play_tone(focus, FakeOutput::new(&log), quick(0.1)).unwrap();
+    let outcome = play_tone(focus, FakeOutput::new(&log), quick(0.1), &|| false).unwrap();
     assert!(outcome.granted);
     assert_eq!(outcome.frames, 4800);
     assert_eq!(outcome.ended, Some(Ended::Stopped));
@@ -247,7 +247,7 @@ fn tone_follows_the_ssclient_order() {
 fn tone_is_never_played_after_a_denial() {
     let (focus, kernel) = connect(false);
     let log = fake::log();
-    let outcome = play_tone(focus, FakeOutput::new(&log), quick(0.1)).unwrap();
+    let outcome = play_tone(focus, FakeOutput::new(&log), quick(0.1), &|| false).unwrap();
     assert!(!outcome.granted);
     assert_eq!(outcome.ended, Some(Ended::Denied));
     assert!(log.borrow().is_empty());
@@ -263,7 +263,7 @@ fn takeover_mid_tone_closes_and_confirms_without_disconnect() {
         &[],
     ));
     let log = fake::log();
-    let outcome = play_tone(focus, FakeOutput::new(&log), quick(1.0)).unwrap();
+    let outcome = play_tone(focus, FakeOutput::new(&log), quick(1.0), &|| false).unwrap();
     assert_eq!(outcome.ended, Some(Ended::FocusLost));
     assert!(outcome.frames < 48_000);
     assert_eq!(outcome.events, [Event::FocusLost]);
@@ -289,7 +289,7 @@ fn pause_and_resume_mid_tone_are_mirrored() {
         ));
     }
     let log = fake::log();
-    let outcome = play_tone(focus, FakeOutput::new(&log), quick(0.2)).unwrap();
+    let outcome = play_tone(focus, FakeOutput::new(&log), quick(0.2), &|| false).unwrap();
     assert_eq!(outcome.ended, Some(Ended::Stopped));
     assert_eq!(outcome.frames, 9600);
     let codes = kernel.borrow().focus_codes();
@@ -311,4 +311,47 @@ fn pause_and_resume_mid_tone_are_mirrored() {
         .collect();
     // playing, paused, playing, stopped
     assert_eq!(states, [0, 2, 0, 1]);
+}
+
+#[test]
+fn a_stop_signal_mid_tone_reports_stopped_and_releases() {
+    let (focus, kernel) = connect(true);
+    let log = fake::log();
+    let calls = std::cell::Cell::new(0);
+    let stop = || {
+        calls.set(calls.get() + 1);
+        calls.get() > 5
+    };
+    let outcome = play_tone(focus, FakeOutput::new(&log), quick(1.0), &stop).unwrap();
+    assert_eq!(outcome.ended, Some(Ended::Stopped));
+    assert!(outcome.frames > 0 && outcome.frames < 48_000);
+    // PlayMySource, playing, stopped, DisconnectMySource
+    assert_eq!(kernel.borrow().focus_codes(), [1, 4, 4, 2]);
+    assert_eq!(log.borrow().last(), Some(&Call::Close));
+}
+
+#[test]
+fn focus_client_logs_the_markers_the_supervisor_tracks() {
+    use std::sync::Mutex;
+    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record(line: &str) {
+        LINES.lock().unwrap().push(line.to_string());
+    }
+    let (driver, _kernel) = FakeBinder::new(true, true);
+    let mut focus = BinderFocus::connect(driver, LISTENER, Some(record)).unwrap();
+    let mut tracker = ls9_player::supervisor::Tracker::default();
+    focus.request(31).unwrap();
+    LINES
+        .lock()
+        .unwrap()
+        .iter()
+        .for_each(|l| tracker.observe(l));
+    assert_eq!(tracker.held(), Some(31));
+    focus.release();
+    LINES
+        .lock()
+        .unwrap()
+        .iter()
+        .for_each(|l| tracker.observe(l));
+    assert_eq!(tracker.held(), None);
 }

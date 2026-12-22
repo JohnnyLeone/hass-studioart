@@ -4,8 +4,11 @@
 //! - `selftest` runs a scripted handover against in-memory backends
 //! - `tone [source] [seconds]` claims the output through `libre.sourceswitch`
 //!   and plays 440 Hz at −30 dBFS on `hw:0,0`, like ssclient's `tone` mode.
-//!   Only on the LS9 (32-bit Linux). The only command that talks to the
-//!   speaker
+//!   Only on the LS9 (32-bit Linux). Stops cleanly on SIGINT, SIGTERM and
+//!   SIGHUP
+//! - `supervise <command> …` runs another command as a child and, if it
+//!   dies holding the output, claims and releases once so the controller
+//!   learns playback stopped. LS9 only
 
 use std::process::ExitCode;
 
@@ -25,12 +28,13 @@ fn main() -> ExitCode {
         }
         "selftest" => selftest(),
         "tone" => tone(),
+        "supervise" => supervise(),
         "--version" | "-V" => {
             println!("ls9-player {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: ls9-player probe | selftest | tone [source] [seconds] | --version");
+            eprintln!("usage: ls9-player probe | selftest | tone [source] [seconds] | supervise <command> … | --version");
             ExitCode::from(2)
         }
     }
@@ -78,76 +82,193 @@ fn selftest() -> ExitCode {
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
-fn tone() -> ExitCode {
+use ls9::{supervise, tone};
+
+/// Commands that talk to the speaker: `/dev/binder` and `/dev/snd`.
+#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+mod ls9 {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, ExitCode, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use ls9_player::session::{play_tone, ToneOptions};
-    use ls9_player::sys::{AlsaOutput, LinuxBinder};
+    use ls9_player::supervisor::{recover, Tracker};
+    use ls9_player::sys::{self, AlsaOutput, LinuxBinder};
     use ls9_player::transport::BinderFocus;
-    use std::time::Instant;
+
+    const PCM_STATUS: &str = "/proc/asound/card0/pcm0p/sub0/status";
 
     thread_local!(static START: Instant = Instant::now());
+
+    /// Timestamped log line. Write errors are ignored: a closed pipe to a
+    /// dead supervisor must not abort the player while it holds the output.
     fn log(text: &str) {
         let t = START.with(|s| s.elapsed().as_secs_f64());
-        println!("{t:7.3} {text}");
+        let _ = writeln!(std::io::stdout(), "{t:7.3} {text}");
     }
+
     // Its address names our listener object to the kernel, as ssclient's
     // g_listener_token does.
     static LISTENER: u32 = 0;
 
-    let mut options = ToneOptions::default();
-    let args: Vec<String> = std::env::args().skip(2).collect();
-    if let Some(source) = args.first() {
-        match source.parse() {
-            Ok(value) => options.source = value,
-            Err(_) => return usage_error("source must be a number"),
-        }
+    fn connect() -> Result<BinderFocus<LinuxBinder>, ls9_player::player::Error> {
+        LinuxBinder::open().and_then(|driver| {
+            BinderFocus::connect(driver, &LISTENER as *const u32 as u32, Some(log))
+        })
     }
-    if let Some(seconds) = args.get(1) {
-        match seconds.parse::<f64>() {
-            Ok(value) if (0.1..=60.0).contains(&value) => options.seconds = value,
-            _ => return usage_error("seconds must be between 0.1 and 60"),
-        }
+
+    fn usage_error(command: &str, text: &str) -> ExitCode {
+        eprintln!("ls9-player {command}: {text}");
+        ExitCode::from(2)
     }
-    log("opening /dev/binder");
-    let focus = match LinuxBinder::open()
-        .and_then(|driver| BinderFocus::connect(driver, &LISTENER as *const u32 as u32, Some(log)))
-    {
-        Ok(focus) => focus,
-        Err(error) => {
-            log(&format!("error: {error}"));
-            return ExitCode::from(3);
-        }
-    };
-    log(&format!(
-        "source {}, {:.1} s of {} Hz at {} dBFS",
-        options.source, options.seconds, options.frequency, options.dbfs
-    ));
-    match play_tone(focus, AlsaOutput::new(), options) {
-        Ok(outcome) => {
-            log(&format!(
-                "granted={} frames={} ended={:?} events={:?}",
-                outcome.granted, outcome.frames, outcome.ended, outcome.events
-            ));
-            if outcome.granted {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(4)
+
+    pub fn tone() -> ExitCode {
+        sys::catch_stop_signals();
+        let mut options = ToneOptions::default();
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        if let Some(source) = args.first() {
+            match source.parse() {
+                Ok(value) => options.source = value,
+                Err(_) => return usage_error("tone", "source must be a number"),
             }
         }
-        Err(error) => {
-            log(&format!("error: {error}"));
-            ExitCode::FAILURE
+        if let Some(seconds) = args.get(1) {
+            match seconds.parse::<f64>() {
+                Ok(value) if (0.1..=60.0).contains(&value) => options.seconds = value,
+                _ => return usage_error("tone", "seconds must be between 0.1 and 60"),
+            }
+        }
+        log("opening /dev/binder");
+        let focus = match connect() {
+            Ok(focus) => focus,
+            Err(error) => {
+                log(&format!("error: {error}"));
+                return ExitCode::from(3);
+            }
+        };
+        log(&format!(
+            "source {}, {:.1} s of {} Hz at {} dBFS",
+            options.source, options.seconds, options.frequency, options.dbfs
+        ));
+        match play_tone(focus, AlsaOutput::new(), options, &sys::stop_requested) {
+            Ok(outcome) => {
+                log(&format!(
+                    "granted={} frames={} ended={:?} events={:?}",
+                    outcome.granted, outcome.frames, outcome.ended, outcome.events
+                ));
+                if outcome.granted {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(4)
+                }
+            }
+            Err(error) => {
+                log(&format!("error: {error}"));
+                ExitCode::FAILURE
+            }
         }
     }
-}
 
-#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
-fn usage_error(text: &str) -> ExitCode {
-    eprintln!("ls9-player tone: {text}");
-    ExitCode::from(2)
+    /// Run `ls9-player <command> …` as a child, pass its output through,
+    /// forward stop signals to it, and clear the controller's stale source
+    /// if it exits while holding the output.
+    pub fn supervise() -> ExitCode {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        match args.first().map(String::as_str) {
+            None => return usage_error("supervise", "missing command, e.g. `supervise tone`"),
+            Some("supervise") => return usage_error("supervise", "cannot supervise itself"),
+            Some(_) => {}
+        }
+        sys::catch_stop_signals();
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => return usage_error("supervise", &error.to_string()),
+        };
+        let mut child = match Command::new(exe).args(&args).stdout(Stdio::piped()).spawn() {
+            Ok(child) => child,
+            Err(error) => return usage_error("supervise", &format!("cannot start: {error}")),
+        };
+        let say = |text: &str| log(&format!("supervisor: {text}"));
+        say(&format!(
+            "child {} running `{}`",
+            child.id(),
+            args.join(" ")
+        ));
+
+        let tracker = Arc::new(Mutex::new(Tracker::default()));
+        let reader = child.stdout.take().map(|stdout| {
+            let tracker = Arc::clone(&tracker);
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    tracker.lock().unwrap().observe(&line);
+                    let _ = writeln!(std::io::stdout(), "{line}");
+                }
+            })
+        });
+
+        let mut forwarded = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {}
+                Err(error) => {
+                    say(&format!("wait failed: {error}"));
+                    break None;
+                }
+            }
+            if sys::stop_requested() && !forwarded {
+                say("stop signal: asking the child to stop");
+                sys::send_signal(child.id(), sys::SIGTERM);
+                forwarded = true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        if let Some(reader) = reader {
+            let _ = reader.join();
+        }
+        let held = tracker.lock().unwrap().held();
+        let code = status.and_then(|s| s.code());
+        let how = match (code, status.and_then(|s| s.signal())) {
+            (Some(code), _) => format!("code {code}"),
+            (None, Some(signum)) => format!("signal {signum}"),
+            _ => "unknown".into(),
+        };
+        say(&format!("child exited with {how}, holding source {held:?}"));
+
+        if held.is_some() {
+            // mediaserver handles the child's death from a kernel work
+            // queue; let it clear its focus before claiming.
+            thread::sleep(Duration::from_millis(250));
+        }
+        let pcm = std::fs::read_to_string(PCM_STATUS).unwrap_or_else(|_| "closed".into());
+        match recover(held, &pcm, || {
+            let mut focus = connect()?;
+            // Serve the reference-count traffic before the claim.
+            focus.serve(0)?;
+            Ok(focus)
+        }) {
+            Ok(result) => say(&format!("recovery: {result:?}")),
+            Err(error) => say(&format!("recovery failed: {error}")),
+        }
+        match code {
+            Some(0) => ExitCode::SUCCESS,
+            Some(code) => ExitCode::from(code.clamp(1, 255) as u8),
+            None => ExitCode::FAILURE,
+        }
+    }
 }
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
 fn tone() -> ExitCode {
     eprintln!("ls9-player tone: needs the LS9 (32-bit Linux with /dev/binder)");
+    ExitCode::from(2)
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
+fn supervise() -> ExitCode {
+    eprintln!("ls9-player supervise: needs the LS9 (32-bit Linux with /dev/binder)");
     ExitCode::from(2)
 }
