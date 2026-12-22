@@ -2,8 +2,10 @@
 //!
 //! - `probe` prints runtime facts and exits, for the first check on the LS9
 //! - `selftest` runs a scripted handover against in-memory backends
-//!
-//! There is no real audio backend yet. Nothing here talks to a speaker.
+//! - `tone [source] [seconds]` claims the output through `libre.sourceswitch`
+//!   and plays 440 Hz at −30 dBFS on `hw:0,0`, like ssclient's `tone` mode.
+//!   Only on the LS9 (32-bit Linux). The only command that talks to the
+//!   speaker
 
 use std::process::ExitCode;
 
@@ -22,12 +24,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "selftest" => selftest(),
+        "tone" => tone(),
         "--version" | "-V" => {
             println!("ls9-player {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: ls9-player probe | selftest | --version");
+            eprintln!("usage: ls9-player probe | selftest | tone [source] [seconds] | --version");
             ExitCode::from(2)
         }
     }
@@ -72,4 +75,79 @@ fn selftest() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+fn tone() -> ExitCode {
+    use ls9_player::session::{play_tone, ToneOptions};
+    use ls9_player::sys::{AlsaOutput, LinuxBinder};
+    use ls9_player::transport::BinderFocus;
+    use std::time::Instant;
+
+    thread_local!(static START: Instant = Instant::now());
+    fn log(text: &str) {
+        let t = START.with(|s| s.elapsed().as_secs_f64());
+        println!("{t:7.3} {text}");
+    }
+    // Its address names our listener object to the kernel, as ssclient's
+    // g_listener_token does.
+    static LISTENER: u32 = 0;
+
+    let mut options = ToneOptions::default();
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    if let Some(source) = args.first() {
+        match source.parse() {
+            Ok(value) => options.source = value,
+            Err(_) => return usage_error("source must be a number"),
+        }
+    }
+    if let Some(seconds) = args.get(1) {
+        match seconds.parse::<f64>() {
+            Ok(value) if (0.1..=60.0).contains(&value) => options.seconds = value,
+            _ => return usage_error("seconds must be between 0.1 and 60"),
+        }
+    }
+    log("opening /dev/binder");
+    let focus = match LinuxBinder::open()
+        .and_then(|driver| BinderFocus::connect(driver, &LISTENER as *const u32 as u32, Some(log)))
+    {
+        Ok(focus) => focus,
+        Err(error) => {
+            log(&format!("error: {error}"));
+            return ExitCode::from(3);
+        }
+    };
+    log(&format!(
+        "source {}, {:.1} s of {} Hz at {} dBFS",
+        options.source, options.seconds, options.frequency, options.dbfs
+    ));
+    match play_tone(focus, AlsaOutput::new(), options) {
+        Ok(outcome) => {
+            log(&format!(
+                "granted={} frames={} ended={:?} events={:?}",
+                outcome.granted, outcome.frames, outcome.ended, outcome.events
+            ));
+            if outcome.granted {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(4)
+            }
+        }
+        Err(error) => {
+            log(&format!("error: {error}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+fn usage_error(text: &str) -> ExitCode {
+    eprintln!("ls9-player tone: {text}");
+    ExitCode::from(2)
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
+fn tone() -> ExitCode {
+    eprintln!("ls9-player tone: needs the LS9 (32-bit Linux with /dev/binder)");
+    ExitCode::from(2)
 }

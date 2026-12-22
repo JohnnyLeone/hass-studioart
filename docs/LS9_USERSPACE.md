@@ -39,17 +39,19 @@ on a development machine without a speaker.
 the state machine with desktop tests for grant, denial, pause, resume,
 volume, stop, AirPlay takeover, output and focus errors, disconnects and
 drops. The ARMv7 half of step 2 is built: a static, non-PIE musl binary
-(EABI5, hard-float, about 228 KB) whose tests, `selftest` and `probe`
-pass under ARMv7 emulation. Running it from `/tmp` on build 3957 is the
-next check. For step 3 the Binder messages are built and tested, and a
-lost focus is now confirmed with `NotifyPlaybackStopped` instead of a
-release, matching the client that worked on the speaker. The Binder
-transport and ALSA output are next.
+(EABI5, hard-float, about 290 KB) whose lints, tests, `selftest` and
+`probe` pass under ARMv7 emulation. Running it from `/tmp` on build 3957
+is the next check. For step 3 the Binder transport and the ALSA output
+are written, following ssclient's C sources byte for byte, and a
+`tone` command repeats ssclient's tone run. A lost focus is confirmed with
+`NotifyPlaybackStopped` instead of a release, as the C client did. A
+scripted kernel and focus service test the whole Binder exchange on a
+desktop. None of it has run on a speaker yet.
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
-AirPlay. The Rust Binder and ALSA backends, crash recovery and the
-Sendspin player remain unimplemented. Defer startup changes, a local web API and MQTT until
+AirPlay. The Rust backends still need that check on the speaker. Crash
+recovery and the Sendspin player remain unimplemented. Defer startup changes, a local web API and MQTT until
 the temporary player passes the coexistence tests.
 
 The [controller emulator](CONTROLLER_REQUIREMENTS.md#verification-in-the-emulator)

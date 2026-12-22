@@ -36,7 +36,17 @@ pub fn report() -> Vec<(&'static str, String)> {
         ("vm_rss", field("VmRSS:")),
         ("vm_hwm", field("VmHWM:")),
         ("mem_free", mem_free),
+        ("binder_device", exists("/dev/binder")),
+        ("pcm_device", exists(crate::alsa::PLAYBACK_DEVICE)),
     ]
+}
+
+fn exists(path: &str) -> String {
+    if std::path::Path::new(path).exists() {
+        "yes".into()
+    } else {
+        "no".into()
+    }
 }
 
 fn read_trimmed(path: &str) -> String {
@@ -60,7 +70,9 @@ mod tests {
                 "binary_bytes",
                 "vm_rss",
                 "vm_hwm",
-                "mem_free"
+                "mem_free",
+                "binder_device",
+                "pcm_device"
             ]
         );
     }

@@ -14,15 +14,39 @@ So far it contains:
 - the **Binder messages** for `libre.sourceswitch` (`src/binder.rs`): the
   service manager lookup, `PlayMySource`, `UpdatePlayerState`,
   `DisconnectMySource` and `NotifyPlaybackStopped`, and decoding of the
-  listener's callbacks into player events. Byte layouts follow the 32-bit
-  kernel ABI and ssclient's AOSP helpers, and are checked by tests
-- in-memory backends for tests (`src/fake.rs`)
-- a `probe` command that prints the kernel, architecture, binary size and
-  memory use, for the first run on the speaker
+  listener's callbacks into player events
+- the **Binder transport** (`src/transport.rs`): `BC_*`/`BR_*` encoding and
+  parsing, the call loop with nested listener callbacks, reference-count
+  acknowledgements and buffer frees, as AOSP's `binder_call` and
+  `binder_parse` in ssclient do. `BinderFocus` implements `Focus` and
+  queues callbacks as player events
+- the **ALSA layouts** (`src/alsa.rs`): tinyalsa's `hw_params` and
+  `sw_params` requests for 48 kHz stereo `S32_LE`, 4 × 1024 frames
+- the **LS9 backends** (`src/sys.rs`, built only for 32-bit Linux):
+  `/dev/binder` with its 128 KB receive mapping, and `AlsaOutput` on
+  `/dev/snd/pcmC0D0p` with tinyalsa's prepare/write/underrun handling
+- a **test tone** run (`src/tone.rs`, `src/session.rs`) that follows
+  ssclient's `tone` mode and serves callbacks between writes
+- fakes for tests (`src/fake.rs`, and `src/fake_binder.rs`, which plays the
+  kernel, the service manager and `mediaserver`)
 
-There is **no Binder transport (`/dev/binder` ioctls) and no ALSA output
-yet**. Nothing here talks to a speaker. The C [ssclient](../tools/ssclient/README.md) remains the
-reference for both.
+Byte layouts follow the LS9's 32-bit Linux 3.8 ABI and ssclient's C
+sources. Tests check every ioctl number and structure offset. The desktop
+tests run the whole Binder exchange against the scripted kernel: lookup,
+grant, denial, nested and idle callbacks, one-way callbacks, the
+interface query, failed replies, and tone runs with pause, resume and an
+AirPlay-style takeover.
+
+**Nothing has run on a speaker yet.** The C [ssclient](../tools/ssclient/README.md)
+remains the proven reference.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `probe` | Kernel, architecture, binary size, memory, and whether `/dev/binder` and `/dev/snd/pcmC0D0p` exist |
+| `selftest` | Scripted handover against in-memory backends |
+| `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover or the stop key, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
 
 ## Rules the state machine keeps
 
@@ -47,16 +71,19 @@ cargo run -- selftest
 cargo run -- probe
 ```
 
+`tone` refuses to run on a desktop.
+
 ## ARMv7 build for the LS9
 
 ```sh
 ./build-armv7.sh
 ```
 
-It builds in an emulated `linux/arm/v7` Alpine container, runs the tests,
-`selftest` and `probe` there, and copies the binary to `ls9-player-armv7`.
+It builds in an emulated `linux/arm/v7` Alpine container, runs clippy, the
+tests, `selftest` and `probe` there, checks that `tone` fails cleanly
+without `/dev/binder`, and copies the binary to `ls9-player-armv7`.
 The binary is a static, non-PIE musl executable (ARMv7, EABI5,
-hard-float, about 228 KB):
+hard-float, about 290 KB):
 
 - static musl avoids the LS9's glibc 2.27 and its library set
 - non-PIE: QEMU's user-mode emulation crashed the static-PIE test binary
@@ -71,6 +98,6 @@ speaker.
 
 1. Run `ls9-player-armv7 probe` and `selftest` from `/tmp` on build 3957
    and record the size and memory use (step 2 of the plan).
-2. Add the Binder transport (`BINDER_WRITE_READ` with the messages from
-   `src/binder.rs`) and the ALSA output behind the traits, then play a
-   local clip (step 3).
+2. Run `ls9-player-armv7 tone` there and compare with ssclient's tone run:
+   grant, unmute, the tone on both speakers, release (step 3).
+3. Play a local clip, then add Sendspin.

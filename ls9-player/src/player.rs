@@ -171,6 +171,11 @@ impl<F: Focus, O: Output> Player<F, O> {
         &self.focus
     }
 
+    /// The focus backend, for serving its callbacks between writes.
+    pub fn focus_mut(&mut self) -> &mut F {
+        &mut self.focus
+    }
+
     pub fn output(&self) -> &O {
         &self.output
     }
@@ -178,6 +183,13 @@ impl<F: Focus, O: Output> Player<F, O> {
     /// Claim the output and start playing. Does nothing while already
     /// playing or paused.
     pub fn start(&mut self) -> Result<(), Error> {
+        self.start_with(|_| {})
+    }
+
+    /// As [`start`](Self::start), with `settle` run after reporting playing
+    /// and before opening the output. ssclient serves callbacks for 1.5 s
+    /// there while the controller unmutes.
+    pub fn start_with(&mut self, settle: impl FnOnce(&mut F)) -> Result<(), Error> {
         if self.state != State::Idle {
             return Ok(());
         }
@@ -193,6 +205,7 @@ impl<F: Focus, O: Output> Player<F, O> {
             self.end(Ended::Disconnected);
             return Err(error);
         }
+        settle(&mut self.focus);
         if let Err(error) = self.output.open(Format::LS9) {
             self.end(Ended::OutputError);
             return Err(error);
