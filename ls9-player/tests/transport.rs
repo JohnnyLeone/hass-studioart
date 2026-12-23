@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
-use ls9_player::binder::{describe_reply, focus_code, listener_code, Parcel, SERVICE_NAME};
+use ls9_player::binder::{Parcel, SERVICE_NAME, describe_reply, focus_code, listener_code};
 use ls9_player::control::Control;
 use ls9_player::fake::{self, Call, FakeOutput};
-use ls9_player::fake_binder::{FakeBinder, Scheduled, When, SERVICE_HANDLE};
+use ls9_player::fake_binder::{FakeBinder, SERVICE_HANDLE, Scheduled, When};
 use ls9_player::player::{Ended, Event, Focus, Format, Reported};
-use ls9_player::session::{play_tone, ToneOptions};
+use ls9_player::session::{ToneOptions, play_tone};
 use ls9_player::transport::{BinderFocus, Command, Driver};
 
 const LISTENER: u32 = 0x0004_2000;
@@ -358,8 +358,8 @@ fn focus_client_logs_the_markers_the_supervisor_tracks() {
 
 #[test]
 fn a_wav_clip_plays_through_the_same_session() {
-    use ls9_player::session::{play, RunOptions};
-    use ls9_player::wav::{encode, WavReader};
+    use ls9_player::session::{RunOptions, play};
+    use ls9_player::wav::{WavReader, encode};
     // 0.05 s of 16-bit stereo: left ramps up, right is its negative.
     let samples: Vec<i32> = (0..2400).flat_map(|n| [n << 16, -(n << 16)]).collect();
     let wav = encode(2, 16, &samples);

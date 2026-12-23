@@ -11,7 +11,7 @@ cd "$(dirname "$0")"
 docker run --rm --platform linux/arm/v7 -v "$PWD":/src -w /src \
   -e CARGO_TARGET_DIR=/src/target/armv7 \
   -e RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" \
-  alpine:3.22 sh -c '
+  alpine:3.25 sh -c '
     apk add --no-cache cargo rust-clippy file >/dev/null &&
     rustc --version &&
     cargo clippy --release --quiet --all-targets -- -D warnings &&

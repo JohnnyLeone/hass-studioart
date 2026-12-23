@@ -11,7 +11,7 @@
 //! - The service manager lookup does use the usual strict-mode word and
 //!   interface name.
 
-use crate::control::{parse_volume, Control};
+use crate::control::{Control, parse_volume};
 use crate::player::{Event, Reported};
 
 /// `libre.ISourceSwitch` transaction codes.
@@ -89,7 +89,7 @@ impl Parcel {
     }
 
     fn pad(&mut self) {
-        while self.data.len() % 4 != 0 {
+        while !self.data.len().is_multiple_of(4) {
             self.data.push(0);
         }
     }

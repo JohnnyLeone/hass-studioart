@@ -8,6 +8,9 @@
 //!   SIGHUP
 //! - `play <file.wav> [source]` plays a 48 kHz WAV clip the same way.
 //!   LS9 only
+//! - `sendspin [--name N] [--port P] [--state DIR]` runs a Sendspin player:
+//!   advertises itself over mDNS, takes Music Assistant's connection and
+//!   plays its stream. LS9 only
 //! - `test-clip <out.wav>` writes a 9 s left/right channel check clip
 //! - `supervise <command> …` runs another command as a child and, if it
 //!   dies holding the output, claims and releases once so the controller
@@ -34,12 +37,15 @@ fn main() -> ExitCode {
         "supervise" => supervise(),
         "play" => play(),
         "test-clip" => test_clip(),
+        "sendspin" => sendspin(),
         "--version" | "-V" => {
             println!("ls9-player {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: ls9-player probe | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | --version");
+            eprintln!(
+                "usage: ls9-player probe | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] | --version"
+            );
             ExitCode::from(2)
         }
     }
@@ -87,7 +93,7 @@ fn selftest() -> ExitCode {
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
-use ls9::{play, supervise, tone};
+use ls9::{play, sendspin, supervise, tone};
 
 /// Commands that talk to the speaker: `/dev/binder` and `/dev/snd`.
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
@@ -99,8 +105,8 @@ mod ls9 {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use ls9_player::session::{self, play_tone, RunOptions, ToneOptions};
-    use ls9_player::supervisor::{recover, Tracker};
+    use ls9_player::session::{self, RunOptions, ToneOptions, play_tone};
+    use ls9_player::supervisor::{Tracker, recover};
     use ls9_player::sys::{self, AlsaOutput, LinuxBinder};
     use ls9_player::transport::BinderFocus;
     use ls9_player::wav::WavReader;
@@ -251,6 +257,48 @@ mod ls9 {
         }
     }
 
+    /// Run the Sendspin player until SIGINT, SIGTERM or SIGHUP.
+    pub fn sendspin() -> ExitCode {
+        use ls9_player::sendspin::runtime::{self, Options};
+        sys::catch_stop_signals();
+        let mut options = Options::default();
+        let mut args = std::env::args().skip(2);
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().unwrap_or_default();
+            match arg.as_str() {
+                "--name" => options.config.name = value(),
+                "--port" => match value().parse() {
+                    Ok(port) => options.port = port,
+                    Err(_) => return usage_error("sendspin", "--port needs a number"),
+                },
+                "--state" => {
+                    options.identity_path = std::path::Path::new(&value()).join("identity")
+                }
+                "--source" => match value().parse() {
+                    Ok(source) => options.source = source,
+                    Err(_) => return usage_error("sendspin", "--source needs a number"),
+                },
+                other => return usage_error("sendspin", &format!("unknown option {other}")),
+            }
+        }
+        if options.config.name.is_empty() || options.config.name.len() > 63 {
+            return usage_error("sendspin", "--name must be 1-63 bytes");
+        }
+        log(&format!(
+            "sendspin: \"{}\" on port {}, identity {}",
+            options.config.name,
+            options.port,
+            options.identity_path.display()
+        ));
+        match runtime::run(options, connect, AlsaOutput::new, sys::stop_requested, log) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                log(&format!("error: {error}"));
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     /// Run `ls9-player <command> …` as a child, pass its output through,
     /// forward stop signals to it, and clear the controller's stale source
     /// if it exits while holding the output.
@@ -376,4 +424,10 @@ fn test_clip() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
+fn sendspin() -> ExitCode {
+    eprintln!("ls9-player sendspin: needs the LS9 (32-bit Linux with /dev/binder)");
+    ExitCode::from(2)
 }

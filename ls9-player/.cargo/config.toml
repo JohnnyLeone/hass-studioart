@@ -1,0 +1,4 @@
+# Pick dependency versions that build with the rust-version in Cargo.toml,
+# the Rust of the ARMv7 build container (Alpine 3.25, Rust 1.100).
+[resolver]
+incompatible-rust-versions = "fallback"

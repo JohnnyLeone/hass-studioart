@@ -1,8 +1,12 @@
 # ls9-player
 
-First step towards a temporary audio player for the Libre LS9 module in the
-Revox STUDIOART A100, following [the LS9 plan](../docs/LS9_USERSPACE.md#first-implementation).
-Rust, standard library only.
+A temporary audio player for the Libre LS9 module in the Revox STUDIOART
+A100, following [the LS9 plan](../docs/LS9_USERSPACE.md#first-implementation):
+a [Sendspin](https://www.sendspin-audio.com/) player for Music Assistant on
+the stock LS9 Linux. Rust. The standard library only, except for Sendspin's
+cryptography and socket options: pure-Rust crates
+([`snow`](https://crates.io/crates/snow) with RustCrypto primitives,
+`sha1`, `sha2`, `socket2`), no C code.
 
 So far it contains:
 
@@ -148,8 +152,66 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 | `selftest` | Scripted handover against in-memory backends |
 | `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover, the stop key, or SIGINT, SIGTERM or SIGHUP, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
 | `play <file.wav> [source]` | LS9 only. Check the file, then play it like `tone`: claim, report playing, wait 1.5 s, stream, report stopped, release. Same stop, pause and takeover handling. Exit 2: unreadable or unsupported file; 3: no Binder or service; 4: denied |
+| `sendspin [--name N] [--port P] [--state DIR] [--source S]` | LS9 only. Run a Sendspin player (see [Sendspin](#sendspin)). Defaults: name "Revox STUDIOART A100", port 8928, identity in `/tmp/ls9-sendspin`, source 31. Run it under `supervise` |
 | `test-clip <out.wav>` | Write a 9 s channel check: 440 Hz left only, 660 Hz right only, then an A major chord on both, each at −24 dBFS. Runs anywhere |
 | `supervise <command> …` | LS9 only. Run `ls9-player <command> …` as a child and pass its output through. Forward SIGINT, SIGTERM and SIGHUP to it as SIGTERM. If the child exits while holding the output and no other process has the PCM open, wait 250 ms, then claim the same source, report stopped and release. Exits with the child's code |
+
+## Sendspin
+
+`ls9-player sendspin` implements a Sendspin 1.0.0-rc2 player
+(`src/sendspin/`, `src/mdns.rs`, `src/websocket.rs`):
+
+- **Discovery**: its own mDNS responder advertises `_sendspin._tcp` (port
+  8928, `path=/sendspin`) and shares UDP 5353 with the LS9's responders
+  through `SO_REUSEADDR`. Music Assistant connects to it (server-initiated,
+  the spec's recommended mode)
+- **WebSocket** server side, refusing upgrades with an `Origin` header
+- **Encryption**: `Noise_KKpsk2_25519_ChaChaPoly_SHA256` as responder,
+  keyed by the published Sentinel PSK. The Curve25519 identity
+  (`client_id`) is kept in the state directory with mode 0600
+- **Unpaired access**: Music Assistant's operator approves the player once
+  per identity; then it activates playback. Pairing is not implemented and
+  is answered with `pair/abort`
+- **Clock sync**: bursts of 8 `client/time` every 5 s into the spec's
+  Kalman time filter (offset and drift)
+- **Audio**: PCM at 48 kHz stereo, 24-bit preferred, 16-bit as the
+  fallback every server must offer, so no decoder or resampler is needed.
+  `stream/start` claims the output through the focus service,
+  `stream/end` reports stopped and releases. Chunks are scheduled by their
+  server timestamps: each 1024-frame block is rendered for the moment ALSA
+  will play it (`SNDRV_PCM_IOCTL_DELAY`), and the error is averaged over
+  about 200 ms and corrected by dropping or repeating one frame per block,
+  the spec's suggested strategy
+- **Speaker controls**: touch Pause/Resume mutes and resumes in sync; the
+  knob's volume is reported to Music Assistant read-only; an AirPlay
+  takeover makes the player leave its group
+
+Not yet: pairing and re-handshake, volume commands from Music Assistant,
+other roles, output delay calibration through the controller and the
+Kleernet partner (matters when grouping with other Sendspin speakers), and
+start at boot. The identity in `/tmp` is lost at reboot, so Music
+Assistant then needs a new approval.
+
+### First runs (2026-12-23)
+
+`supervise sendspin --state /tmp/ls9-sendspin` on the chief A100:
+
+| What | Result |
+|---|---|
+| Discovery and handshake | Music Assistant connected 0.1 s after start: Noise handshake, hellos, `player@v1` activated, playback held back until approval. The identity was created through `getrandom`'s `/dev/urandom` fallback on Linux 3.8 |
+| Playback | After approval, `stream/start` with 24-bit PCM, output claimed in 20 ms, first audio after Music Assistant's 1.4 s lead. About 10 s buffered, no late chunks, no snaps |
+| Speaker controls | Touch Pause/Resume and volume callbacks arrived during playback |
+| Sync correction | First build: about 100 dropped and 85 repeated frames per 10 s, the repeats from noise in the ALSA delay readings. With the 200 ms average: about 11 drops and almost no repeats per 10 s after the first 10 s, tracking about 23 ppm of drift |
+| Long run | 19 minutes until the stream ended normally (`stream/end`): no snaps, no late chunks, 10 s buffered throughout, 1,741 dropped and 152 repeated frames (about 15 drops per 10 s) |
+| Process | 5 threads, VmRSS 328 kB idle; binary 563,736 bytes |
+| Reconnects | A clean stop (SIGTERM) said goodbye and Music Assistant reconnected 0.1 s after the restart, still approved |
+
+Two fixes came out of these runs: a plain HTTP request to port 8928 had
+replaced the live session, so a connection now replaces it only after a
+successful WebSocket upgrade; and the correction now acts on the averaged
+error. Once, after 7.5 minutes, Music Assistant closed the connection with
+no error before it; the player stopped and released cleanly. The cause is
+not known yet.
 
 ## Rules the state machine keeps
 
@@ -182,11 +244,14 @@ cargo run -- probe
 ./build-armv7.sh
 ```
 
-It builds in an emulated `linux/arm/v7` Alpine container, runs clippy, the
-tests, `selftest` and `probe` there, checks that `tone` fails cleanly
-without `/dev/binder`, and copies the binary to `ls9-player-armv7`.
-The binary is a static, non-PIE musl executable (ARMv7, EABI5,
-hard-float, about 360 KB):
+It builds in an emulated `linux/arm/v7` Alpine 3.25 container with
+Alpine's Rust 1.100 (the crate's `rust-version`, edition 2024), runs
+clippy, the tests, `selftest` and `probe` there, checks that `tone`,
+`supervise tone` and `play` fail cleanly without `/dev/binder`, and copies
+the binary to `ls9-player-armv7`. `.cargo/config.toml` makes Cargo pick
+dependency versions that build with that Rust, and `Cargo.lock` is
+committed. The binary is a static, non-PIE musl executable (ARMv7, EABI5,
+hard-float, about 550 KB with Sendspin):
 
 - static musl avoids the LS9's glibc 2.27 and its library set
 - non-PIE: QEMU's user-mode emulation crashed the static-PIE test binary
@@ -199,7 +264,9 @@ speaker.
 
 ## Next
 
-1. Add Sendspin as a source, run under `supervise`. A resampler, or
-   48 kHz from the server, is needed for 44.1 kHz material.
-2. Restart policy and start at boot come later, after the coexistence
-   tests and with rollback (docs/LS9_USERSPACE.md).
+1. Longer Sendspin sessions: find why Music Assistant closed the
+   connection once; measure the output delay through the controller and the
+   Kleernet partner against another Sendspin speaker.
+2. Volume commands from Music Assistant, mapped to the controller.
+3. A persistent identity (outside `/tmp`), restart policy and start at
+   boot, after backups and with rollback (docs/LS9_USERSPACE.md).

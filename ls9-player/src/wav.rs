@@ -133,7 +133,7 @@ fn parse_fmt(fmt: &[u8]) -> Result<WavInfo, Error> {
         _ => {
             return Err(bad(format!(
                 "format {tag} with {bits} bits; need 16/24/32-bit PCM or 32-bit float"
-            )))
+            )));
         }
     };
     if !(1..=2).contains(&channels) {
@@ -349,11 +349,13 @@ mod tests {
         assert!(error.0.contains("44100 Hz"), "{error}");
         let mut wav = encode(2, 16, &[0, 0]);
         wav[22..24].copy_from_slice(&6u16.to_le_bytes());
-        assert!(WavReader::new(&wav[..])
-            .err()
-            .unwrap()
-            .0
-            .contains("6 channels"));
+        assert!(
+            WavReader::new(&wav[..])
+                .err()
+                .unwrap()
+                .0
+                .contains("6 channels")
+        );
         let mut wav = encode(2, 16, &[0, 0]);
         wav[34..36].copy_from_slice(&8u16.to_le_bytes());
         assert!(WavReader::new(&wav[..]).is_err());

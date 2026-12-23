@@ -15,6 +15,9 @@ pub const IOCTL_SW_PARAMS: u32 = ioc(3, b'A', 0x13, SW_PARAMS_BYTES as u32);
 pub const IOCTL_PREPARE: u32 = ioc(0, b'A', 0x40, 0);
 pub const IOCTL_DROP: u32 = ioc(0, b'A', 0x43, 0);
 pub const IOCTL_WRITEI_FRAMES: u32 = ioc(1, b'A', 0x50, 12);
+/// `SNDRV_PCM_IOCTL_DELAY`, `_IOR('A', 0x21, snd_pcm_sframes_t)`: frames
+/// between the application pointer and the DAC.
+pub const IOCTL_DELAY: u32 = ioc(2, b'A', 0x21, 4);
 
 /// The playback device for card 0, device 0.
 pub const PLAYBACK_DEVICE: &str = "/dev/snd/pcmC0D0p";
@@ -169,6 +172,7 @@ mod tests {
         assert_eq!(IOCTL_PREPARE, 0x4140);
         assert_eq!(IOCTL_DROP, 0x4143);
         assert_eq!(IOCTL_WRITEI_FRAMES, 0x400C_4150);
+        assert_eq!(IOCTL_DELAY, 0x8004_4121);
     }
 
     #[test]
@@ -179,7 +183,7 @@ mod tests {
         assert_eq!((get(&p, 36), get(&p, 40)), (1 << 10, 0)); // format
         assert_eq!((get(&p, 68), get(&p, 72)), (1, 0)); // subformat
         assert_eq!(get(&p, 100), 0); // mask 3 untouched
-                                     // intervals start at 260: sample bits 32, frame bits 64, 2 ch, 48 kHz
+        // intervals start at 260: sample bits 32, frame bits 64, 2 ch, 48 kHz
         assert_eq!([get(&p, 260), get(&p, 264), get(&p, 268)], [32, 32, 4]);
         assert_eq!([get(&p, 272), get(&p, 276)], [64, 64]);
         assert_eq!([get(&p, 284), get(&p, 288)], [2, 2]);

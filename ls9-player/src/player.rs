@@ -84,6 +84,19 @@ pub trait Output {
     fn write(&mut self, data: &[u8]) -> Result<usize, Error>;
     /// Close the output. Must tolerate repeats.
     fn close(&mut self);
+    /// Frames written but not yet played, if the output can tell.
+    fn delay_frames(&mut self) -> Option<u32> {
+        None
+    }
+}
+
+/// A focus service that delivers callbacks between calls (the Binder
+/// client does; the in-memory fake does not need to).
+pub trait FocusEvents: Focus {
+    /// Serve callbacks for up to `timeout_ms`.
+    fn serve(&mut self, timeout_ms: i32) -> Result<(), Error>;
+    /// Callbacks received so far, oldest first.
+    fn take_events(&mut self) -> Vec<Event>;
 }
 
 /// Player state.
@@ -178,6 +191,15 @@ impl<F: Focus, O: Output> Player<F, O> {
 
     pub fn output(&self) -> &O {
         &self.output
+    }
+
+    /// Frames queued in the open output, if it can tell.
+    pub fn output_delay_frames(&mut self) -> Option<u32> {
+        if self.output_open {
+            self.output.delay_frames()
+        } else {
+            None
+        }
     }
 
     /// Claim the output and start playing. Does nothing while already

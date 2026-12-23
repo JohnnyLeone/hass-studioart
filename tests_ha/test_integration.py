@@ -307,10 +307,17 @@ async def test_bass_boost_uses_device_readback(hass, client, entry):
     assert hass.states.get(switch).state == "off"
 
 
+def _device(registry, entry):
+    """The speaker's device, with the lookup the running Home Assistant has."""
+    if hasattr(registry, "async_get_device_by_identifier"):
+        return registry.async_get_device_by_identifier((DOMAIN, SERIAL), entry.entry_id)
+    return registry.async_get_device(identifiers={(DOMAIN, SERIAL)})
+
+
 async def test_device_registry_follows_firmware_and_name(hass, client, entry):
     await _setup(hass, entry)
     registry = dr.async_get(hass)
-    device = registry.async_get_device(identifiers={(DOMAIN, SERIAL)})
+    device = _device(registry, entry)
     assert device.sw_version == "V3957 / Controller V44"
 
     client.async_get_state.return_value = make_state(
@@ -318,7 +325,7 @@ async def test_device_registry_follows_firmware_and_name(hass, client, entry):
     )
     await entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
-    device = registry.async_get_device(identifiers={(DOMAIN, SERIAL)})
+    device = _device(registry, entry)
     assert device.sw_version == "V4001 / Controller V44"
     assert device.name == "Kitchen"
 
@@ -327,13 +334,13 @@ async def test_device_registry_follows_firmware_and_name(hass, client, entry):
         firmware_ls9="V4001", name="Kitchen", firmware_kleernet="V3"
     )
     await entry.runtime_data.async_refresh()
-    device = registry.async_get_device(identifiers={(DOMAIN, SERIAL)})
+    device = _device(registry, entry)
     assert device.sw_version == "V4001 / Controller V44 / Kleernet V3"
 
     # a poll without firmware (e.g. mid-update) leaves the card alone
     client.async_get_state.return_value = make_state(firmware_ls9=None)
     await entry.runtime_data.async_refresh()
-    device = registry.async_get_device(identifiers={(DOMAIN, SERIAL)})
+    device = _device(registry, entry)
     assert device.sw_version == "V4001 / Controller V44 / Kleernet V3"
 
 

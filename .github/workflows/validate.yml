@@ -11,14 +11,14 @@ jobs:
     name: Hassfest
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: home-assistant/actions/hassfest@master
 
   hacs:
     name: HACS validation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: hacs/action@main
         with:
           category: integration
@@ -27,18 +27,19 @@ jobs:
     name: Ruff
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/ruff-action@v3
+      - uses: actions/checkout@v7
+      # ruff-action 4.x publishes immutable releases without a moving v4 tag
+      - uses: astral-sh/ruff-action@v4.1.0
       - run: ruff format --check .
 
   tests:
     name: Pytest
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.15"
       - run: pip install pytest
       - run: pytest -q
 
@@ -46,11 +47,18 @@ jobs:
     name: Pytest (Home Assistant)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          # Home Assistant 2026.12 needs Python 3.14.2 or newer
+          python-version: "3.14"
       - run: pip install pytest-homeassistant-custom-component
+      # The test package pins Home Assistant but not habluetooth; install the
+      # version Home Assistant's Bluetooth integration names, which the
+      # test package's Bluetooth mocks expect.
+      - run: |
+          pin=$(python -c "import importlib.util, json, pathlib; root = pathlib.Path(importlib.util.find_spec('homeassistant').submodule_search_locations[0]); m = json.loads((root / 'components/bluetooth/manifest.json').read_text()); print(next(r for r in m['requirements'] if r.startswith('habluetooth')))")
+          pip install "$pin"
       - run: pytest -q tests_ha
 
   rust:
@@ -60,7 +68,7 @@ jobs:
       run:
         working-directory: ls9-player
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup component add rustfmt clippy
       - run: rustup target add armv7-unknown-linux-musleabihf
       - run: cargo fmt --check

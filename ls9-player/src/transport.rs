@@ -12,8 +12,8 @@
 use std::collections::VecDeque;
 
 use crate::binder::{
-    decode_listener, describe_reply, focus_request, lookup_request, reply_value, Callback,
-    FocusCall, Parcel, CHECK_SERVICE, SERVICE_NAME, TYPE_HANDLE,
+    CHECK_SERVICE, Callback, FocusCall, Parcel, SERVICE_NAME, TYPE_HANDLE, decode_listener,
+    describe_reply, focus_request, lookup_request, reply_value,
 };
 use crate::player::{Error, Event, Focus, Reported};
 
@@ -34,7 +34,7 @@ pub const BINDER_WRITE_READ: u32 = ioc(READ | WRITE, b'b', 1, 24);
 
 /// Commands we write (`BC_*`).
 pub mod bc {
-    use super::{ioc, NONE, TXN_BYTES, WRITE};
+    use super::{NONE, TXN_BYTES, WRITE, ioc};
     pub const TRANSACTION: u32 = ioc(WRITE, b'c', 0, TXN_BYTES as u32);
     pub const REPLY: u32 = ioc(WRITE, b'c', 1, TXN_BYTES as u32);
     pub const FREE_BUFFER: u32 = ioc(WRITE, b'c', 3, 4);
@@ -50,7 +50,7 @@ pub mod bc {
 
 /// Returns the kernel sends (`BR_*`).
 pub mod br {
-    use super::{ioc, NONE, READ, TXN_BYTES};
+    use super::{NONE, READ, TXN_BYTES, ioc};
     pub const ERROR: u32 = ioc(READ, b'r', 0, 4);
     pub const OK: u32 = ioc(NONE, b'r', 1, 0);
     pub const TRANSACTION: u32 = ioc(READ, b'r', 2, TXN_BYTES as u32);
@@ -452,10 +452,10 @@ impl<D: Driver> BinderFocus<D> {
     fn process(&mut self, bytes: &[u8]) -> Result<Option<Reply>, Error> {
         let mut reply = None;
         let result = self.process_into(bytes, &mut reply);
-        if result.is_err() {
-            if let Some(reply) = reply.take() {
-                self.free(&reply);
-            }
+        if result.is_err()
+            && let Some(reply) = reply.take()
+        {
+            self.free(&reply);
         }
         result.map(|()| reply)
     }
@@ -510,7 +510,9 @@ impl<D: Driver> BinderFocus<D> {
         let data = self.driver.payload(txn.buffer, txn.data_size)?;
         let offsets = self.driver.payload(txn.offsets, txn.offsets_size)?;
         let objects = offsets
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         Ok(Reply {
@@ -542,6 +544,16 @@ impl<D: Driver> BinderFocus<D> {
         }
         self.driver.write_read(&commands, false)?;
         Ok(())
+    }
+}
+
+impl<D: Driver> crate::player::FocusEvents for BinderFocus<D> {
+    fn serve(&mut self, timeout_ms: i32) -> Result<(), Error> {
+        BinderFocus::serve(self, timeout_ms)
+    }
+
+    fn take_events(&mut self) -> Vec<Event> {
+        BinderFocus::take_events(self)
     }
 }
 

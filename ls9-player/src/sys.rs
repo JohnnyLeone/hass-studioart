@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::alsa::{self, PcmConfig};
 use crate::player::{Error, Format, Output};
-use crate::transport::{encode, Command, Driver, BINDER_WRITE_READ};
+use crate::transport::{BINDER_WRITE_READ, Command, Driver, encode};
 
 #[cfg(target_env = "musl")]
 type OffT = i64;
@@ -28,7 +28,7 @@ struct PollFd {
     revents: c_short,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn mmap(
         addr: *mut c_void,
@@ -320,6 +320,19 @@ impl Output for AlsaOutput {
             }
         }
         Ok(x.result.max(0) as usize * self.frame_bytes)
+    }
+
+    fn delay_frames(&mut self) -> Option<u32> {
+        if self.file.is_none() || !self.running {
+            return Some(0);
+        }
+        let mut frames: i32 = 0;
+        let arg: *mut c_void = (&mut frames as *mut i32).cast();
+        match self.ioctl(alsa::IOCTL_DELAY, arg) {
+            Ok(()) => Some(frames.max(0) as u32),
+            // EPIPE: underrun, nothing queued.
+            Err(_) => Some(0),
+        }
     }
 
     fn close(&mut self) {
