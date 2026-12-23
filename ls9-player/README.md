@@ -267,10 +267,11 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   the WebSocket close code and reason, and the cause in words (dead link,
   TCP closed without a WebSocket close, reset)
 
-Power is not part of Sendspin. The Home Assistant integration's media
-player offers turn on/off with an assumed state (V44 never reports its
-power state, [details](../docs/HARDWARE.md#power-actions-on-v44)); Music
-Assistant can use it as the speaker's power control.
+Power is not part of Sendspin, and the speaker handles standby itself (V44
+never reports its power state,
+[details](../docs/HARDWARE.md#power-actions-on-v44)). The Home Assistant
+integration offers optional **Wake** and **Standby now** buttons, but no
+power control on its media player.
 
 Not yet, from a spec and Music Assistant audit (2026-12-23):
 
