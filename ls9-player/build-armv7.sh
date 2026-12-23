@@ -23,6 +23,8 @@ docker run --rm --platform linux/arm/v7 -v "$PWD":/src -w /src \
     "$bin" selftest | tail -1 &&
     "$bin" probe &&
     { "$bin" tone; test $? -eq 3; } &&
-    { "$bin" supervise tone; test $? -eq 3; }'
+    { "$bin" supervise tone; test $? -eq 3; } &&
+    "$bin" test-clip /tmp/check.wav &&
+    { "$bin" play /tmp/check.wav; test $? -eq 3; }'
 cp target/armv7/release/ls9-player ls9-player-armv7
 ls -l ls9-player-armv7

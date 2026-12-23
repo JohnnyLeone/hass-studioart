@@ -6,6 +6,9 @@
 //!   and plays 440 Hz at −30 dBFS on `hw:0,0`, like ssclient's `tone` mode.
 //!   Only on the LS9 (32-bit Linux). Stops cleanly on SIGINT, SIGTERM and
 //!   SIGHUP
+//! - `play <file.wav> [source]` plays a 48 kHz WAV clip the same way.
+//!   LS9 only
+//! - `test-clip <out.wav>` writes a 9 s left/right channel check clip
 //! - `supervise <command> …` runs another command as a child and, if it
 //!   dies holding the output, claims and releases once so the controller
 //!   learns playback stopped. LS9 only
@@ -29,12 +32,14 @@ fn main() -> ExitCode {
         "selftest" => selftest(),
         "tone" => tone(),
         "supervise" => supervise(),
+        "play" => play(),
+        "test-clip" => test_clip(),
         "--version" | "-V" => {
             println!("ls9-player {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: ls9-player probe | selftest | tone [source] [seconds] | supervise <command> … | --version");
+            eprintln!("usage: ls9-player probe | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | --version");
             ExitCode::from(2)
         }
     }
@@ -82,7 +87,7 @@ fn selftest() -> ExitCode {
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
-use ls9::{supervise, tone};
+use ls9::{play, supervise, tone};
 
 /// Commands that talk to the speaker: `/dev/binder` and `/dev/snd`.
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
@@ -94,10 +99,11 @@ mod ls9 {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use ls9_player::session::{play_tone, ToneOptions};
+    use ls9_player::session::{self, play_tone, RunOptions, ToneOptions};
     use ls9_player::supervisor::{recover, Tracker};
     use ls9_player::sys::{self, AlsaOutput, LinuxBinder};
     use ls9_player::transport::BinderFocus;
+    use ls9_player::wav::WavReader;
 
     const PCM_STATUS: &str = "/proc/asound/card0/pcm0p/sub0/status";
 
@@ -158,6 +164,79 @@ mod ls9 {
                 log(&format!(
                     "granted={} frames={} ended={:?} events={:?}",
                     outcome.granted, outcome.frames, outcome.ended, outcome.events
+                ));
+                if outcome.granted {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(4)
+                }
+            }
+            Err(error) => {
+                log(&format!("error: {error}"));
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    /// Play a WAV clip: claim, report playing, wait for the unmute, stream
+    /// the file, report stopped, release.
+    pub fn play() -> ExitCode {
+        sys::catch_stop_signals();
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let Some(path) = args.first() else {
+            return usage_error("play", "missing file, e.g. `play /tmp/clip.wav`");
+        };
+        let mut options = RunOptions::default();
+        if let Some(source) = args.get(1) {
+            match source.parse() {
+                Ok(value) => options.source = value,
+                Err(_) => return usage_error("play", "source must be a number"),
+            }
+        }
+        // Check the file before claiming the output.
+        let file = match std::fs::File::open(path) {
+            Ok(file) => std::io::BufReader::with_capacity(64 * 1024, file),
+            Err(error) => return usage_error("play", &format!("{path}: {error}")),
+        };
+        let mut clip = match WavReader::new(file) {
+            Ok(clip) => clip,
+            Err(error) => return usage_error("play", &format!("{path}: {error}")),
+        };
+        let info = clip.info();
+        log("opening /dev/binder");
+        let focus = match connect() {
+            Ok(focus) => focus,
+            Err(error) => {
+                log(&format!("error: {error}"));
+                return ExitCode::from(3);
+            }
+        };
+        let seconds = info.frames.map(|f| f as f64 / f64::from(info.rate));
+        log(&format!(
+            "source {}, {path}: {} ch, {} bit{}, {}",
+            options.source,
+            info.channels,
+            info.bits,
+            if info.float { " float" } else { "" },
+            seconds.map_or("length unknown".into(), |s| format!("{s:.1} s"))
+        ));
+        let started = Instant::now();
+        match session::play(
+            focus,
+            AlsaOutput::new(),
+            &mut clip,
+            options,
+            &sys::stop_requested,
+        ) {
+            Ok(outcome) => {
+                log(&format!(
+                    "granted={} frames={} ({:.1} s audio in {:.1} s) ended={:?} events={:?}",
+                    outcome.granted,
+                    outcome.frames,
+                    outcome.frames as f64 / 48_000.0,
+                    started.elapsed().as_secs_f64(),
+                    outcome.ended,
+                    outcome.events
                 ));
                 if outcome.granted {
                     ExitCode::SUCCESS
@@ -271,4 +350,30 @@ fn tone() -> ExitCode {
 fn supervise() -> ExitCode {
     eprintln!("ls9-player supervise: needs the LS9 (32-bit Linux with /dev/binder)");
     ExitCode::from(2)
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
+fn play() -> ExitCode {
+    eprintln!("ls9-player play: needs the LS9 (32-bit Linux with /dev/binder)");
+    ExitCode::from(2)
+}
+
+/// Write the left/right channel check as a 16-bit stereo WAV.
+fn test_clip() -> ExitCode {
+    let Some(path) = std::env::args().nth(2) else {
+        eprintln!("usage: ls9-player test-clip <out.wav>");
+        return ExitCode::from(2);
+    };
+    let samples = ls9_player::wav::channel_check();
+    let bytes = ls9_player::wav::encode(2, 16, &samples);
+    match std::fs::write(&path, bytes) {
+        Ok(()) => {
+            println!("wrote {path}: 9 s, left 440 Hz, right 660 Hz, then both");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("ls9-player test-clip: {path}: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

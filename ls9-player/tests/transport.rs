@@ -355,3 +355,29 @@ fn focus_client_logs_the_markers_the_supervisor_tracks() {
         .for_each(|l| tracker.observe(l));
     assert_eq!(tracker.held(), None);
 }
+
+#[test]
+fn a_wav_clip_plays_through_the_same_session() {
+    use ls9_player::session::{play, RunOptions};
+    use ls9_player::wav::{encode, WavReader};
+    // 0.05 s of 16-bit stereo: left ramps up, right is its negative.
+    let samples: Vec<i32> = (0..2400).flat_map(|n| [n << 16, -(n << 16)]).collect();
+    let wav = encode(2, 16, &samples);
+    let mut clip = WavReader::new(&wav[..]).unwrap();
+    let (focus, kernel) = connect(true);
+    let log = fake::log();
+    let options = RunOptions {
+        settle: Duration::ZERO,
+        ..RunOptions::default()
+    };
+    let outcome = play(focus, FakeOutput::new(&log), &mut clip, options, &|| false).unwrap();
+    assert_eq!(outcome.frames, 2400);
+    assert_eq!(outcome.ended, Some(Ended::Stopped));
+    assert_eq!(kernel.borrow().focus_codes(), [1, 4, 4, 2]);
+    let written: usize = log
+        .borrow()
+        .iter()
+        .map(|c| if let Call::Write(n) = c { *n } else { 0 })
+        .sum();
+    assert_eq!(written, (2400 + 4800) * 8);
+}

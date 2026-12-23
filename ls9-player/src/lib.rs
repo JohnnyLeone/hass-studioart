@@ -3,7 +3,7 @@
 //! Following docs/LS9_USERSPACE.md: the playback state machine
 //! ([`player`]), the focus service's Binder messages ([`binder`]) and
 //! transport ([`transport`]), ALSA layouts ([`alsa`]) and a test tone
-//! ([`tone`], [`session`]), and crash recovery ([`supervisor`]). Everything but [`sys`] is plain Rust and runs on
+//! ([`tone`], [`session`]), local WAV clips ([`wav`]) and crash recovery ([`supervisor`]). Everything but [`sys`] is plain Rust and runs on
 //! a desktop against the fakes. [`sys`] talks to `/dev/binder` and
 //! `/dev/snd` and is built only for 32-bit Linux, where those layouts match
 //! the LS9's kernel.
@@ -21,3 +21,4 @@ pub mod supervisor;
 pub mod sys;
 pub mod tone;
 pub mod transport;
+pub mod wav;

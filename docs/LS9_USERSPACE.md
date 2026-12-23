@@ -39,7 +39,7 @@ on a development machine without a speaker.
 the state machine with desktop tests for grant, denial, pause, resume,
 volume, stop, AirPlay takeover, output and focus errors, disconnects and
 drops. The ARMv7 half of step 2 is built: a static, non-PIE musl binary
-(EABI5, hard-float, about 350 KB) whose lints, tests, `selftest` and
+(EABI5, hard-float, about 360 KB) whose lints, tests, `selftest` and
 `probe` pass under ARMv7 emulation, and on build 3957 from `/tmp`. For
 step 3 the Binder transport and the ALSA output follow ssclient's C
 sources, and a `tone` command repeats ssclient's tone run. A lost focus is
@@ -62,7 +62,10 @@ It runs the player as a child, and when the child dies holding the output
 it claims and releases once. On the speaker, the controller got `Play
 Status` 1 and `Current Source` 0 about 260 ms after a `kill -9`. The player
 also stops cleanly on SIGINT, SIGTERM and SIGHUP. The step 4 checks are
-done.
+done. On 2026-12-23 the first local clip played: `play` streamed a 9 s
+48 kHz WAV under `supervise`, and its left-only and right-only tones came
+from the correct speakers of the Kleernet pair. Step 3's local clip test is
+done; Sendspin is next.
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
