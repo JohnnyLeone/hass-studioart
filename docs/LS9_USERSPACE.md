@@ -69,10 +69,11 @@ done. Also on 2026-12-23, `ls9-player sendspin` played Music Assistant's
 stream: our own mDNS responder advertised the player, Music Assistant
 connected over the encrypted Sendspin 1.0.0-rc2 session, and after the
 operator's approval it streamed 24-bit PCM that the player scheduled by
-server timestamps ([details](../ls9-player/README.md#sendspin)). With the
-speaker's name and MAC address in its hello, Music Assistant shows it as a
-second protocol of the speaker's existing AirPlay player, with native
-volume and mute through the speaker's own control port.
+server timestamps ([details](../ls9-player/README.md#sendspin)). It offers
+native volume and mute through the speaker's own control port. Music
+Assistant keeps it as a player of its own next to the speaker's AirPlay
+player, because its AirPlay bridge holds that player's only Sendspin
+output ([details](../ls9-player/README.md#music-assistant-shows-two-players)).
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
