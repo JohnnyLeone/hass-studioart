@@ -27,6 +27,10 @@ So far it contains:
   `/dev/snd/pcmC0D0p` with tinyalsa's prepare/write/underrun handling
 - a **test tone** run (`src/tone.rs`, `src/session.rs`) that follows
   ssclient's `tone` mode and serves callbacks between writes
+- a **WAV reader** (`src/wav.rs`): 48 kHz mono or stereo, 16/24/32-bit
+  integer or 32-bit float, `WAVE_FORMAT_EXTENSIBLE`, streamed in 64 KB
+  reads and converted to stereo `S32_LE`. No resampler yet: other rates
+  are refused with a hint to convert (`ffmpeg -ar 48000`)
 - **crash recovery** (`src/supervisor.rs`): follows the player's log to
   know whether it holds the output, and after an unclean exit claims and
   releases once so the controller learns playback stopped
@@ -114,6 +118,17 @@ sees the release and does not need to recover. `kill -2` (SIGINT) on a bare
 `tone` stops it the same way. The LS9's shell is `ash`, and its `kill -INT`
 didn't deliver the signal, so use the numbers.
 
+**First local clip (2026-12-23).** `test-clip` written on the desktop,
+copied to `/tmp`, then `supervise play /tmp/ls9-check.wav`, twice:
+
+| What | Result |
+|---|---|
+| Audio | All 432,000 frames (9.0 s) written, finished 10.6 s after start (1.5 s unmute wait, 0.1 s tail) |
+| Channels | 440 Hz heard on the left speaker only, 660 Hz on the right only, then the chord on both. Left and right map correctly across the Kleernet pair |
+| Controller | `Current Source` 31 and `Play Status` 0 at the start; `Play Status` 1 and `Current Source` 0 at the end |
+| Process | VmRSS 264 kB, VmSize 768 kB, read from outside the process while playing |
+| Exit | Clean, the supervisor needed no recovery. No binder or underrun errors |
+
 No binder errors in `dmesg`. The kernel reports `VmSize` 616 kB for the
 process. `VmRSS` and `VmHWM` read 4 kB both from inside and from outside
 the process, so that counter can't be trusted on this kernel.
@@ -132,6 +147,8 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 | `probe` | Kernel, architecture, binary size, memory, and whether `/dev/binder` and `/dev/snd/pcmC0D0p` exist |
 | `selftest` | Scripted handover against in-memory backends |
 | `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover, the stop key, or SIGINT, SIGTERM or SIGHUP, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
+| `play <file.wav> [source]` | LS9 only. Check the file, then play it like `tone`: claim, report playing, wait 1.5 s, stream, report stopped, release. Same stop, pause and takeover handling. Exit 2: unreadable or unsupported file; 3: no Binder or service; 4: denied |
+| `test-clip <out.wav>` | Write a 9 s channel check: 440 Hz left only, 660 Hz right only, then an A major chord on both, each at −24 dBFS. Runs anywhere |
 | `supervise <command> …` | LS9 only. Run `ls9-player <command> …` as a child and pass its output through. Forward SIGINT, SIGTERM and SIGHUP to it as SIGTERM. If the child exits while holding the output and no other process has the PCM open, wait 250 ms, then claim the same source, report stopped and release. Exits with the child's code |
 
 ## Rules the state machine keeps
@@ -169,7 +186,7 @@ It builds in an emulated `linux/arm/v7` Alpine container, runs clippy, the
 tests, `selftest` and `probe` there, checks that `tone` fails cleanly
 without `/dev/binder`, and copies the binary to `ls9-player-armv7`.
 The binary is a static, non-PIE musl executable (ARMv7, EABI5,
-hard-float, about 350 KB):
+hard-float, about 360 KB):
 
 - static musl avoids the LS9's glibc 2.27 and its library set
 - non-PIE: QEMU's user-mode emulation crashed the static-PIE test binary
@@ -182,7 +199,7 @@ speaker.
 
 ## Next
 
-1. Play a local clip, then add Sendspin. Run the player under
-   `supervise`.
+1. Add Sendspin as a source, run under `supervise`. A resampler, or
+   48 kHz from the server, is needed for 44.1 kHz material.
 2. Restart policy and start at boot come later, after the coexistence
    tests and with rollback (docs/LS9_USERSPACE.md).
