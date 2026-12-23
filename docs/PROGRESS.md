@@ -12,7 +12,7 @@ Prove independent recovery before testing a replacement root filesystem.
 |---|---|---|
 | Home Assistant integration | ✅ Released (v0.18.0) | [README](../README.md) |
 | Network protocol (ports 50007, 7777) | ✅ Mostly mapped | [PROTOCOL.md](PROTOCOL.md) |
-| LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust player with Binder transport, ALSA output and a `tone` command. Ran on the chief A100 from `/tmp`: granted, tone heard on both speakers, touch pause/resume and volume callbacks work, hands over to AirPlay, released cleanly. A supervisor clears the controller's stale source after a crash. Plays local 48 kHz WAV clips, left/right correct on the pair. **Sendspin player plays Music Assistant's stream** (own mDNS, Noise-encrypted 1.0.0-rc2, timed PCM); pairing, volume commands and delay calibration pending | [ls9-player](../ls9-player/README.md) · [First implementation](LS9_USERSPACE.md#first-implementation) |
+| LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust player with Binder transport, ALSA output and a `tone` command. Ran on the chief A100 from `/tmp`: granted, tone heard on both speakers, touch pause/resume and volume callbacks work, hands over to AirPlay, released cleanly. A supervisor clears the controller's stale source after a crash. Plays local 48 kHz WAV clips, left/right correct on the pair. **Sendspin player plays Music Assistant's stream** (own mDNS, Noise-encrypted 1.0.0-rc2, timed PCM) and joins the speaker's existing Music Assistant player next to AirPlay, with native volume and mute; power, pairing and delay calibration pending | [ls9-player](../ls9-player/README.md) · [First implementation](LS9_USERSPACE.md#first-implementation) |
 | LS9 backup | 🟡 Nine files verified against existing checksums. Five live partition copies missing | [Inventory](LS9_USERSPACE.md#backup-inventory) |
 | LS9 recovery | ⛔ Independent boot and restore unproven on A100. No verified rootfs rollback | [Recovery checklist](LS9_USERSPACE.md#before-any-flash-trial) |
 | LS9 ↔ controller link | ✅ Reconstructed, partly verified live. Normal SET acknowledgement path traced in build 3957 | [UART replies](HARDWARE.md#traffic-observed-on-the-link) |
@@ -29,9 +29,10 @@ Prove independent recovery before testing a replacement root filesystem.
 
 ## Next steps
 
-1. Run longer Sendspin sessions on build 3957: the one unexplained
-   disconnect, output delay against another Sendspin speaker, volume
-   commands.
+1. Power for Music Assistant: find a reliable standby state (STBY is 1
+   even while playing), then turn on/off in the Home Assistant
+   integration. Run longer Sendspin sessions: the one unexplained
+   disconnect, output delay against another Sendspin speaker.
 2. In parallel, complete the per-unit backups and verify independent LS9
    recovery. Keep one speaker as the stock reference.
 3. Persistent startup and application rollback come after the backups.

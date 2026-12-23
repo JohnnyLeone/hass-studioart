@@ -19,9 +19,11 @@ use std::time::{Duration, Instant};
 use super::clock::TimeFilter;
 use super::noise::Identity;
 use super::playout::{Playout, RATE};
-use super::session::{Audio, Config, Out, Session};
+use super::session::{Audio, Command, Config, Out, Session};
+use super::volume::VolumeControl;
 use crate::mdns;
 use crate::player::{DEFAULT_SOURCE, Error, Event, FocusEvents, Output, Player, State};
+use crate::speaker_api::{Speaker, Update};
 use crate::websocket::{self, Event as WsEvent};
 
 const BLOCK_FRAMES: usize = 1024;
@@ -41,6 +43,13 @@ pub struct Options {
     pub identity_path: PathBuf,
     /// Libre source number to claim.
     pub source: u32,
+    /// Host of the speaker's control API (port 50007), `127.0.0.1` on the
+    /// LS9. With it the player reads the speaker's name and volume and
+    /// offers Music Assistant volume and mute.
+    pub speaker_host: Option<String>,
+    /// Use the speaker's own name (from its control API) instead of
+    /// `config.name` when it can be read.
+    pub name_from_speaker: bool,
 }
 
 impl Default for Options {
@@ -51,6 +60,8 @@ impl Default for Options {
             path: "/sendspin".into(),
             identity_path: PathBuf::from("/tmp/ls9-sendspin/identity"),
             source: DEFAULT_SOURCE,
+            speaker_host: None,
+            name_from_speaker: false,
         }
     }
 }
@@ -61,13 +72,59 @@ enum ToAudio {
 }
 
 enum FromAudio {
-    Volume(u8),
+    VolumeState(u8, bool),
     Leave,
+}
+
+/// Messages for the control thread, which owns the speaker's volume.
+enum ControlMsg {
+    Speaker(Update),
+    /// Volume from the focus service's callback.
+    Observed(u8),
+    Command(Command),
+    Shutdown,
+}
+
+/// MAC address of the first interface that is up and has a hardware
+/// (globally administered, unicast) address. Entries are
+/// `(name, operstate, address)` as in `/sys/class/net`.
+pub fn pick_mac(entries: &[(String, String, String)]) -> Option<String> {
+    let mut sorted: Vec<&(String, String, String)> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted.into_iter().find_map(|(name, state, mac)| {
+        let mac = mac.trim().to_lowercase();
+        let first = u8::from_str_radix(mac.get(..2)?, 16).ok()?;
+        let valid = mac.len() == 17
+            && first & 0b11 == 0
+            && mac != "00:00:00:00:00:00"
+            && mac
+                .split(':')
+                .all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
+        (name != "lo" && state.trim() == "up" && valid).then_some(mac)
+    })
+}
+
+/// The MAC address of the active interface, from `/sys/class/net`.
+pub fn detect_mac() -> Option<String> {
+    let entries: Vec<(String, String, String)> = std::fs::read_dir("/sys/class/net")
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| {
+            let path = e.path();
+            let read = |f: &str| std::fs::read_to_string(path.join(f)).unwrap_or_default();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                read("operstate"),
+                read("address"),
+            )
+        })
+        .collect();
+    pick_mac(&entries)
 }
 
 /// Run until `should_stop` turns true.
 pub fn run<F, O, C, M>(
-    options: Options,
+    mut options: Options,
     connect_focus: C,
     make_output: M,
     should_stop: fn() -> bool,
@@ -91,6 +148,50 @@ where
         }
     ));
     let address = mdns::local_ipv4().map_err(|e| format!("network: {e}"))?;
+    if options.config.mac_address.is_none() {
+        options.config.mac_address = detect_mac();
+    }
+
+    // The speaker's control API: name, volume, and volume commands.
+    let (control_tx, control_rx) = mpsc::channel::<ControlMsg>();
+    let mut volume = VolumeControl::default();
+    let speaker = options.speaker_host.clone().map(|host| {
+        let tx = control_tx.clone();
+        Speaker::start(&host, move |u| drop(tx.send(ControlMsg::Speaker(u))), log)
+    });
+    if speaker.is_some() {
+        // Wait briefly for the first status: it names the speaker and
+        // carries its volume.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut named = false;
+        while !named || volume.state().is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match control_rx.recv_timeout(left) {
+                Ok(ControlMsg::Speaker(Update::Name(name))) => {
+                    if options.name_from_speaker && name.len() <= 63 {
+                        options.config.name = name;
+                    }
+                    named = true;
+                }
+                Ok(ControlMsg::Speaker(Update::Volume(v))) => {
+                    volume.observed(v);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        options.config.controls = true;
+        log(&format!(
+            "sendspin: speaker \"{}\", volume {:?}, MAC {}",
+            options.config.name,
+            volume.state(),
+            if options.config.mac_address.is_some() {
+                "found"
+            } else {
+                "unknown"
+            }
+        ));
+    }
     let listener = TcpListener::bind(("0.0.0.0", options.port))
         .map_err(|e| format!("port {}: {e}", options.port))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -121,10 +222,13 @@ where
     let from_audio = Arc::new(Mutex::new(from_audio));
     let audio_filter = Arc::clone(&filter);
     let source = options.source;
+    let audio_notes = audio_tx.clone();
+    let audio_control = control_tx.clone();
     let audio = thread::spawn(move || {
         audio_thread(
             audio_rx,
-            audio_tx,
+            audio_notes,
+            audio_control,
             audio_filter,
             connect_focus,
             make_output,
@@ -132,6 +236,11 @@ where
             log,
         )
     });
+    let volume_state = Arc::new(Mutex::new(volume.state()));
+    let control = {
+        let (state, notes) = (Arc::clone(&volume_state), audio_tx);
+        thread::spawn(move || control_thread(control_rx, speaker, volume, state, notes, log))
+    };
 
     let shared = Arc::new(Shared {
         options,
@@ -139,6 +248,8 @@ where
         filter,
         to_audio: Mutex::new(to_audio.clone()),
         from_audio,
+        to_control: Mutex::new(control_tx.clone()),
+        volume_state,
         should_stop,
         log,
         admitted: Mutex::new(None),
@@ -175,6 +286,8 @@ where
     }
     let _ = to_audio.send(ToAudio::Shutdown);
     let _ = audio.join();
+    let _ = control_tx.send(ControlMsg::Shutdown);
+    let _ = control.join();
     responder.stop();
     Ok(())
 }
@@ -185,6 +298,9 @@ struct Shared {
     filter: Arc<Mutex<TimeFilter>>,
     to_audio: Mutex<Sender<ToAudio>>,
     from_audio: Arc<Mutex<Receiver<FromAudio>>>,
+    to_control: Mutex<Sender<ControlMsg>>,
+    /// Latest `(volume, muted)`, for sessions that start later.
+    volume_state: Arc<Mutex<Option<(u8, bool)>>>,
     should_stop: fn() -> bool,
     log: fn(&str),
     /// Stop flag of the connection whose session is in use.
@@ -213,6 +329,10 @@ fn flush(session: &mut Session, writer: &Mutex<TcpStream>, shared: &Shared) -> i
     let to_audio = shared.to_audio.lock().expect("to_audio");
     for event in session.take_audio() {
         let _ = to_audio.send(ToAudio::Event(event));
+    }
+    let to_control = shared.to_control.lock().expect("to_control");
+    for command in session.take_commands() {
+        let _ = to_control.send(ControlMsg::Command(command));
     }
     Ok(open)
 }
@@ -248,6 +368,10 @@ fn connection(
     )));
     {
         let mut s = session.lock().expect("session");
+        // Start with the current volume, so the first state carries it.
+        if let Some((v, m)) = *shared.volume_state.lock().expect("volume state") {
+            let _ = s.set_volume_state(v, m);
+        }
         s.start();
         flush(&mut s, &writer, shared).map_err(|e| e.to_string())?;
     }
@@ -277,7 +401,7 @@ fn connection(
                 }
                 for note in shared.from_audio.lock().expect("from_audio").try_iter() {
                     let _ = match note {
-                        FromAudio::Volume(v) => s.set_volume(v),
+                        FromAudio::VolumeState(v, m) => s.set_volume_state(v, m),
                         FromAudio::Leave => s.leave(),
                     };
                 }
@@ -337,9 +461,11 @@ fn connection(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audio_thread<F, O, C, M>(
     rx: Receiver<ToAudio>,
     tx: Sender<FromAudio>,
+    control: Sender<ControlMsg>,
     filter: Arc<Mutex<TimeFilter>>,
     connect_focus: C,
     make_output: M,
@@ -435,7 +561,7 @@ fn audio_thread<F, O, C, M>(
         for event in p.focus_mut().take_events() {
             match &event {
                 Event::Volume(v) => {
-                    let _ = tx.send(FromAudio::Volume(*v));
+                    let _ = control.send(ControlMsg::Observed(*v));
                 }
                 Event::FocusLost => {
                     log("audio: another renderer took the output; leaving the group");
@@ -499,5 +625,86 @@ where
             log(&format!("audio: cannot start output: {e}"));
             None
         }
+    }
+}
+
+/// Owns the speaker connection and the volume/mute state: applies
+/// Music Assistant's commands and reports every change to the sessions.
+fn control_thread(
+    rx: Receiver<ControlMsg>,
+    mut speaker: Option<Speaker>,
+    mut volume: VolumeControl,
+    latest: Arc<Mutex<Option<(u8, bool)>>>,
+    notes: Sender<FromAudio>,
+    log: fn(&str),
+) {
+    let publish = |volume: &VolumeControl| {
+        let state = volume.state();
+        *latest.lock().expect("volume state") = state;
+        if let Some((v, m)) = state {
+            let _ = notes.send(FromAudio::VolumeState(v, m));
+        }
+    };
+    let apply = |speaker: &Option<Speaker>, value: Option<u8>| {
+        if let (Some(speaker), Some(value)) = (speaker, value)
+            && let Err(e) = speaker.set_volume(value)
+        {
+            log(&format!("speaker: cannot set volume: {e}"));
+        }
+    };
+    while let Ok(message) = rx.recv() {
+        match message {
+            ControlMsg::Speaker(Update::Volume(v)) | ControlMsg::Observed(v) => {
+                if volume.observed(v) {
+                    log(&format!("control: speaker volume now {:?}", volume.state()));
+                    publish(&volume);
+                }
+            }
+            ControlMsg::Speaker(Update::Name(_)) => {}
+            ControlMsg::Command(Command::Volume(v)) => {
+                let set = volume.command_volume(v);
+                log(&format!(
+                    "control: volume {v} from the server, speaker gets {set:?}"
+                ));
+                apply(&speaker, set);
+                publish(&volume);
+            }
+            ControlMsg::Command(Command::Mute(m)) => {
+                let set = volume.command_mute(m);
+                log(&format!(
+                    "control: mute {m} from the server, speaker gets {set:?}"
+                ));
+                apply(&speaker, set);
+                publish(&volume);
+            }
+            ControlMsg::Shutdown => break,
+        }
+    }
+    if let Some(mut speaker) = speaker.take() {
+        speaker.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, state: &str, mac: &str) -> (String, String, String) {
+        (name.into(), format!("{state}\n"), format!("{mac}\n"))
+    }
+
+    #[test]
+    fn picks_the_hardware_mac_of_an_interface_that_is_up() {
+        let entries = [
+            entry("lo", "unknown", "00:00:00:00:00:00"),
+            entry("eth0", "down", "00:11:22:33:44:55"),
+            entry("p2p0", "down", "02:11:22:33:44:66"),
+            entry("wlan0", "up", "00:AA:BB:CC:DD:EE"),
+        ];
+        assert_eq!(pick_mac(&entries), Some("00:aa:bb:cc:dd:ee".into()));
+        // Locally administered and multicast addresses don't identify a device.
+        assert_eq!(pick_mac(&[entry("wlan0", "up", "02:aa:bb:cc:dd:ee")]), None);
+        assert_eq!(pick_mac(&[entry("wlan0", "up", "01:aa:bb:cc:dd:ee")]), None);
+        assert_eq!(pick_mac(&[entry("wlan0", "up", "nonsense")]), None);
     }
 }
