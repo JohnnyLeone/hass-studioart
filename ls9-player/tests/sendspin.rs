@@ -173,6 +173,8 @@ impl Server {
                 t1 + 1_000_210
             );
             self.send(&reply, now);
+            // The next request goes out on the following tick.
+            self.session.tick(now + 20_000).unwrap();
             sent = self.receive();
             all.extend(sent.iter().cloned());
         }
@@ -377,9 +379,12 @@ fn protocol_errors_close_the_connection() {
     assert!(s.send_raw(0, bad_start.as_bytes(), 0).is_err());
     assert_eq!(kind(s.receive().last().unwrap()), "<close>");
 
-    // An audio chunk shorter than 13 bytes.
+    // An audio chunk shorter than 13 bytes: discarded outside a stream (as
+    // binary data of an inactive role), a protocol error inside one.
     let (mut s, _) = Server::connect();
     s.activate_and_sync();
+    assert!(s.send_raw(4, &[0; 5], 0).is_ok());
+    s.send(START_16, 0);
     assert!(s.send_raw(4, &[0; 5], 0).is_err());
 
     // A bad group id.
@@ -737,4 +742,154 @@ fn speaker_controls_go_to_the_server_through_the_controller_role() {
     s.receive();
     assert!(!s.session.controller_command("play").unwrap());
     assert!(sent_commands(&s.receive()).is_empty());
+}
+
+#[test]
+fn the_resend_after_a_timed_clear_gives_no_delay_samples() {
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    s.send(START_16, 1_400_000);
+    // Steady: a 3 ms sample.
+    s.send_raw(4, &chunk_ahead(13_000_000, 500_000, &[0u8; 8]), 11_503_000)
+        .unwrap();
+    assert_eq!(s.session.stats.delay.len(), 1);
+    // An announcement: clear from a time on, then the resent audio queues
+    // behind itself for over a second.
+    s.send(
+        r#"{"type":"stream/clear","payload":{"server_transmitted":5,"from_timestamp":14000000}}"#,
+        11_600_000,
+    );
+    s.send_raw(
+        4,
+        &chunk_ahead(14_000_000, 2_000_000, &[0u8; 8]),
+        12_900_000,
+    )
+    .unwrap();
+    assert_eq!(s.session.stats.delay.len(), 1, "burst not sampled");
+    // Ten seconds later samples count again.
+    s.send_raw(4, &chunk_ahead(23_200_000, 500_000, &[0u8; 8]), 21_703_000)
+        .unwrap();
+    assert_eq!(s.session.stats.delay.len(), 2);
+}
+
+#[test]
+fn every_activation_is_handed_to_the_caller_for_admission() {
+    let (mut s, _) = Server::connect();
+    assert_eq!(s.session.take_activation(), None);
+    s.activate_and_sync();
+    assert_eq!(
+        s.session.take_activation(),
+        Some(vec!["playback".to_string()])
+    );
+    assert_eq!(s.session.take_activation(), None);
+    s.send(
+        r#"{"type":"server/activate","payload":{"activities":[]}}"#,
+        2_000_000,
+    );
+    assert_eq!(s.session.take_activation(), Some(vec![]));
+    assert_eq!(s.session.server_id().len(), 43);
+    // A rejected connection says why and closes.
+    s.receive();
+    s.session.reject();
+    let sent = s.receive();
+    let goodbye = sent.iter().find(|v| kind(v) == "client/goodbye").unwrap();
+    assert_eq!(
+        goodbye
+            .get("payload")
+            .unwrap()
+            .get("reason")
+            .and_then(Value::as_str),
+        Some("concurrent_attempt")
+    );
+    assert_eq!(kind(sent.last().unwrap()), "<close>");
+}
+
+#[test]
+fn a_player_role_activated_later_gets_its_state_at_once() {
+    let (mut s, _) = Server::connect();
+    // First activation without roles (playback not approved yet).
+    s.send(
+        r#"{"type":"server/activate","payload":{"activities":[],"active_roles":[]}}"#,
+        1_000,
+    );
+    // Clock sync runs anyway.
+    let mut sent = s.receive();
+    for _ in 0..8 {
+        let t1 = sent[0]
+            .get("payload")
+            .unwrap()
+            .get("client_transmitted")
+            .and_then(Value::as_i64)
+            .unwrap();
+        let reply = format!(
+            r#"{{"type":"server/time","payload":{{"client_transmitted":{t1},"server_received":{},"server_transmitted":{}}}}}"#,
+            t1 + 1_000_200,
+            t1 + 1_000_210
+        );
+        s.send(&reply, t1 + 400);
+        s.session.tick(t1 + 20_000).unwrap();
+        sent = s.receive();
+    }
+    assert!(sent.iter().all(|v| kind(v) != "client/state"));
+    // Approved: the player role arrives in the middle of a burst gap.
+    s.send(
+        r#"{"type":"server/activate","payload":{"activities":["playback"],"active_roles":["player@v1"]}}"#,
+        300_000,
+    );
+    assert!(
+        s.receive().iter().any(|v| kind(v) == "client/state"),
+        "state at once, not after the next burst"
+    );
+}
+
+#[test]
+fn stream_end_raises_the_lead_time_before_the_next_start() {
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    s.send(START_16, 1_400_000);
+    s.session.set_running(true).unwrap();
+    s.receive();
+    s.send(
+        r#"{"type":"stream/end","payload":{"roles":["player"]}}"#,
+        2_000_000,
+    );
+    let state = player_state(&s.receive());
+    assert_eq!(
+        state.get("required_lead_time_ms").and_then(Value::as_i64),
+        Some(1500)
+    );
+}
+
+#[test]
+fn time_requests_are_stamped_when_sent_not_when_the_reply_arrived() {
+    let (mut s, _) = Server::connect();
+    s.send(
+        r#"{"type":"server/activate","payload":{"activities":["playback"],"active_roles":["player@v1"]}}"#,
+        1_000,
+    );
+    let sent = s.receive();
+    let t1 = sent[0]
+        .get("payload")
+        .unwrap()
+        .get("client_transmitted")
+        .and_then(Value::as_i64)
+        .unwrap();
+    let reply = format!(
+        r#"{{"type":"server/time","payload":{{"client_transmitted":{t1},"server_received":{},"server_transmitted":{}}}}}"#,
+        t1 + 1_000_200,
+        t1 + 1_000_210
+    );
+    s.send(&reply, t1 + 400);
+    assert!(s.receive().is_empty(), "nothing sent from the reply itself");
+    s.session.tick(t1 + 5_000).unwrap();
+    let next = s.receive();
+    assert_eq!(kind(&next[0]), "client/time");
+    assert_eq!(
+        next[0]
+            .get("payload")
+            .unwrap()
+            .get("client_transmitted")
+            .and_then(Value::as_i64),
+        Some(t1 + 5_000)
+    );
 }

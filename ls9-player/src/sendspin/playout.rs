@@ -27,6 +27,11 @@ const DEAD_BAND_US: f64 = 100.0;
 const SMOOTHING: f64 = 0.1;
 /// Errors beyond this snap instead of soft-correcting.
 const SNAP_US: f64 = 20_000.0;
+/// Errors beyond this are corrected with [`FAST_FRAMES`] per block.
+const FAST_US: f64 = 2_000.0;
+/// 5 frames per 1024-frame block: 0.49 %, inside the spec's 0.5 % cap. A
+/// 15 ms error then settles in about 3 s instead of 15.
+const FAST_FRAMES: usize = 5;
 
 struct Chunk {
     /// Server time of the first frame.
@@ -112,7 +117,15 @@ impl Playout {
     /// A full clear snaps the next block, as a seek needs.
     pub fn clear(&mut self, from: Option<i64>) {
         match from {
-            Some(t) => self.queue.retain(|c| c.timestamp < t),
+            Some(t) => {
+                self.queue.retain(|c| c.timestamp < t);
+                // A chunk that runs past the cut keeps only its frames
+                // before it, so the resent audio is what plays from there.
+                if let Some(last) = self.queue.back_mut() {
+                    let keep = ((t - last.timestamp) as f64 / US_PER_FRAME).ceil() as usize;
+                    last.frames.truncate(keep.max(1));
+                }
+            }
             None => {
                 self.queue.clear();
                 self.cursor = None;
@@ -169,22 +182,36 @@ impl Playout {
             Some(s) => s + SMOOTHING * (error - s),
             None => error,
         };
-        // Cursor ahead of what plays: repeat a frame to wait. Behind: drop.
-        // Each correction moves the error by one frame.
-        let mut repeat = smoothed > DEAD_BAND_US;
-        if repeat {
-            smoothed -= US_PER_FRAME;
+        // Cursor ahead of what plays: repeat frames to wait. Behind: drop.
+        // Each corrected frame moves the error by one frame; large errors
+        // get several per block, spread over it.
+        let count = if smoothed.abs() > FAST_US {
+            FAST_FRAMES
+        } else {
+            1
+        };
+        let mut repeats = 0;
+        let mut drops = 0;
+        if smoothed > DEAD_BAND_US {
+            repeats = count;
+            smoothed -= count as f64 * US_PER_FRAME;
         } else if smoothed < -DEAD_BAND_US {
-            cursor += US_PER_FRAME;
-            smoothed += US_PER_FRAME;
-            self.stats.dropped_frames += 1;
+            drops = count;
+            smoothed += count as f64 * US_PER_FRAME;
+            self.stats.dropped_frames += count as u64;
         }
         self.smoothed = Some(smoothed);
+        let spacing = frames / count.max(1);
         let mut written = 0;
         // A chunk covers the cursor when the nearest frame index is inside
         // it: timestamps are whole µs, frame boundaries fall on fractions.
         let half = US_PER_FRAME / 2.0;
         while written < frames {
+            let at_correction = spacing > 0 && written % spacing == 0;
+            if drops > 0 && at_correction {
+                cursor += US_PER_FRAME;
+                drops -= 1;
+            }
             while self.queue.front().is_some_and(|c| c.end() - half <= cursor) {
                 self.queue.pop_front();
             }
@@ -210,8 +237,8 @@ impl Playout {
             out.extend_from_slice(&frame[0].to_le_bytes());
             out.extend_from_slice(&frame[1].to_le_bytes());
             written += 1;
-            if repeat {
-                repeat = false;
+            if repeats > 0 && at_correction {
+                repeats -= 1;
                 self.stats.repeated_frames += 1;
             } else {
                 cursor += US_PER_FRAME;
@@ -350,6 +377,47 @@ mod tests {
         }
         assert!(p.stats.repeated_frames >= 1, "{:?}", p.stats);
         assert_eq!(p.stats.dropped_frames, 0);
+    }
+
+    #[test]
+    fn a_15_ms_error_settles_in_seconds_at_five_frames_per_block() {
+        let mut p = Playout::default();
+        for i in 0..10 {
+            p.push(us(i as f64 * 30_000.0), S16, &ramp(0, 30_000));
+        }
+        let mut out = Vec::new();
+        p.render(1024, 0, &mut out);
+        // The output delay grew by 15 ms (720 frames): the timeline now
+        // plays 720 frames further along than the cursor.
+        let mut at = 1024.0;
+        let mut blocks = 0;
+        let mut last = p.stats.dropped_frames;
+        while p.stats.dropped_frames < 700 {
+            p.render(1024, us(at + 720.0), &mut out);
+            at += 1024.0;
+            blocks += 1;
+            assert!(p.stats.dropped_frames - last <= 5, "at most 5 per block");
+            last = p.stats.dropped_frames;
+            assert!(blocks < 260, "{:?}", p.stats);
+        }
+        // About 200 blocks of 21 ms (4.3 s) once the average has caught up,
+        // instead of 720 blocks (15 s) at one frame per block.
+        assert!(blocks < 230, "{blocks} blocks");
+        assert_eq!((p.stats.snaps, p.stats.underruns), (0, 0));
+    }
+
+    #[test]
+    fn a_timed_clear_trims_a_chunk_that_runs_past_the_cut() {
+        let mut p = Playout::default();
+        p.push(0, S16, &ramp(1, 20));
+        // The cut falls 10 frames into the chunk; the resent audio follows.
+        p.clear(Some(us(10.0)));
+        p.push(us(10.0), S16, &ramp(101, 10));
+        let mut out = Vec::new();
+        p.render(20, 0, &mut out);
+        let mut expected: Vec<i32> = (1..=10).collect();
+        expected.extend(101..=110);
+        assert_eq!(lefts(&out), expected);
     }
 
     #[test]

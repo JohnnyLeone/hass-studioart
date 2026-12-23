@@ -231,6 +231,34 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   requests in the Wi-Fi voice queue. A failed send ends the connection at
   once. Reads go through a 64 KiB buffer instead of one syscall per
   WebSocket header field
+- **Several servers** (spec: Multiple servers): a new connection stays
+  provisional until its first `server/activate`, and only the admitted
+  connection reaches the speaker. Each activation is ranked (`playback`
+  over `pairing` over none; between two empty sets the persisted
+  last-playback server wins). Only a connection that loses gets a goodbye:
+  `another_server` for a displaced one, `concurrent_attempt` for a
+  rejected one. A newer connection of the same server takes over without
+  a goodbye, because Music Assistant (aiosendspin) never redials a client
+  that said `another_server`. A connection without an activation is
+  dropped after 30 s, and at most 4 sockets are open. Before this, any
+  WebSocket upgrade, even a port probe, displaced the live session with
+  `another_server` and left Music Assistant unable to reconnect
+- **Clock per connection**: every connection syncs its own time filter,
+  and the audio thread switches to it on admission, so a new server (or
+  Music Assistant after a restart) never starts on a stale offset. Time
+  requests are stamped right before they are sent, not with the previous
+  reply's arrival time
+- **Faster correction**: errors above 2 ms are corrected with 5 frames
+  per 1024-frame block (0.49 %, inside the spec's 0.5 % cap) instead of
+  one; a 15 ms change settles in about 4 s instead of 15. A timed
+  `stream/clear` trims a chunk that runs past the cut
+- **Edge cases**: a stream whose output cannot be claimed makes the player
+  leave the group instead of buffering unheard; `stream/end` raises the
+  reported lead time in the same message flush, so a following start
+  (a TTS clip) gets the full lead; a player role activated after the clock
+  is synchronized gets its state at once; an in-place `stream/start` no
+  longer resumes a local pause; audio of an inactive stream is discarded
+  before it is validated
 - **Logs**: every 10 s while streaming, a `net:` line with chunks/s,
   kbit/s, arrival delay (p50, p99, max), the smallest lead a chunk
   arrived with, the time-sync round trip and the clock error; an
@@ -244,9 +272,30 @@ player offers turn on/off with an assumed state (V44 never reports its
 power state, [details](../docs/HARDWARE.md#power-actions-on-v44)); Music
 Assistant can use it as the speaker's power control.
 
-Not yet: pairing and re-handshake, other roles, measuring the speaker's
-own delay after the ALSA output (DSP and the Kleernet partner; matters when
-grouping with other Sendspin speakers), and start at boot.
+Not yet, from a spec and Music Assistant audit (2026-12-23):
+
+- **Pairing** (the pairing PSK method is a client MUST) and re-handshake
+- **Volume curve**: Music Assistant ducks the music under an announcement
+  assuming amplitude = (volume / 100)^1.5; the volume goes to the speaker's
+  own 0–100 scale unchanged, whose curve is not measured yet
+- **The speaker's own delay** after the ALSA output (DSP and the Kleernet
+  partner), for sync with other Sendspin speakers
+- **Address changes**: the mDNS record keeps the address from startup
+- **Resume after a takeover**: when another source on the speaker takes
+  the output (AirPlay, or the Home Assistant integration playing a URL),
+  the player leaves its group and the queue stops. The speaker reports
+  its current source on LUCI port 7777, which would let the player pause
+  the queue instead and resume it once the speaker is free again
+- Start at boot
+
+### Announcements (TTS)
+
+Music Assistant mixes an announcement into the running Sendspin stream:
+it lowers the music, sends the clip on top with a timed `stream/clear`, and
+brings the music back without stopping. Send TTS to the Music Assistant
+player of the speaker. The Home Assistant integration's own media player
+plays a URL on the speaker itself (Libre source 17), which takes the
+output away from the Sendspin player like AirPlay does.
 
 ### Music Assistant shows two players
 

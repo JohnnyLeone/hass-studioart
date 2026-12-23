@@ -47,6 +47,12 @@ const HOLD_PAUSED: Duration = Duration::from_secs(600);
 const WAIT_FOR_STREAM: Duration = Duration::from_secs(15);
 /// File next to the identity that keeps `output_delay_ms`.
 const OUTPUT_DELAY_FILE: &str = "output_delay_ms";
+/// File next to the identity that keeps the last-playback server.
+const LAST_PLAYBACK_FILE: &str = "last_playback_server";
+/// A connection that has not sent `server/activate` by then is dropped.
+const PROVISIONAL_TIMEOUT_US: i64 = 30_000_000;
+/// Open sockets at most (admitted plus provisional plus probes).
+const MAX_CONNECTIONS: usize = 4;
 
 /// Microseconds on the local monotonic clock since the first call.
 pub fn now_us() -> i64 {
@@ -87,6 +93,8 @@ impl Default for Options {
 
 enum ToAudio {
     Event(Audio),
+    /// The clock of a newly admitted connection's server.
+    UseFilter(Arc<Mutex<TimeFilter>>),
     /// Delay after the speaker's output changed, ms.
     OutputDelay(u16),
     Shutdown,
@@ -178,6 +186,136 @@ pub fn detect_mac() -> Option<String> {
     pick_mac(&entries)
 }
 
+/// Rank of a connection by the highest activity it declares.
+pub fn activity_rank(activities: &[String]) -> u8 {
+    if activities.iter().any(|a| a == "playback") {
+        2
+    } else if activities.iter().any(|a| a == "pairing") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether an activation on a provisional connection wins against the
+/// admitted connection (spec: Multiple servers). Higher or equal rank wins;
+/// between two empty activity sets only the last-playback server wins.
+pub fn activation_wins(
+    new_rank: u8,
+    new_server: &str,
+    old_rank: u8,
+    old_server: &str,
+    last_playback: Option<&str>,
+) -> bool {
+    if new_rank != old_rank {
+        return new_rank > old_rank;
+    }
+    if new_rank == 0 {
+        return last_playback == Some(new_server) && last_playback != Some(old_server);
+    }
+    true
+}
+
+/// One accepted connection.
+#[derive(Default)]
+struct Conn {
+    /// Asked to end: displaced by another connection, or shutdown.
+    stop: AtomicBool,
+    /// End without a goodbye: a newer connection of the same server took
+    /// over, and a goodbye would tell that server to stay away.
+    quiet: AtomicBool,
+    /// Admitted (won its first activation); only then does it reach the
+    /// audio thread and the speaker.
+    admitted: AtomicBool,
+}
+
+struct Admitted {
+    conn: Arc<Conn>,
+    server_id: String,
+    rank: u8,
+}
+
+enum Verdict {
+    Admitted,
+    Updated,
+    Rejected,
+}
+
+/// Arbitrate an activation of `conn` (spec: Multiple servers).
+fn arbitrate(
+    shared: &Shared,
+    conn: &Arc<Conn>,
+    server_id: &str,
+    activities: &[String],
+    filter: &Arc<Mutex<TimeFilter>>,
+) -> Verdict {
+    let rank = activity_rank(activities);
+    let mut admitted = shared.admitted.lock().expect("admitted");
+    let verdict = match admitted.as_mut() {
+        Some(current) if Arc::ptr_eq(&current.conn, conn) => {
+            current.rank = rank;
+            Verdict::Updated
+        }
+        Some(current) if !current.conn.stop.load(Ordering::SeqCst) => {
+            let same_server = current.server_id == server_id;
+            let last = shared.last_playback.lock().expect("last playback").clone();
+            if same_server
+                || activation_wins(
+                    rank,
+                    server_id,
+                    current.rank,
+                    &current.server_id,
+                    last.as_deref(),
+                )
+            {
+                (shared.log)(if same_server {
+                    "sendspin: a newer connection of the same server takes over"
+                } else {
+                    "sendspin: another server takes over"
+                });
+                current.conn.quiet.store(same_server, Ordering::SeqCst);
+                current.conn.stop.store(true, Ordering::SeqCst);
+                // The old stream cannot go on without its server and clock.
+                let _ = shared
+                    .to_audio
+                    .lock()
+                    .expect("to_audio")
+                    .send(ToAudio::Event(Audio::End));
+                Verdict::Admitted
+            } else {
+                Verdict::Rejected
+            }
+        }
+        _ => Verdict::Admitted,
+    };
+    if matches!(verdict, Verdict::Admitted) {
+        conn.admitted.store(true, Ordering::SeqCst);
+        *admitted = Some(Admitted {
+            conn: Arc::clone(conn),
+            server_id: server_id.to_string(),
+            rank,
+        });
+        let _ = shared
+            .to_audio
+            .lock()
+            .expect("to_audio")
+            .send(ToAudio::UseFilter(Arc::clone(filter)));
+    }
+    drop(admitted);
+    if rank == 2 && !matches!(verdict, Verdict::Rejected) {
+        let mut last = shared.last_playback.lock().expect("last playback");
+        if last.as_deref() != Some(server_id) {
+            *last = Some(server_id.to_string());
+            if let Err(e) = std::fs::write(&shared.last_playback_path, format!("{server_id}\n")) {
+                (shared.log)(&format!(
+                    "sendspin: cannot store the last-playback server: {e}"
+                ));
+            }
+        }
+    }
+    verdict
+}
+
 /// Read the persisted output delay, if any.
 pub fn load_output_delay(path: &Path) -> Option<u16> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -254,6 +392,11 @@ where
         || PathBuf::from(OUTPUT_DELAY_FILE),
         |d| d.join(OUTPUT_DELAY_FILE),
     );
+    let last_playback_path = delay_path.with_file_name(LAST_PLAYBACK_FILE);
+    let last_playback = std::fs::read_to_string(&last_playback_path)
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| t.len() == 43);
     if let Some(ms) = load_output_delay(&delay_path) {
         options.config.output_delay_ms = ms;
     }
@@ -330,6 +473,7 @@ where
     };
     let mut responder = mdns::Responder::start(service, log).map_err(|e| format!("mdns: {e}"))?;
 
+    // Replaced by the clock of each admitted connection.
     let filter = Arc::new(Mutex::new(TimeFilter::default()));
     let (to_audio, audio_rx) = mpsc::channel();
     let (audio_tx, from_audio) = mpsc::channel();
@@ -359,11 +503,12 @@ where
     };
 
     let shared = Arc::new(Shared {
+        last_playback: Mutex::new(last_playback),
+        last_playback_path,
         output_delay: AtomicU16::new(initial_delay),
         delay_path,
         options,
         identity,
-        filter,
         to_audio: Mutex::new(to_audio.clone()),
         from_audio,
         to_control: Mutex::new(control_tx.clone()),
@@ -375,20 +520,26 @@ where
     // Every accepted socket gets a thread. One that completes the
     // WebSocket upgrade replaces the admitted connection; anything else
     // (probes, plain HTTP) ends on its own without disturbing it.
-    let mut threads: Vec<(Arc<AtomicBool>, JoinHandle<()>)> = Vec::new();
+    let mut threads: Vec<(Arc<Conn>, JoinHandle<()>)> = Vec::new();
     while !should_stop() {
         match listener.accept() {
             Ok((stream, peer)) => {
+                threads.retain(|(_, t)| !t.is_finished());
+                if threads.len() >= MAX_CONNECTIONS {
+                    log("sendspin: too many connections; refusing one");
+                    drop(stream);
+                    continue;
+                }
                 log(&format!("sendspin: connection from {}", peer.ip()));
-                let stop = Arc::new(AtomicBool::new(false));
-                let flag = Arc::clone(&stop);
+                let conn = Arc::new(Conn::default());
+                let ours = Arc::clone(&conn);
                 let shared = Arc::clone(&shared);
                 let thread = thread::spawn(move || {
-                    if let Err(e) = connection(stream, &shared, &flag) {
+                    if let Err(e) = connection(stream, &shared, &ours) {
                         (shared.log)(&format!("sendspin: connection ended: {e}"));
                     }
                 });
-                threads.push((stop, thread));
+                threads.push((conn, thread));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(100))
@@ -398,8 +549,8 @@ where
         threads.retain(|(_, t)| !t.is_finished());
     }
     log("sendspin: stopping");
-    for (stop, thread) in threads {
-        stop.store(true, Ordering::SeqCst);
+    for (conn, thread) in threads {
+        conn.stop.store(true, Ordering::SeqCst);
         let _ = thread.join();
     }
     let _ = to_audio.send(ToAudio::Shutdown);
@@ -413,7 +564,6 @@ where
 struct Shared {
     options: Options,
     identity: Identity,
-    filter: Arc<Mutex<TimeFilter>>,
     to_audio: Mutex<Sender<ToAudio>>,
     from_audio: Arc<Mutex<Receiver<FromAudio>>>,
     to_control: Mutex<Sender<ControlMsg>>,
@@ -421,8 +571,11 @@ struct Shared {
     volume_state: Arc<Mutex<Option<(u8, bool)>>>,
     should_stop: fn() -> bool,
     log: fn(&str),
-    /// Stop flag of the connection whose session is in use.
-    admitted: Mutex<Option<Arc<AtomicBool>>>,
+    /// The admitted connection, its server and rank.
+    admitted: Mutex<Option<Admitted>>,
+    /// Server that last held an admitted connection with playback.
+    last_playback: Mutex<Option<String>>,
+    last_playback_path: PathBuf,
     /// Current output delay, for sessions that start later.
     output_delay: AtomicU16,
     delay_path: PathBuf,
@@ -430,7 +583,12 @@ struct Shared {
 
 /// Send what the session produced: frames to the socket, audio events to
 /// the audio thread. Returns false once the session closed.
-fn flush(session: &mut Session, writer: &Mutex<TcpStream>, shared: &Shared) -> io::Result<bool> {
+fn flush(
+    session: &mut Session,
+    writer: &Mutex<TcpStream>,
+    shared: &Shared,
+    conn: &Conn,
+) -> io::Result<bool> {
     let mut open = true;
     {
         let mut w = writer.lock().expect("writer");
@@ -446,6 +604,13 @@ fn flush(session: &mut Session, writer: &Mutex<TcpStream>, shared: &Shared) -> i
                 }
             }
         }
+    }
+    if !conn.admitted.load(Ordering::SeqCst) || conn.stop.load(Ordering::SeqCst) {
+        // Not (or no longer) the admitted connection: nothing of it may
+        // reach the speaker.
+        session.take_audio();
+        session.take_commands();
+        return Ok(open);
     }
     let to_audio = shared.to_audio.lock().expect("to_audio");
     for event in session.take_audio() {
@@ -469,25 +634,14 @@ fn flush(session: &mut Session, writer: &Mutex<TcpStream>, shared: &Shared) -> i
     Ok(open)
 }
 
-fn connection(
-    mut stream: TcpStream,
-    shared: &Arc<Shared>,
-    stop: &Arc<AtomicBool>,
-) -> Result<(), String> {
+fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> Result<(), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| e.to_string())?;
     websocket::accept(&mut stream, &shared.options.path).map_err(|e| format!("upgrade: {e}"))?;
-    if let Some(previous) = shared
-        .admitted
-        .lock()
-        .expect("admitted")
-        .replace(Arc::clone(stop))
-    {
-        (shared.log)("sendspin: a new session replaces the previous one");
-        previous.store(true, Ordering::SeqCst);
-    }
+    // Provisional until its first server/activate wins admission: the
+    // admitted connection plays on undisturbed meanwhile.
     if let Err(e) = tune_socket(&stream) {
         (shared.log)(&format!("sendspin: socket options: {e}"));
     }
@@ -496,10 +650,13 @@ fn connection(
     let writer = Arc::new(Mutex::new(stream.try_clone().map_err(|e| e.to_string())?));
     let mut config = shared.options.config.clone();
     config.output_delay_ms = shared.output_delay.load(Ordering::SeqCst);
+    // Each connection syncs its own clock; the audio thread follows it once
+    // the connection is admitted.
+    let filter = Arc::new(Mutex::new(TimeFilter::default()));
     let session = Arc::new(Mutex::new(Session::new(
         config,
         shared.identity.clone(),
-        Arc::clone(&shared.filter),
+        Arc::clone(&filter),
         shared.log,
     )));
     {
@@ -509,33 +666,55 @@ fn connection(
             let _ = s.set_volume_state(v, m);
         }
         s.start();
-        flush(&mut s, &writer, shared).map_err(|e| e.to_string())?;
+        flush(&mut s, &writer, shared, conn).map_err(|e| e.to_string())?;
     }
 
     let closed = Arc::new(AtomicBool::new(false));
     let ticker = {
-        let (session, writer, shared, closed, stop) = (
+        let (session, writer, shared, closed, conn) = (
             Arc::clone(&session),
             Arc::clone(&writer),
             Arc::clone(shared),
             Arc::clone(&closed),
-            Arc::clone(stop),
+            Arc::clone(conn),
         );
         thread::spawn(move || {
             while !closed.load(Ordering::SeqCst) {
                 thread::sleep(TICK);
                 let mut s = session.lock().expect("session");
-                if stop.load(Ordering::SeqCst) || (shared.should_stop)() {
-                    let reason = if (shared.should_stop)() {
-                        "shutdown"
+                if conn.stop.load(Ordering::SeqCst) || (shared.should_stop)() {
+                    if (shared.should_stop)() {
+                        s.goodbye("shutdown");
+                    } else if conn.quiet.load(Ordering::SeqCst) {
+                        s.close_quietly();
                     } else {
-                        "another_server"
-                    };
-                    s.goodbye(reason);
-                    let _ = flush(&mut s, &writer, &shared);
+                        s.goodbye("another_server");
+                    }
+                    let _ = flush(&mut s, &writer, &shared, &conn);
                     break;
                 }
-                for note in shared.from_audio.lock().expect("from_audio").try_iter() {
+                if !conn.admitted.load(Ordering::SeqCst)
+                    && now_us() - started > PROVISIONAL_TIMEOUT_US
+                {
+                    (shared.log)(
+                        "sendspin: no server/activate within 30 s; dropping the connection",
+                    );
+                    s.close_quietly();
+                    let _ = flush(&mut s, &writer, &shared, &conn);
+                    break;
+                }
+                // Only the admitted connection speaks for the speaker.
+                let notes: Vec<FromAudio> = if conn.admitted.load(Ordering::SeqCst) {
+                    shared
+                        .from_audio
+                        .lock()
+                        .expect("from_audio")
+                        .try_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for note in notes {
                     let _ = match note {
                         FromAudio::VolumeState(v, m) => s.set_volume_state(v, m),
                         FromAudio::Leave => s.leave(),
@@ -574,7 +753,7 @@ fn connection(
                     };
                 }
                 let _ = s.tick(now_us());
-                match flush(&mut s, &writer, &shared) {
+                match flush(&mut s, &writer, &shared, &conn) {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(e) => {
@@ -596,7 +775,7 @@ fn connection(
         let event = match reader.read_event() {
             Ok(event) => event,
             // Our own goodbye (shutdown, replaced) also ends the read.
-            Err(_) if stop.load(Ordering::SeqCst) || (shared.should_stop)() => {
+            Err(_) if conn.stop.load(Ordering::SeqCst) || (shared.should_stop)() => {
                 break Err("closed by the player (shutdown or a newer session)".into());
             }
             Err(e) => break Err(read_failure(&e)),
@@ -620,7 +799,20 @@ fn connection(
                 break Ok(());
             }
         };
-        let open = flush(&mut s, &writer, shared);
+        if let Some(activities) = s.take_activation() {
+            let server_id = s.server_id().to_string();
+            match arbitrate(shared, conn, &server_id, &activities, &filter) {
+                Verdict::Admitted => (shared.log)("sendspin: connection admitted"),
+                Verdict::Updated => {}
+                Verdict::Rejected => {
+                    (shared.log)(
+                        "sendspin: activation loses against the admitted server; rejecting",
+                    );
+                    s.reject();
+                }
+            }
+        }
+        let open = flush(&mut s, &writer, shared, conn);
         if let Err(e) = handled {
             break Err(e);
         }
@@ -652,7 +844,9 @@ fn connection(
     // a server.
     let still_admitted = {
         let mut admitted = shared.admitted.lock().expect("admitted");
-        let ours = admitted.as_ref().is_some_and(|a| Arc::ptr_eq(a, stop));
+        let ours = admitted
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(&a.conn, conn));
         if ours {
             *admitted = None;
         }
@@ -673,7 +867,7 @@ fn audio_thread<F, O, C, M>(
     rx: Receiver<ToAudio>,
     tx: Sender<FromAudio>,
     control: Sender<ControlMsg>,
-    filter: Arc<Mutex<TimeFilter>>,
+    mut filter: Arc<Mutex<TimeFilter>>,
     connect_focus: C,
     make_output: M,
     source: u32,
@@ -719,20 +913,32 @@ fn audio_thread<F, O, C, M>(
                     }
                     return;
                 }
+                ToAudio::UseFilter(f) => filter = f,
                 ToAudio::Event(Audio::Start(format)) => {
-                    if !streaming {
+                    let fresh = !streaming;
+                    if fresh {
                         playout.reset();
                         log(&format!("audio: stream starts, {} bit", format.bit_depth));
                     }
                     streaming = true;
                     held_since = None;
-                    if let Some(p) = player.as_mut().filter(|p| p.state() == State::Paused) {
-                        // Playing again after a pause: from the speaker's
-                        // Resume (via the server) or the server's own play.
+                    // Playing again after a pause (the speaker's Resume via
+                    // the server, or the server's own play). An in-place
+                    // update of a running stream leaves a local pause alone.
+                    if fresh && let Some(p) = player.as_mut().filter(|p| p.state() == State::Paused)
+                    {
                         p.resume();
                     }
                     if player.as_ref().is_none_or(|p| p.state() == State::Idle) {
                         player = claim(&connect_focus, &make_output, source, log);
+                        if player.is_none() {
+                            // Without the output the stream would pile up
+                            // unheard while the server thinks we play.
+                            log("audio: cannot claim the output; leaving the group");
+                            let _ = tx.send(FromAudio::Leave);
+                            streaming = false;
+                            playout.reset();
+                        }
                     }
                 }
                 ToAudio::Event(Audio::Chunk {
@@ -1014,5 +1220,31 @@ mod tests {
         assert!(read_failure(&timeout).contains("no message from the server for 30 s"));
         let eof = io::Error::from(io::ErrorKind::UnexpectedEof);
         assert!(read_failure(&eof).contains("without a WebSocket close"));
+    }
+
+    fn acts(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn activations_are_ranked_playback_pairing_empty() {
+        assert_eq!(activity_rank(&acts(&["playback"])), 2);
+        assert_eq!(activity_rank(&acts(&["pairing", "playback"])), 2);
+        assert_eq!(activity_rank(&acts(&["pairing"])), 1);
+        assert_eq!(activity_rank(&acts(&[])), 0);
+    }
+
+    #[test]
+    fn arbitration_follows_the_spec() {
+        let (a, b) = ("A", "B");
+        // Higher wins, lower loses, equal non-empty wins.
+        assert!(activation_wins(2, b, 0, a, None));
+        assert!(!activation_wins(0, b, 2, a, None));
+        assert!(activation_wins(2, b, 2, a, Some(a)));
+        // Both empty: only the last-playback server wins, and only against
+        // a connection that is not of it.
+        assert!(!activation_wins(0, b, 0, a, None));
+        assert!(activation_wins(0, b, 0, a, Some(b)));
+        assert!(!activation_wins(0, b, 0, a, Some(a)));
     }
 }
