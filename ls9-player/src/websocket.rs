@@ -138,7 +138,8 @@ pub enum Event {
     Binary(Vec<u8>),
     Ping(Vec<u8>),
     Pong,
-    Close,
+    /// Close frame: status code and reason, when the peer sent them.
+    Close(Option<u16>, String),
 }
 
 fn invalid(what: &str) -> io::Error {
@@ -200,7 +201,13 @@ impl<R: Read> Reader<R> {
             match opcode {
                 OP_PING => return Ok(Event::Ping(payload)),
                 OP_PONG => return Ok(Event::Pong),
-                OP_CLOSE => return Ok(Event::Close),
+                OP_CLOSE => {
+                    let code =
+                        (payload.len() >= 2).then(|| u16::from_be_bytes([payload[0], payload[1]]));
+                    let reason =
+                        String::from_utf8_lossy(payload.get(2..).unwrap_or(&[])).into_owned();
+                    return Ok(Event::Close(code, reason));
+                }
                 OP_TEXT | OP_BINARY => {
                     if self.partial.is_some() {
                         return Err(invalid("new message inside a fragmented one"));
@@ -384,7 +391,19 @@ mod tests {
             panic!()
         };
         assert_eq!((&data[..4], data.len()), (&b"abcd"[..], 304));
-        assert_eq!(r.read_event().unwrap(), Event::Close);
+        assert_eq!(r.read_event().unwrap(), Event::Close(None, String::new()));
+    }
+
+    #[test]
+    fn close_frames_carry_code_and_reason() {
+        let mut payload = 1001u16.to_be_bytes().to_vec();
+        payload.extend_from_slice(b"going away");
+        let input = masked(OP_CLOSE, true, &payload);
+        let mut r = Reader::new(&input[..]);
+        assert_eq!(
+            r.read_event().unwrap(),
+            Event::Close(Some(1001), "going away".into())
+        );
     }
 
     #[test]

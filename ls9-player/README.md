@@ -200,18 +200,53 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   is kept and 0 is set; unmute restores it. A volume command while muted
   only changes the level to restore, as the spec requires; turning up on
   the speaker while muted unmutes
-- **Speaker controls**: touch Pause/Resume mutes and resumes in sync; an
-  AirPlay takeover makes the player leave its group
+- **Speaker controls** (`controller@v1` role): the speaker's own Pause,
+  Resume, Next, Previous and Stop (touch panel, Studioart app) are sent to
+  the server as controller commands, so Music Assistant's queue follows
+  and shows the right state. After a pause from the speaker the server
+  ends the stream, and the player keeps the output claimed (reported
+  paused) for up to 10 minutes, so the speaker's Resume still reaches it;
+  a resumed claim waits 15 s for the stream. A Stop releases the output.
+  Without the controller role a pause only mutes in sync, and a stop makes
+  the player leave its group. An AirPlay takeover makes the player leave
+  its group
+- **Timing parameters** (`src/sendspin/stats.rs`): every chunk's arrival
+  delay is measured from its `send_ahead`, as the spec defines it
+  (`arrival - client_time(timestamp - send_ahead)`), over a 60 s window.
+  `min_buffer_ms` starts at 300 and then follows the 99th percentile of
+  that delay plus the local pipeline (110 ms: the 85 ms ALSA queue and one
+  1024-frame block) and a 30 ms margin, at least 150 ms. A new value is
+  reported only after 30 s of samples, a rise after it held 5 s, a drop
+  after 60 s, and nothing inside a ±20 % band. `required_lead_time_ms` is
+  1500 from idle (focus claim, controller unmute, ALSA) and 250 while the
+  output plays, so a seek or track jump restarts faster
+- **Output delay**: `set_output_delay` is offered and the value is kept in
+  `output_delay_ms` next to the identity, so it survives restarts as the
+  spec requires. Playback runs that much ahead of the timeline, for
+  Music Assistant's calibration or a manual offset
+- **Connection health**: after the upgrade the socket has a 30 s read
+  timeout (the server answers a time burst every 5 s, so silence that long
+  means the link is dead), a 5 s write timeout, TCP keepalive (10 s idle,
+  3 probes 3 s apart) and the DSCP EF mark, which puts the player's time
+  requests in the Wi-Fi voice queue. A failed send ends the connection at
+  once. Reads go through a 64 KiB buffer instead of one syscall per
+  WebSocket header field
+- **Logs**: every 10 s while streaming, a `net:` line with chunks/s,
+  kbit/s, arrival delay (p50, p99, max), the smallest lead a chunk
+  arrived with, the time-sync round trip and the clock error; an
+  `audio: underrun` line when the buffer runs dry; and at the end of every
+  session its length, how long before the end the last message arrived,
+  the WebSocket close code and reason, and the cause in words (dead link,
+  TCP closed without a WebSocket close, reset)
 
 Power is not part of Sendspin. The Home Assistant integration's media
 player offers turn on/off with an assumed state (V44 never reports its
 power state, [details](../docs/HARDWARE.md#power-actions-on-v44)); Music
 Assistant can use it as the speaker's power control.
 
-Not yet: pairing and re-handshake,
-other roles, output delay calibration through the controller and the
-Kleernet partner (matters when grouping with other Sendspin speakers), and
-start at boot.
+Not yet: pairing and re-handshake, other roles, measuring the speaker's
+own delay after the ALSA output (DSP and the Kleernet partner; matters when
+grouping with other Sendspin speakers), and start at boot.
 
 ### Music Assistant shows two players
 
@@ -272,7 +307,22 @@ replaced the live session, so a connection now replaces it only after a
 successful WebSocket upgrade; and the correction now acts on the averaged
 error. Once, after 7.5 minutes, Music Assistant closed the connection with
 no error before it; the player stopped and released cleanly. The cause is
-not known yet.
+not known yet; the session end is now logged with its cause.
+
+### Timing and controller runs (2026-12-23)
+
+Office Wi-Fi, Music Assistant streaming 24-bit PCM (2.3 Mbit/s, 40
+chunks/s, about 10 s ahead):
+
+| What | Result |
+|---|---|
+| Arrival delay, steady state | p50 5–6 ms, p99 15–30 ms, short spikes to 50–110 ms (one of 290 ms); time-sync round trip 2.5–4 ms, clock error falling to ±0.11 ms |
+| Start-up burst | Up to 700 ms of delay while the buffer fills after a start. The first build counted it and raised `min_buffer` to 760 ms; burst chunks now give no sample |
+| `min_buffer_ms` | 300 → 170 ms (160 ms in a later session) once 30 s of steady samples were in; spikes inside the ±20 % band changed nothing |
+| Long run | 12.5 minutes, 30,180 chunks: no underrun, no late chunk, no snap, no disconnect; about 27 ppm of drift corrected by dropping a frame every 0.8 s |
+| Skip and seek | Restarted on the running output with 232 and 218 ms of lead (1.46 s before the running lead time) |
+| Touch Pause/Resume | Without the controller role: silent in sync, but Music Assistant kept showing playing. With it: `pause` reached Music Assistant 14 ms after the touch, the claim was held, Resume sent `play`, and the stream restarted 0.9 s later |
+| Stop on the speaker | Without the controller role the server kept streaming into silence (fixed by leaving the group). With it: `stop` sent 2 ms after the touch |
 
 ## Rules the state machine keeps
 

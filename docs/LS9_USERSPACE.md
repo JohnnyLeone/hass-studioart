@@ -73,7 +73,10 @@ server timestamps ([details](../ls9-player/README.md#sendspin)). It offers
 native volume and mute through the speaker's own control port. Music
 Assistant keeps it as a player of its own next to the speaker's AirPlay
 player, because its AirPlay bridge holds that player's only Sendspin
-output ([details](../ls9-player/README.md#music-assistant-shows-two-players)).
+output ([details](../ls9-player/README.md#music-assistant-shows-two-players)). It measures its network timing, reports the
+lowest buffer that link needs (170 ms on Wi-Fi), restarts a seek with a
+250 ms lead, and passes the speaker's own play controls to Music
+Assistant's queue ([runs](../ls9-player/README.md#timing-and-controller-runs-2026-12-23)).
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
