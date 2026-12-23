@@ -7,7 +7,10 @@ from ipaddress import ip_address
 
 import pytest
 import voluptuous as vol
-from homeassistant.components.media_player import MediaPlayerEntityFeature
+from homeassistant.components.media_player import (
+    DATA_COMPONENT,
+    MediaPlayerEntityFeature,
+)
 from homeassistant.config_entries import SOURCE_USER, SOURCE_ZEROCONF, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PORT, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
@@ -20,6 +23,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
+    async_mock_service,
 )
 
 from custom_components.revox_studioart.api import RevoxError
@@ -826,3 +830,85 @@ async def test_no_power_control_without_the_v44_controller(hass, client, entry):
     assert not features & MediaPlayerEntityFeature.TURN_ON
     assert not features & MediaPlayerEntityFeature.TURN_OFF
     assert "assumed_state" not in state.attributes
+
+
+TTS_URL = "http://192.0.2.1/api/tts_proxy/abc.mp3"
+
+
+def _add_music_assistant_player(hass, name="Buero1", key="ls9"):
+    """A Music Assistant media player as ls9-player's Sendspin player shows up."""
+    ma_entry = MockConfigEntry(domain="music_assistant", title="Music Assistant")
+    ma_entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=ma_entry.entry_id,
+        identifiers={("music_assistant", key)},
+        manufacturer="Revox",
+        model="STUDIOART A100",
+        name=name,
+    )
+    entity = er.async_get(hass).async_get_or_create(
+        "media_player", "music_assistant", key, device_id=device.id
+    )
+    return entity.entity_id
+
+
+async def _play_media(hass, entity_id, **kwargs):
+    """Call the entity's play_media; return the play_media calls it makes."""
+    calls = async_mock_service(hass, "media_player", "play_media")
+    entity = hass.data[DATA_COMPONENT].get_entity(entity_id)
+    await entity.async_play_media("music", TTS_URL, **kwargs)
+    return [dict(c.data) for c in calls]
+
+
+async def test_announcement_goes_to_the_playing_sendspin_player(hass, client, entry):
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    ma = _add_music_assistant_player(hass)
+    hass.states.async_set(ma, "playing")
+
+    extra = {"announce_volume": 40}
+    calls = await _play_media(hass, player, announce=True, extra=extra)
+    assert calls == [
+        {
+            "entity_id": ma,
+            "media_content_id": TTS_URL,
+            "media_content_type": "music",
+            "announce": True,
+            "extra": extra,
+        }
+    ]
+    client.play_url.assert_not_awaited()
+
+
+async def test_announcement_plays_here_when_sendspin_is_idle(hass, client, entry):
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    ma = _add_music_assistant_player(hass)
+    hass.states.async_set(ma, "idle")
+
+    assert await _play_media(hass, player, announce=True) == []
+    client.play_url.assert_awaited_once_with(TTS_URL)
+
+
+async def test_plain_media_and_unclear_matches_play_here(hass, client, entry):
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    ma = _add_music_assistant_player(hass)
+    hass.states.async_set(ma, "playing")
+
+    # Not an announcement: played on the speaker as asked.
+    assert await _play_media(hass, player) == []
+    client.play_url.assert_awaited_once_with(TTS_URL)
+
+    # Two players that could be this speaker: no guessing.
+    other = _add_music_assistant_player(hass, key="ls9-second")
+    hass.states.async_set(other, "playing")
+    assert await _play_media(hass, player, announce=True) == []
+    assert client.play_url.await_count == 2
+
+    # Another speaker's player is no match.
+    er.async_get(hass).async_remove(other)
+    renamed = _add_music_assistant_player(hass, name="Buero2", key="ls9-b2")
+    hass.states.async_set(renamed, "playing")
+    calls = await _play_media(hass, player, announce=True)
+    assert [c["entity_id"] for c in calls] == [ma]

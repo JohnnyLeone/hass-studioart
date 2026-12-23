@@ -22,6 +22,7 @@ use super::playout::{Playout, RATE};
 use super::session::{Audio, Command, Config, Out, Session};
 use super::volume::VolumeControl;
 use crate::control::Control;
+use crate::luci;
 use crate::mdns;
 use crate::player::{DEFAULT_SOURCE, Error, Event, FocusEvents, Output, Player, State};
 use crate::speaker_api::{Speaker, Update};
@@ -45,6 +46,10 @@ const TOS_LOW_DELAY: u32 = 0xB8;
 const HOLD_PAUSED: Duration = Duration::from_secs(600);
 /// A resumed claim waits this long for the server to start streaming.
 const WAIT_FOR_STREAM: Duration = Duration::from_secs(15);
+/// After another source took the output, the queue is resumed when the
+/// speaker is free again within this time; a longer takeover (someone
+/// listening to AirPlay) leaves it paused.
+const RESUME_WINDOW: Duration = Duration::from_secs(120);
 /// File next to the identity that keeps `output_delay_ms`.
 const OUTPUT_DELAY_FILE: &str = "output_delay_ms";
 /// File next to the identity that keeps the last-playback server.
@@ -97,6 +102,8 @@ enum ToAudio {
     UseFilter(Arc<Mutex<TimeFilter>>),
     /// Delay after the speaker's output changed, ms.
     OutputDelay(u16),
+    /// The speaker's current source (LUCI `Current Source`), 0 when idle.
+    SpeakerSource(u32),
     Shutdown,
 }
 
@@ -109,6 +116,8 @@ enum FromAudio {
     SpeakerControl(Control),
     /// The speaker stopped playback: stop the queue, or leave the group.
     SpeakerStopped,
+    /// Another source took the output: pause the queue, or leave the group.
+    Interrupted,
 }
 
 /// Messages for the control thread, which owns the speaker's volume.
@@ -184,6 +193,45 @@ pub fn detect_mac() -> Option<String> {
         })
         .collect();
     pick_mac(&entries)
+}
+
+/// Follows a takeover of the output by another source, to resume the queue
+/// once the speaker is free again.
+#[derive(Default)]
+pub struct Takeover {
+    /// Since when, and whether the speaker has reported the other source
+    /// yet (a stale "0" from before must not resume).
+    since: Option<(Instant, bool)>,
+}
+
+impl Takeover {
+    /// Another source took the output.
+    pub fn started(&mut self, now: Instant) {
+        self.since = Some((now, false));
+    }
+
+    /// Playback started again some other way.
+    pub fn clear(&mut self) {
+        self.since = None;
+    }
+
+    /// The speaker reports source `n` (0: none). Returns true when the
+    /// queue should resume: the other source came and went within
+    /// [`RESUME_WINDOW`], and the player is idle.
+    pub fn source(&mut self, n: u32, ours: u32, idle: bool, now: Instant) -> bool {
+        let Some((since, seen_other)) = self.since else {
+            return false;
+        };
+        if now.duration_since(since) > RESUME_WINDOW {
+            self.since = None;
+        } else if n != 0 && n != ours {
+            self.since = Some((since, true));
+        } else if n == 0 && seen_other && idle {
+            self.since = None;
+            return true;
+        }
+        false
+    }
 }
 
 /// Rank of a connection by the highest activity it declares.
@@ -496,6 +544,15 @@ where
             log,
         )
     });
+    // Source changes from the LUCI port, to resume after a takeover.
+    let luci = options.speaker_host.clone().map(|host| {
+        let tx = to_audio.clone();
+        luci::Events::start(
+            &host,
+            move |n| drop(tx.send(ToAudio::SpeakerSource(n))),
+            log,
+        )
+    });
     let volume_state = Arc::new(Mutex::new(volume.state()));
     let control = {
         let (state, notes) = (Arc::clone(&volume_state), audio_tx);
@@ -557,6 +614,7 @@ where
     let _ = audio.join();
     let _ = control_tx.send(ControlMsg::Shutdown);
     let _ = control.join();
+    drop(luci);
     responder.stop();
     Ok(())
 }
@@ -738,6 +796,20 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
                             ));
                             sent.map(drop)
                         }
+                        FromAudio::Interrupted => match s.controller_command("pause") {
+                            Ok(true) => {
+                                (shared.log)(
+                                    "control: another source took the output -> server pause",
+                                );
+                                Ok(())
+                            }
+                            _ => {
+                                (shared.log)(
+                                    "control: another source took the output; leaving the group",
+                                );
+                                s.leave()
+                            }
+                        },
                         FromAudio::SpeakerStopped => match s.controller_command("stop") {
                             Ok(true) => {
                                 (shared.log)("control: speaker stop -> server stop");
@@ -890,6 +962,7 @@ fn audio_thread<F, O, C, M>(
     // Since when a claim is held without a stream (paused, or resumed and
     // waiting for the server).
     let mut held_since: Option<Instant> = None;
+    let mut takeover = Takeover::default();
     loop {
         let playing = player.as_ref().is_some_and(|p| p.state() == State::Playing);
         let mut messages = Vec::new();
@@ -922,6 +995,7 @@ fn audio_thread<F, O, C, M>(
                     }
                     streaming = true;
                     held_since = None;
+                    takeover.clear();
                     // Playing again after a pause (the speaker's Resume via
                     // the server, or the server's own play). An in-place
                     // update of a running stream leaves a local pause alone.
@@ -952,6 +1026,13 @@ fn audio_thread<F, O, C, M>(
                 }
                 ToAudio::Event(Audio::Clear { from }) => playout.clear(from),
                 ToAudio::OutputDelay(ms) => delay_us = i64::from(ms) * 1000,
+                ToAudio::SpeakerSource(n) => {
+                    let idle = player.is_none() && !streaming;
+                    if takeover.source(n, source, idle, Instant::now()) {
+                        log("audio: the speaker is free again; resuming the queue");
+                        let _ = tx.send(FromAudio::SpeakerControl(Control::Resume));
+                    }
+                }
                 ToAudio::Event(Audio::End) => {
                     if streaming {
                         log(&format!("audio: stream ends, {:?}", playout.stats));
@@ -1021,8 +1102,11 @@ fn audio_thread<F, O, C, M>(
                     let _ = tx.send(FromAudio::SpeakerControl(*c));
                 }
                 Event::FocusLost => {
-                    log("audio: another renderer took the output; leaving the group");
-                    let _ = tx.send(FromAudio::Leave);
+                    // Paused, not left: once the other source is done the
+                    // queue resumes (see SpeakerSource).
+                    log("audio: another renderer took the output");
+                    let _ = tx.send(FromAudio::Interrupted);
+                    takeover.started(Instant::now());
                     streaming = false;
                     playout.reset();
                 }
@@ -1246,5 +1330,40 @@ mod tests {
         assert!(!activation_wins(0, b, 0, a, None));
         assert!(activation_wins(0, b, 0, a, Some(b)));
         assert!(!activation_wins(0, b, 0, a, Some(a)));
+    }
+
+    #[test]
+    fn a_short_takeover_resumes_once_the_speaker_is_free() {
+        let t0 = Instant::now();
+        let mut t = Takeover::default();
+        // Nothing to resume without a takeover.
+        assert!(!t.source(0, 31, true, t0));
+        t.started(t0);
+        // A stale "0" before the other source showed up: no resume.
+        assert!(!t.source(0, 31, true, t0));
+        // Our own source is not the other one.
+        assert!(!t.source(31, 31, true, t0));
+        assert!(!t.source(0, 31, true, t0));
+        // The URL player (17) takes over, then the speaker is free: resume.
+        assert!(!t.source(17, 31, true, t0 + Duration::from_secs(1)));
+        assert!(t.source(0, 31, true, t0 + Duration::from_secs(6)));
+        // Only once.
+        assert!(!t.source(0, 31, true, t0 + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn a_long_takeover_or_a_busy_player_does_not_resume() {
+        let t0 = Instant::now();
+        let mut t = Takeover::default();
+        t.started(t0);
+        assert!(!t.source(1, 31, true, t0));
+        // Someone listened to AirPlay for longer than the window.
+        assert!(!t.source(0, 31, true, t0 + RESUME_WINDOW + Duration::from_secs(1)));
+        // Playing again by other means meanwhile.
+        t.started(t0);
+        assert!(!t.source(17, 31, true, t0));
+        assert!(!t.source(0, 31, false, t0 + Duration::from_secs(2)));
+        t.clear();
+        assert!(!t.source(0, 31, true, t0 + Duration::from_secs(3)));
     }
 }
