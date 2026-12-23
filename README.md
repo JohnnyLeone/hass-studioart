@@ -34,8 +34,7 @@ picked up by the app just as fast.
   sensitivity option
 - Auto power on, Power-on source, Switch L/R channel
 - A100 standby timer with 15, 30, 45 and 60 minute presets and a countdown sensor
-- Optional **Wake** and **Standby now** buttons for A100 controller V44, and
-  turn on/off on the media player (assumed state) for the same controller
+- Optional **Wake** and **Standby now** buttons for A100 controller V44
 
 **Multi-room**
 
@@ -170,18 +169,13 @@ now** paused AirPlay playback, muted both speakers and kept the speaker
 reachable on the network. **Wake** unmuted, restored the volume and resumed
 playback.
 
-**Turn on and off.** With the V44 controller the media player also offers
-turn on (wake) and turn off (standby now), so Music Assistant and
-dashboards get a power control. The speaker never reports whether it is on:
-the controller keeps that state to itself, and its standby flag stays set
-even during playback ([details](docs/HARDWARE.md#power-actions-on-v44)). So
-the on/off state is **assumed**: turn off shows the speaker as off until you
-turn it on again or playback starts, and after a Home Assistant restart it
-starts as on. A standby from the touch panel, the standby timer or the
-inactivity timeout is not shown. Both commands are safe to repeat: wake does
-nothing on a speaker that is on, standby nothing on one in standby. Turn on
-sends a second wake four seconds later, because the controller ignores a
-wake that arrives during its three-second switch into standby.
+The media player has no turn on/off: the speaker handles standby itself, and
+it never reports whether it is on (the controller keeps that state to itself,
+and its standby flag stays set even during playback,
+[details](docs/HARDWARE.md#power-actions-on-v44)). A power control that has
+to guess the state was more confusing than useful, so 0.19.0's turn on/off
+was removed again. The **Wake** and **Standby now** buttons above remain for
+automations.
 
 ## The speaker's touch panel
 
