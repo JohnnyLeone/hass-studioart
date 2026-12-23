@@ -20,7 +20,7 @@ from homeassistant.components.media_player import (
     MediaType,
     async_process_play_media_url,
 )
-from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.const import ATTR_ENTITY_ID, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
@@ -342,18 +342,22 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
         are resolved to the HTTP URL served by Home Assistant; the speaker
         then streams it via the documented `cmd url`.
 
-        An announcement while the speaker plays through its Sendspin player
-        goes to that player in Music Assistant instead, which mixes it over
-        the music (lowered, then restored) as it does on every Sendspin
-        speaker. Playing the URL here would take the output away from the
-        Sendspin player and stop the music.
+        An announcement goes to the speaker's Sendspin player in Music
+        Assistant instead, whenever that player is available: Music
+        Assistant plays its chime, applies its announcement volume and, while
+        music plays, mixes the speech over it (lowered, then restored) as on
+        every Sendspin speaker. Playing the URL here would take the output
+        away from the Sendspin player, play no chime and keep the volume.
         """
         target = (
             self._music_assistant_player() if kwargs.get(ATTR_MEDIA_ANNOUNCE) else None
         )
         if target:
             state = self.hass.states.get(target)
-            if state is not None and state.state == MediaPlayerState.PLAYING:
+            if state is not None and state.state not in (
+                STATE_UNAVAILABLE,
+                STATE_UNKNOWN,
+            ):
                 data: dict[str, Any] = {
                     ATTR_ENTITY_ID: target,
                     ATTR_MEDIA_CONTENT_ID: media_id,

@@ -617,7 +617,7 @@ fn lead_time_drops_while_the_output_runs_and_returns_after() {
     let (mut s, _) = Server::connect();
     let state = player_state(&s.activate_and_sync());
     let lead = |v: &Value| v.get("required_lead_time_ms").and_then(Value::as_i64);
-    assert_eq!(lead(&state), Some(1500));
+    assert_eq!(lead(&state), Some(2000));
     assert_eq!(
         state.get("min_buffer_ms").and_then(Value::as_i64),
         Some(300)
@@ -628,7 +628,7 @@ fn lead_time_drops_while_the_output_runs_and_returns_after() {
     s.session.set_running(true).unwrap();
     assert!(s.receive().is_empty());
     s.session.set_running(false).unwrap();
-    assert_eq!(lead(&player_state(&s.receive())), Some(1500));
+    assert_eq!(lead(&player_state(&s.receive())), Some(2000));
 }
 
 #[test]
@@ -856,7 +856,7 @@ fn stream_end_raises_the_lead_time_before_the_next_start() {
     let state = player_state(&s.receive());
     assert_eq!(
         state.get("required_lead_time_ms").and_then(Value::as_i64),
-        Some(1500)
+        Some(2000)
     );
 }
 
@@ -892,4 +892,47 @@ fn time_requests_are_stamped_when_sent_not_when_the_reply_arrived() {
             .and_then(Value::as_i64),
         Some(t1 + 5_000)
     );
+}
+
+#[test]
+fn chunks_sent_faster_than_real_time_give_no_delay_samples() {
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    s.send(START_16, 1_400_000);
+    // 25 ms chunks (1200 frames) sent 25 ms apart: steady, sampled.
+    let pcm = vec![0u8; 1200 * 4];
+    let mut sent = 12_000_000i64; // server transmit time
+    let mut now = 11_500_000i64; // after the 10 s settling window
+    for _ in 0..4 {
+        s.send_raw(4, &chunk_ahead(sent + 500_000, 500_000, &pcm), now)
+            .unwrap();
+        sent += 25_000;
+        now += 25_000;
+    }
+    assert_eq!(s.session.stats.delay.len(), 4);
+    // A refill without any clear: chunks 2 ms apart queue up behind each
+    // other; none of them is a delay sample.
+    for i in 0..10 {
+        s.send_raw(
+            4,
+            &chunk_ahead(sent + 9_000_000, 9_000_000, &pcm),
+            now + i * 30_000,
+        )
+        .unwrap();
+        sent += 2_000;
+    }
+    assert_eq!(
+        s.session.stats.delay.len(),
+        5,
+        "only the first of the burst"
+    );
+    // Back to real time.
+    sent += 25_000;
+    s.send_raw(
+        4,
+        &chunk_ahead(sent + 500_000, 500_000, &pcm),
+        now + 400_000,
+    )
+    .unwrap();
+    assert_eq!(s.session.stats.delay.len(), 6);
 }
