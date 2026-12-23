@@ -2716,6 +2716,38 @@ Every boot stage carries the same key identifier on both products, so the
 A100's SoC very probably accepts boot objects signed for the Invoke and the
 reverse. That is an inference. Neither device verified it.
 
+### Encryption of the boot stages (2026-12-23)
+
+Each signed object was tested on the A100's own partition copies: entropy per
+64 KiB, a chi-square test of byte frequencies (cipher output gives 255 ± 23,
+compressed data is far less uniform), the correlation of neighbouring bytes,
+and a search for known formats (zImage, uImage, gzip, Android boot, FDT).
+
+| Stage | Partition | Body | Plain parts |
+|---|---|---|---|
+| First stage (`bcm_erom`, key `6eafe7a1…`) | `mtd1` | uniform after its first 4 KiB | A boot descriptor table at `0x200` lists offset and size of each following stage (`0x3400`/`0x6C00`, `0xA000`/`0x6800`, …). Two descriptor blocks at `0x400` and `0x800` each hold a 32-byte digest |
+| Loader stage (`9d8cfdf8…`, 16 copies) | `mtd1` | chi-square 256 | header only |
+| `drm_erom` (`1abbb0b9…`) | `mtd1` | chi-square 269 | header only |
+| Post-bootloader (U-Boot, `683db813…`) | `mtd2` | uniform up to its fill bytes (256 KiB) | header only |
+| Kernel (`683db813…`) | `mtd7` at `0x20000` | chi-square **255** over 4.85 MB, neighbour correlation −0.0009 | header only |
+| Initrd | `mtd7` at `0x4E0000` | plain gzip (chi-square 111 413) | **no signed-object header** |
+| Image table | `mtd7` at `0x0` | — | **plain**: kernel load address `0x02008000`, object and initrd sizes, initrd load address, and the full kernel command line (`console=ttyS0,115200 root=/dev/mtdblock9 rootfstype=squashfs ro … mtdparts=…`) |
+
+Every code stage, U-Boot and the kernel included, is encrypted, and each
+carries the signed-object header with its key identifier. A self-built kernel
+the stock chain accepts would need the encryption key (inside the SoC) and the
+signing key (Marvell or Libre). U-Boot cannot be analysed statically either,
+because it is encrypted. Its behaviour, including whether its RAM boot
+(`bootm`, as in the Invoke kit's `79_IMAGE`) checks signatures, can only be
+seen by running it through mask-ROM USB boot, or from its decrypted copy in
+the running speaker's RAM.
+
+The initrd and the image table sit outside the signed kernel object and are
+not encrypted. The table holds no digest. Whether the encrypted kernel object
+carries a hash of them is unknown, and testing it would mean writing `mtd7`,
+which needs proven USB recovery first. They would control early userspace and
+kernel parameters, not the kernel itself.
+
 ### What this means for recovery
 
 The Invoke recovers from a bad flash through the SoC's mask-ROM USB boot,
