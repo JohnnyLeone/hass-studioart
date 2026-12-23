@@ -65,8 +65,10 @@ SOURCE_LIST: list[str] = sorted(set(SOURCE_IDS) | set(SOURCE_COMMANDS))
 # The speaker never reports its power state: V44 keeps it in RAM and tells
 # neither the LS9 nor the network (STBY is a saved setting, 1 even while
 # playing; docs/HARDWARE.md#power-actions-on-v44). Turn on/off are offered on
-# V44 with an assumed state: standby and wake are safe to repeat, because
-# each acts only in the matching state.
+# V44 and the state after them is assumed: standby and wake are safe to
+# repeat, because each acts only in the matching state. The entity does not
+# report `assumed_state`, which would make the frontend show separate on, off,
+# play and pause buttons instead of toggles; both services stay available.
 SUPPORT = (
     MediaPlayerEntityFeature.VOLUME_SET
     | MediaPlayerEntityFeature.VOLUME_STEP
@@ -171,12 +173,6 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
         if st is not None and st.has_v44_controller:
             features |= POWER_SUPPORT
         return features
-
-    @property
-    def assumed_state(self) -> bool:
-        # The power state is assumed (see POWER_SUPPORT).
-        st = self.coordinator.data
-        return st is not None and st.has_v44_controller
 
     @property
     def source(self) -> str | None:

@@ -774,7 +774,7 @@ async def _media_player_call(hass, entity_id, service):
     )
 
 
-async def test_power_uses_standby_and_wake_with_an_assumed_state(hass, client, entry):
+async def test_power_uses_standby_and_wake_with_toggles(hass, client, entry):
     client.async_get_state.return_value = make_state(mcu_type=1)
     await _setup(hass, entry)
     player = _entity_id(hass, "media_player", "media_player")
@@ -782,7 +782,8 @@ async def test_power_uses_standby_and_wake_with_an_assumed_state(hass, client, e
     features = state.attributes["supported_features"]
     assert features & MediaPlayerEntityFeature.TURN_ON
     assert features & MediaPlayerEntityFeature.TURN_OFF
-    assert state.attributes.get("assumed_state") is True
+    # No assumed_state: the frontend shows toggles, not split buttons.
+    assert "assumed_state" not in state.attributes
 
     await _media_player_call(hass, player, "turn_off")
     client.standby_now.assert_awaited_once_with()
@@ -912,3 +913,26 @@ async def test_plain_media_and_unclear_matches_play_here(hass, client, entry):
     hass.states.async_set(renamed, "playing")
     calls = await _play_media(hass, player, announce=True)
     assert [c["entity_id"] for c in calls] == [ma]
+
+
+async def test_every_action_still_works_whatever_the_state_shows(hass, client, entry):
+    """Toggles in the frontend; the services act in any shown state."""
+    client.async_get_state.return_value = make_state(mcu_type=1, play_state=0)
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+
+    # The speaker went to standby by itself, but is still shown as on:
+    # turn on and turn off both go out regardless.
+    await _media_player_call(hass, player, "turn_on")
+    await _media_player_call(hass, player, "turn_off")
+    await _media_player_call(hass, player, "turn_off")
+    assert client.wake.await_count == 1
+    assert client.standby_now.await_count == 2
+
+    # Play and pause separately, and the toggle that follows the state.
+    await _media_player_call(hass, player, "media_play")
+    client.play.assert_awaited_once_with()
+    await _media_player_call(hass, player, "media_pause")
+    client.pause.assert_awaited_once_with()
+    await _media_player_call(hass, player, "media_play_pause")
+    assert client.play.await_count == 2
