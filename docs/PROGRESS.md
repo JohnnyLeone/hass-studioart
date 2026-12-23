@@ -37,5 +37,10 @@ Prove independent recovery before testing a replacement root filesystem.
    recovery. Keep one speaker as the stock reference.
 3. Persistent startup and application rollback come after the backups.
 
+A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
+the kernel included, is encrypted and carries a signing header; only the
+initrd and the kernel command line are plain
+([analysis](HARDWARE.md#encryption-of-the-boot-stages-2026-12-23)).
+
 Controller research remains available for follow-up, including D83 timing,
 UART captures and the effect of early sync on saved B100 settings.
