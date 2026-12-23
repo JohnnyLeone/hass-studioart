@@ -1,10 +1,13 @@
 //! Push events from the LS9's LUCI port (7777, Libre's protocol on the
 //! Linux board): which source holds the speaker's output.
 //!
-//! The player listens for `Current Source` (op `0x32`): when another source
-//! (AirPlay, a URL the Home Assistant integration plays) took the output and
-//! the speaker reports source 0 again, that source is done and the player
-//! can ask the server to resume its queue.
+//! The player listens for the current source (ops `0x0A` and `0x32`) and
+//! `Play Status` (op `0x33`: 0 playing, 1 stopped, 2 paused). When another
+//! source (AirPlay, a URL the Home Assistant integration plays) took the
+//! output and then stops, the player can ask the server to resume its
+//! queue. The URL player keeps the output after its clip ends and only
+//! reports "stopped" (seen on the A100, 2026-12-23); the source does not
+//! return to 0.
 //!
 //! Frames, as documented for the Home Assistant integration
 //! (`custom_components/revox_studioart/api.py`, docs/PROTOCOL.md):
@@ -28,7 +31,12 @@ pub const LUCI_PORT: u16 = 7777;
 const HANDSHAKE: u8 = 0x03;
 /// Volume query (version 1): a harmless poke that keeps the link checked.
 const VOLUME: u8 = 0x40;
+/// `IsAllowedRequest`: the source asking for the output, sent first.
+const SOURCE_REQUEST: u16 = 0x0A;
 const CURRENT_SOURCE: u16 = 0x32;
+const PLAY_STATUS: u16 = 0x33;
+/// `Play Status` value of a source that stopped.
+pub const STOPPED: u32 = 1;
 const HEADER: usize = 10;
 const MAX_PAYLOAD: usize = 64 * 1024;
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
@@ -101,16 +109,30 @@ pub fn parse(buf: &mut Vec<u8>) -> Vec<Frame> {
     frames
 }
 
-/// The source number of a `Current Source` push.
-pub fn current_source(frame: &Frame) -> Option<u32> {
-    if frame.op != CURRENT_SOURCE || frame.status == 2 {
+/// What a push says about the output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Push {
+    /// The source holding (or asking for) the output; 0 when none.
+    Source(u32),
+    /// The current source's play status: 0 playing, 1 stopped, 2 paused.
+    PlayStatus(u32),
+}
+
+/// The push a frame carries, if it is one the player follows.
+pub fn push(frame: &Frame) -> Option<Push> {
+    if frame.status == 2 {
         return None;
     }
-    std::str::from_utf8(&frame.payload)
+    let number: u32 = std::str::from_utf8(&frame.payload)
         .ok()?
         .trim()
         .parse()
-        .ok()
+        .ok()?;
+    match frame.op {
+        SOURCE_REQUEST | CURRENT_SOURCE => Some(Push::Source(number)),
+        PLAY_STATUS => Some(Push::PlayStatus(number)),
+        _ => None,
+    }
 }
 
 /// A reconnecting listener for the speaker's source changes.
@@ -121,11 +143,11 @@ pub struct Events {
 }
 
 impl Events {
-    pub fn start(host: &str, on_source: impl Fn(u32) + Send + 'static, log: fn(&str)) -> Events {
+    pub fn start(host: &str, on_push: impl Fn(Push) + Send + 'static, log: fn(&str)) -> Events {
         let stream = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let (st, sp, host) = (Arc::clone(&stream), Arc::clone(&stop), host.to_string());
-        let thread = thread::spawn(move || run(&host, &st, &sp, &on_source, log));
+        let thread = thread::spawn(move || run(&host, &st, &sp, &on_push, log));
         Events {
             stream,
             stop,
@@ -154,12 +176,12 @@ fn run(
     host: &str,
     slot: &Mutex<Option<TcpStream>>,
     stop: &AtomicBool,
-    on_source: &dyn Fn(u32),
+    on_push: &dyn Fn(Push),
     log: fn(&str),
 ) {
     let mut announced = false;
     while !stop.load(Ordering::SeqCst) {
-        match listen(host, slot, stop, on_source) {
+        match listen(host, slot, stop, on_push) {
             Ok(()) => {}
             Err(e) if !announced => {
                 log(&format!("luci: event port unavailable: {e}"));
@@ -178,7 +200,7 @@ fn listen(
     host: &str,
     slot: &Mutex<Option<TcpStream>>,
     stop: &AtomicBool,
-    on_source: &dyn Fn(u32),
+    on_push: &dyn Fn(Push),
 ) -> io::Result<()> {
     let mut stream = TcpStream::connect((host, LUCI_PORT))?;
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -194,8 +216,8 @@ fn listen(
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 for frame in parse(&mut buf) {
-                    if let Some(source) = current_source(&frame) {
-                        on_source(source);
+                    if let Some(p) = push(&frame) {
+                        on_push(p);
                     }
                 }
             }
@@ -219,7 +241,7 @@ mod tests {
     use super::*;
 
     /// A speaker frame with a correct CRC.
-    fn push(op: u16, status: u8, payload: &[u8]) -> Vec<u8> {
+    fn speaker_frame(op: u16, status: u8, payload: &[u8]) -> Vec<u8> {
         let mut head = vec![0, 0, 2];
         head.extend_from_slice(&op.to_be_bytes());
         head.push(status);
@@ -250,13 +272,13 @@ mod tests {
     #[test]
     fn source_pushes_are_parsed_across_reads_and_noise() {
         let mut stream = vec![0xFF, 0x12]; // garbage before a frame
-        stream.extend(push(0x32, 0, b"17"));
-        stream.extend(push(0x33, 0, b"0"));
-        let mut bad = push(0x32, 0, b"25");
+        stream.extend(speaker_frame(0x32, 0, b"17"));
+        stream.extend(speaker_frame(0x33, 0, b"0"));
+        let mut bad = speaker_frame(0x32, 0, b"25");
         bad[6] ^= 0xFF; // wrong CRC: dropped
         stream.extend(bad);
-        stream.extend(push(0x32, 2, b"31")); // an echo, not a push
-        stream.extend(push(0x32, 0, b"0"));
+        stream.extend(speaker_frame(0x32, 2, b"31")); // an echo, not a push
+        stream.extend(speaker_frame(0x32, 0, b"0"));
         // Delivered in two reads, split inside a frame.
         let (a, b) = stream.split_at(15);
         let mut buf = a.to_vec();
@@ -264,8 +286,11 @@ mod tests {
         buf.extend_from_slice(b);
         frames.extend(parse(&mut buf));
         assert!(buf.is_empty());
-        let sources: Vec<u32> = frames.iter().filter_map(current_source).collect();
-        assert_eq!(sources, [17, 0]);
+        let pushes: Vec<Push> = frames.iter().filter_map(super::push).collect();
+        assert_eq!(
+            pushes,
+            [Push::Source(17), Push::PlayStatus(0), Push::Source(0)]
+        );
         assert_eq!(frames.len(), 4);
     }
 }

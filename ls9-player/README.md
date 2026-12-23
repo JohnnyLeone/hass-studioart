@@ -281,21 +281,35 @@ Not yet, from a spec and Music Assistant audit (2026-12-23):
 - **The speaker's own delay** after the ALSA output (DSP and the Kleernet
   partner), for sync with other Sendspin speakers
 - **Address changes**: the mDNS record keeps the address from startup
-- **Resume after a takeover**: when another source on the speaker takes
-  the output (AirPlay, or the Home Assistant integration playing a URL),
-  the player leaves its group and the queue stops. The speaker reports
-  its current source on LUCI port 7777, which would let the player pause
-  the queue instead and resume it once the speaker is free again
 - Start at boot
 
 ### Announcements (TTS)
 
 Music Assistant mixes an announcement into the running Sendspin stream:
 it lowers the music, sends the clip on top with a timed `stream/clear`, and
-brings the music back without stopping. Send TTS to the Music Assistant
-player of the speaker. The Home Assistant integration's own media player
-plays a URL on the speaker itself (Libre source 17), which takes the
-output away from the Sendspin player like AirPlay does.
+brings the music back without stopping, as on every Sendspin speaker.
+
+- **To the Music Assistant player**: mixed over the music as above.
+- **To the Home Assistant integration's media player**: Home Assistant's
+  `tts.speak` marks the call as an announcement. While the speaker plays
+  through its Sendspin player, the integration hands it to that player in
+  Music Assistant (found by manufacturer Revox, a STUDIOART model and the
+  speaker's name), so it is mixed in too. Otherwise the speaker plays the
+  URL itself (Libre source 17).
+- Send it to one of the two, not both (an area or device target reaches
+  both): both paths then compete for the single output.
+
+**Takeovers** (`src/luci.rs`): the speaker reports its current source
+(LUCI ops `0x0A`, `0x32`) and `Play Status` (op `0x33`: 0 playing, 1
+stopped, 2 paused) on port 7777. When another source takes the output
+(AirPlay, the speaker playing a URL), the player asks Music Assistant to
+pause instead of leaving the group. When that source then stops, or the
+output returns to no source, within 2 minutes, it sends `play` and the
+queue continues; a pause of the other source, or a longer takeover, leaves
+it paused. The URL player keeps the output after its clip ends and only
+reports stopped. On the A100 a 2.7 s TTS clip from the URL player paused
+the music for 3.5 s: pause sent 3 ms after the takeover, `play` as the
+clip ended, the stream back 0.8 s later.
 
 ### Music Assistant shows two players
 
