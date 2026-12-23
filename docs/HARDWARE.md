@@ -3005,6 +3005,26 @@ speaker stays controllable over the network and wakes on `0x33`. The
 `1` in `Wakeup from 1` is a caller-supplied reason code. The wake
 routine checks the previous power state separately at `0x39F0A`.
 
+**Retest: is there a power state on the network? (2026-12-23)** Same
+chief A100, an AirPlay session from Music Assistant active. A recorder
+followed the event port (7777), every port-50007 frame and the status and
+playback JSON every 2 s, with the LS9's LUCI log alongside:
+
+| Signal | At standby (group 2 `0x4D` 0) | At wake (group 2 `0x33`) |
+|---|---|---|
+| Status JSON `STBY` | Stays `1` (it is `1` while playing too) | Stays `1` |
+| Status JSON `netstate` | Unchanged | Unchanged |
+| Event port | `Play Status` `1` and `Current Source` `0` within 40 ms; no `NET_STANDBY_START`/`END` or `STANDBY_STATUS` | Nothing |
+| Controller → LS9 (LUCI) | `Play Control` `STOP` (MID 40), then the LS9 sends `Play Status` and `Current Source` | The wake frame reaches the controller in a tunnel message (MID 112); no reply that marks a wake |
+| Playback JSON | `state` 1 → 0 | Stays 0 |
+| Observed | Both speakers off | First wake (30 s after standby): the speaker stayed off, as far as the listener could tell. Second wake, about 2.5 minutes later: on again |
+
+So the network shows standby only as a stop that any normal stop also
+produces, and shows nothing at wake. There is no reliable power state for
+Home Assistant or Music Assistant without the controller's own log. Music
+Assistant's AirPlay sender also kept "playing" after the standby stopped
+the speaker's AirPlay renderer, with its progress running.
+
 **What each power action requests.** Atmel V44 dispatches the first
 payload byte at `0x22E84`. The table separates observed behaviour from
 static analysis. No power actions were sent to investigate these branches.
