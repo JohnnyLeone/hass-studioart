@@ -200,8 +200,16 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   is kept and 0 is set; unmute restores it. A volume command while muted
   only changes the level to restore, as the spec requires; turning up on
   the speaker while muted unmutes
-- **Speaker controls**: touch Pause/Resume mutes and resumes in sync; an
-  AirPlay takeover makes the player leave its group
+- **Speaker controls** (`controller@v1` role): the speaker's own Pause,
+  Resume, Next, Previous and Stop (touch panel, Studioart app) are sent to
+  the server as controller commands, so Music Assistant's queue follows
+  and shows the right state. After a pause from the speaker the server
+  ends the stream, and the player keeps the output claimed (reported
+  paused) for up to 10 minutes, so the speaker's Resume still reaches it;
+  a resumed claim waits 15 s for the stream. A Stop releases the output.
+  Without the controller role a pause only mutes in sync, and a stop makes
+  the player leave its group. An AirPlay takeover makes the player leave
+  its group
 - **Timing parameters** (`src/sendspin/stats.rs`): every chunk's arrival
   delay is measured from its `send_ahead`, as the spec defines it
   (`arrival - client_time(timestamp - send_ahead)`), over a 60 s window.
@@ -299,7 +307,22 @@ replaced the live session, so a connection now replaces it only after a
 successful WebSocket upgrade; and the correction now acts on the averaged
 error. Once, after 7.5 minutes, Music Assistant closed the connection with
 no error before it; the player stopped and released cleanly. The cause is
-not known yet.
+not known yet; the session end is now logged with its cause.
+
+### Timing and controller runs (2026-12-23)
+
+Office Wi-Fi, Music Assistant streaming 24-bit PCM (2.3 Mbit/s, 40
+chunks/s, about 10 s ahead):
+
+| What | Result |
+|---|---|
+| Arrival delay, steady state | p50 5–6 ms, p99 15–30 ms, short spikes to 50–110 ms (one of 290 ms); time-sync round trip 2.5–4 ms, clock error falling to ±0.11 ms |
+| Start-up burst | Up to 700 ms of delay while the buffer fills after a start. The first build counted it and raised `min_buffer` to 760 ms; burst chunks now give no sample |
+| `min_buffer_ms` | 300 → 170 ms (160 ms in a later session) once 30 s of steady samples were in; spikes inside the ±20 % band changed nothing |
+| Long run | 12.5 minutes, 30,180 chunks: no underrun, no late chunk, no snap, no disconnect; about 27 ppm of drift corrected by dropping a frame every 0.8 s |
+| Skip and seek | Restarted on the running output with 232 and 218 ms of lead (1.46 s before the running lead time) |
+| Touch Pause/Resume | Without the controller role: silent in sync, but Music Assistant kept showing playing. With it: `pause` reached Music Assistant 14 ms after the touch, the claim was held, Resume sent `play`, and the stream restarted 0.9 s later |
+| Stop on the speaker | Without the controller role the server kept streaming into silence (fixed by leaving the group). With it: `stop` sent 2 ms after the touch |
 
 ## Rules the state machine keeps
 

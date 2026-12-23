@@ -211,6 +211,9 @@ pub struct Session {
     buffer: BufferPolicy,
     /// The output is claimed and playing (lower lead time).
     running: bool,
+    /// Controller commands the server accepts from us (latest
+    /// `server/state`), empty while the controller role is inactive.
+    controller_commands: Vec<String>,
     /// Local time from which chunks count as steady state (10 s after a
     /// start or restart from empty, as the spec defines it).
     steady_from: i64,
@@ -260,6 +263,7 @@ impl Session {
             stats: LinkStats::default(),
             buffer,
             running: false,
+            controller_commands: Vec::new(),
             steady_from: 0,
             next_policy: 0,
             next_summary: 0,
@@ -279,6 +283,28 @@ impl Session {
 
     fn player_active(&self) -> bool {
         self.active_roles.iter().any(|r| r == "player@v1")
+    }
+
+    fn controller_active(&self) -> bool {
+        self.active_roles.iter().any(|r| r == "controller@v1")
+    }
+
+    /// Send a controller command (`play`, `pause`, `stop`, `next`,
+    /// `previous`) for the speaker's own controls. Returns false, sending
+    /// nothing, when the controller role is inactive or the server does
+    /// not accept the command right now.
+    pub fn controller_command(&mut self, command: &str) -> Result<bool, Error> {
+        if self.phase != Phase::Active
+            || !self.controller_active()
+            || !self.controller_commands.iter().any(|c| c == command)
+        {
+            return Ok(false);
+        }
+        self.send_json(Self::message(
+            "client/command",
+            obj(vec![("controller", obj(vec![("command", command.into())]))]),
+        ))?;
+        Ok(true)
     }
 
     /// Begin: send `client/init`.
@@ -576,6 +602,24 @@ impl Session {
                 Ok(())
             }
             (Phase::Active, "server/command") => self.on_command(p),
+            (Phase::Active, "server/state") => {
+                if let Some(controller) = p.get("controller")
+                    && self.controller_active()
+                {
+                    self.controller_commands = controller
+                        .get("supported_commands")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
+                Ok(())
+            }
             // Nothing to unpair, other roles inactive.
             (Phase::Active, _) => Ok(()),
             _ => self.fail(&format!("unexpected {kind} in {:?}", self.phase)),
@@ -610,7 +654,9 @@ impl Session {
                 }
                 obj(info)
             }),
-            ("supported_roles", strings(&["player@v1"])),
+            // The controller role carries the speaker's own play controls
+            // (touch, app) to the server's queue.
+            ("supported_roles", strings(&["player@v1", "controller@v1"])),
             (
                 "player@v1_support",
                 obj(vec![
@@ -648,6 +694,10 @@ impl Session {
             self.active_roles = roles;
         } else if first {
             self.active_roles.clear();
+        }
+        if !self.controller_active() {
+            // A removed role's state is discarded.
+            self.controller_commands.clear();
         }
         let was_playback = self.playback();
         self.activities = activities;

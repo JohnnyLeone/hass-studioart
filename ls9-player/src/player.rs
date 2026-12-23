@@ -285,6 +285,14 @@ impl<F: Focus, O: Output> Player<F, O> {
         }
     }
 
+    /// Resume a paused claim from our side (the server started playing
+    /// again). Harmless unless paused.
+    pub fn resume(&mut self) {
+        if self.state == State::Paused {
+            self.handle(Event::Control(Control::Resume));
+        }
+    }
+
     /// Stop on request: report stopped, close the output and release the
     /// claim. Harmless when already idle.
     pub fn stop(&mut self) {

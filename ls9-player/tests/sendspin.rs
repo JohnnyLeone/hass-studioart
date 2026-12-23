@@ -199,7 +199,7 @@ fn client_hello_offers_pcm_24_and_16_bit_at_48_khz_unpaired() {
     let p = hello.get("payload").unwrap();
     assert_eq!(
         p.get("supported_roles").unwrap(),
-        &json::strings(&["player@v1"])
+        &json::strings(&["player@v1", "controller@v1"])
     );
     let support = p.get("player@v1_support").unwrap();
     let formats = support
@@ -677,4 +677,64 @@ fn min_buffer_follows_a_quiet_network_down_after_a_minute() {
     // the lower value held 60 s.
     assert_eq!(reported, [150]);
     assert_eq!(s.session.min_buffer_ms(), 150);
+}
+
+fn activate_controller(s: &mut Server, roles: &str) {
+    s.send(
+        &format!(
+            r#"{{"type":"server/activate","payload":{{"activities":["playback"],"active_roles":{roles}}}}}"#
+        ),
+        2_000_000,
+    );
+}
+
+fn sent_commands(sent: &[Value]) -> Vec<String> {
+    sent.iter()
+        .filter(|v| kind(v) == "client/command")
+        .map(|v| {
+            v.get("payload")
+                .unwrap()
+                .get("controller")
+                .unwrap()
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn speaker_controls_go_to_the_server_through_the_controller_role() {
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    // Controller role not active yet: nothing is sent.
+    assert!(!s.session.controller_command("pause").unwrap());
+    activate_controller(&mut s, r#"["player@v1","controller@v1"]"#);
+    s.receive();
+    // Active, but no server/state yet: the server accepts nothing so far.
+    assert!(!s.session.controller_command("pause").unwrap());
+    s.send(
+        r#"{"type":"server/state","payload":{"controller":{"supported_commands":["play","pause","next","previous","stop","volume"],"volume":30,"muted":false,"repeat":"off","shuffle":false}}}"#,
+        2_000_000,
+    );
+    assert!(s.session.controller_command("pause").unwrap());
+    assert!(s.session.controller_command("play").unwrap());
+    assert!(
+        !s.session.controller_command("switch").unwrap(),
+        "not offered"
+    );
+    assert_eq!(sent_commands(&s.receive()), ["pause", "play"]);
+
+    // A newer state narrows the commands.
+    s.send(
+        r#"{"type":"server/state","payload":{"controller":{"supported_commands":["play"],"volume":30,"muted":false,"repeat":"off","shuffle":false}}}"#,
+        2_000_000,
+    );
+    assert!(!s.session.controller_command("pause").unwrap());
+    // Removing the role discards its state.
+    activate_controller(&mut s, r#"["player@v1"]"#);
+    s.receive();
+    assert!(!s.session.controller_command("play").unwrap());
+    assert!(sent_commands(&s.receive()).is_empty());
 }

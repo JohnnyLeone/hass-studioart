@@ -189,3 +189,18 @@ fn custom_source_is_requested() {
     player.start().unwrap();
     assert_eq!(calls(&log)[0], Call::Request(12));
 }
+
+#[test]
+fn a_paused_claim_can_be_resumed_from_our_side() {
+    let (log, mut player) = granted();
+    player.resume(); // idle: nothing happens
+    assert!(calls(&log).is_empty());
+    player.start().unwrap();
+    player.resume(); // already playing: nothing reported
+    assert_eq!(count(&log, &Call::Report(Reported::Playing)), 1);
+    player.handle(Event::Control(Control::Pause));
+    player.resume();
+    assert_eq!(player.state(), State::Playing);
+    assert_eq!(count(&log, &Call::Report(Reported::Playing)), 2);
+    assert_eq!(player.write(&FRAME), FRAME.len());
+}

@@ -21,6 +21,7 @@ use super::noise::Identity;
 use super::playout::{Playout, RATE};
 use super::session::{Audio, Command, Config, Out, Session};
 use super::volume::VolumeControl;
+use crate::control::Control;
 use crate::mdns;
 use crate::player::{DEFAULT_SOURCE, Error, Event, FocusEvents, Output, Player, State};
 use crate::speaker_api::{Speaker, Update};
@@ -39,6 +40,11 @@ const READ_BUFFER: usize = 64 * 1024;
 /// DSCP EF: Wi-Fi (WMM) sends our time requests in the voice queue, which
 /// keeps their delay and the clock estimate tighter on a busy network.
 const TOS_LOW_DELAY: u32 = 0xB8;
+/// After the server ends the stream for a pause the speaker asked for, the
+/// claim is held this long so the speaker's Resume still reaches us.
+const HOLD_PAUSED: Duration = Duration::from_secs(600);
+/// A resumed claim waits this long for the server to start streaming.
+const WAIT_FOR_STREAM: Duration = Duration::from_secs(15);
 /// File next to the identity that keeps `output_delay_ms`.
 const OUTPUT_DELAY_FILE: &str = "output_delay_ms";
 
@@ -91,6 +97,10 @@ enum FromAudio {
     Leave,
     /// The output started or stopped playing.
     Running(bool),
+    /// A play control on the speaker (touch, app) for the server's queue.
+    SpeakerControl(Control),
+    /// The speaker stopped playback: stop the queue, or leave the group.
+    SpeakerStopped,
 }
 
 /// Messages for the control thread, which owns the speaker's volume.
@@ -530,6 +540,37 @@ fn connection(
                         FromAudio::VolumeState(v, m) => s.set_volume_state(v, m),
                         FromAudio::Leave => s.leave(),
                         FromAudio::Running(r) => s.set_running(r),
+                        FromAudio::SpeakerControl(c) => {
+                            let command = match c {
+                                Control::Pause => "pause",
+                                Control::Resume => "play",
+                                Control::Stop => "stop",
+                                Control::Next => "next",
+                                Control::Previous => "previous",
+                            };
+                            let sent = s.controller_command(command);
+                            (shared.log)(&format!(
+                                "control: speaker {c:?} -> server {command}{}",
+                                if matches!(sent, Ok(true)) {
+                                    ""
+                                } else {
+                                    " (not accepted now)"
+                                }
+                            ));
+                            sent.map(drop)
+                        }
+                        FromAudio::SpeakerStopped => match s.controller_command("stop") {
+                            Ok(true) => {
+                                (shared.log)("control: speaker stop -> server stop");
+                                Ok(())
+                            }
+                            // Without the controller role: leave, or the
+                            // server streams into silence.
+                            _ => {
+                                (shared.log)("control: speaker stop; leaving the group");
+                                s.leave()
+                            }
+                        },
                     };
                 }
                 let _ = s.tick(now_us());
@@ -652,6 +693,9 @@ fn audio_thread<F, O, C, M>(
     let mut delay_us = i64::from(initial_delay) * 1000;
     let mut running = false;
     let mut underruns = 0;
+    // Since when a claim is held without a stream (paused, or resumed and
+    // waiting for the server).
+    let mut held_since: Option<Instant> = None;
     loop {
         let playing = player.as_ref().is_some_and(|p| p.state() == State::Playing);
         let mut messages = Vec::new();
@@ -681,6 +725,12 @@ fn audio_thread<F, O, C, M>(
                         log(&format!("audio: stream starts, {} bit", format.bit_depth));
                     }
                     streaming = true;
+                    held_since = None;
+                    if let Some(p) = player.as_mut().filter(|p| p.state() == State::Paused) {
+                        // Playing again after a pause: from the speaker's
+                        // Resume (via the server) or the server's own play.
+                        p.resume();
+                    }
                     if player.as_ref().is_none_or(|p| p.state() == State::Idle) {
                         player = claim(&connect_focus, &make_output, source, log);
                     }
@@ -702,7 +752,12 @@ fn audio_thread<F, O, C, M>(
                     }
                     streaming = false;
                     playout.reset();
-                    if let Some(mut p) = player.take() {
+                    if player.as_ref().is_some_and(|p| p.state() == State::Paused) {
+                        // Paused on the speaker: keep the claim, so its
+                        // Resume comes to us and resumes the queue.
+                        log("audio: holding the paused claim for the speaker's Resume");
+                        held_since = Some(Instant::now());
+                    } else if let Some(mut p) = player.take() {
                         p.stop();
                     }
                 }
@@ -732,13 +787,32 @@ fn audio_thread<F, O, C, M>(
                 let _ = p.focus_mut().serve(100);
                 let now = filter.lock().expect("filter").compute_server_time(now_us());
                 playout.discard_before(now);
+                if held_since.is_some_and(|t| t.elapsed() > HOLD_PAUSED) {
+                    log("audio: paused too long; releasing the output");
+                    held_since = None;
+                    p.stop();
+                }
             }
             State::Idle => {}
+        }
+        if p.state() == State::Playing && !streaming {
+            // Resumed on the speaker; the server should start streaming.
+            let since = *held_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > WAIT_FOR_STREAM {
+                log("audio: no stream after the resume; releasing the output");
+                held_since = None;
+                p.stop();
+            }
         }
         for event in p.focus_mut().take_events() {
             match &event {
                 Event::Volume(v) => {
                     let _ = control.send(ControlMsg::Observed(*v));
+                }
+                // The speaker's play controls also steer the server's
+                // queue (stop is handled below, once the claim is gone).
+                Event::Control(c) if *c != Control::Stop => {
+                    let _ = tx.send(FromAudio::SpeakerControl(*c));
                 }
                 Event::FocusLost => {
                     log("audio: another renderer took the output; leaving the group");
@@ -764,11 +838,12 @@ fn audio_thread<F, O, C, M>(
         if p.state() == State::Idle {
             log(&format!("audio: playback ended ({:?})", p.last_end()));
             player = None;
+            held_since = None;
             if streaming {
-                // The speaker stopped us (touch, app, standby): without a
-                // leave the server would keep streaming into silence.
-                log("audio: stopped on the speaker; leaving the group");
-                let _ = tx.send(FromAudio::Leave);
+                // The speaker stopped us (touch, app, standby): stop the
+                // queue, or the server streams into silence.
+                log("audio: stopped on the speaker");
+                let _ = tx.send(FromAudio::SpeakerStopped);
                 streaming = false;
                 playout.reset();
             }
