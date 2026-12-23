@@ -300,10 +300,10 @@ speaker.
 1. Longer Sendspin sessions: find why Music Assistant closed the
    connection once; measure the output delay through the controller and the
    Kleernet partner against another Sendspin speaker.
-2. Power for Music Assistant: standby (group 2 `0x4D` 0) works over the
-   network and wake (`0x33`) at least sometimes, but the network shows no
-   reliable power state ([retest](../docs/HARDWARE.md#power-actions-on-v44)).
-   Options: an assumed on/off state in the Home Assistant integration, or
-   reading the state from the controller first.
+2. Power for Music Assistant: V44 keeps its power state in RAM and never
+   reports it to the LS9 or the network ([firmware](../docs/HARDWARE.md#power-actions-on-v44)).
+   Standby and wake are safe to repeat (each acts only in the matching
+   state), so turn on/off can work with an assumed state in the Home
+   Assistant integration.
 3. Restart policy and start at boot, after backups and with rollback
    (docs/LS9_USERSPACE.md).
