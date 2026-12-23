@@ -8,6 +8,10 @@ from typing import Any
 
 from homeassistant.components import media_source
 from homeassistant.components.media_player import (
+    ATTR_MEDIA_ANNOUNCE,
+    ATTR_MEDIA_CONTENT_ID,
+    ATTR_MEDIA_CONTENT_TYPE,
+    ATTR_MEDIA_EXTRA,
     BrowseMedia,
     MediaPlayerDeviceClass,
     MediaPlayerEntity,
@@ -16,8 +20,11 @@ from homeassistant.components.media_player import (
     MediaType,
     async_process_play_media_url,
 )
+from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
@@ -25,6 +32,7 @@ from homeassistant.util import dt as dt_util
 from .api import RevoxError, RevoxState
 from .const import (
     DOMAIN,
+    MANUFACTURER,
     SKIP_SOURCE_IDS,
     SOURCE_COMMANDS,
     SOURCE_ID_TO_NAME,
@@ -35,6 +43,10 @@ from .entity import RevoxEntity
 
 # commands are serialized by the client's own connection lock
 PARALLEL_UPDATES = 0
+
+# The speaker's Sendspin player (ls9-player) in Music Assistant: its device
+# carries the manufacturer and model from the player's client/hello.
+MUSIC_ASSISTANT = "music_assistant"
 
 # How long an optimistic play/pause state is shown before the device must have
 # confirmed it; streaming sources can take a few seconds to transition.
@@ -358,6 +370,35 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
             self.coordinator.client.previous_track(), settle=2.0
         )
 
+    def _music_assistant_player(self) -> str | None:
+        """Return the speaker's Sendspin player in Music Assistant, if exactly one.
+
+        Its device has manufacturer Revox, a STUDIOART model and the speaker's
+        name, as the player reports them in its Sendspin hello.
+        """
+        st = self.coordinator.data
+        if not st or not st.name:
+            return None
+        devices = dr.async_get(self.hass)
+        matches = []
+        for entry in er.async_get(self.hass).entities.values():
+            if (
+                entry.platform != MUSIC_ASSISTANT
+                or entry.domain != "media_player"
+                or entry.disabled_by
+                or not entry.device_id
+            ):
+                continue
+            device = devices.async_get(entry.device_id)
+            if (
+                device is not None
+                and (device.manufacturer or "").lower() == MANUFACTURER.lower()
+                and "STUDIOART" in (device.model or "").upper()
+                and st.name in (device.name, device.name_by_user)
+            ):
+                matches.append(entry.entity_id)
+        return matches[0] if len(matches) == 1 else None
+
     async def async_play_media(
         self, media_type: MediaType | str, media_id: str, **kwargs: Any
     ) -> None:
@@ -366,7 +407,35 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
         media-source references (e.g. from `tts.speak` or the media browser)
         are resolved to the HTTP URL served by Home Assistant; the speaker
         then streams it via the documented `cmd url`.
+
+        An announcement while the speaker plays through its Sendspin player
+        goes to that player in Music Assistant instead, which mixes it over
+        the music (lowered, then restored) as it does on every Sendspin
+        speaker. Playing the URL here would take the output away from the
+        Sendspin player and stop the music.
         """
+        target = (
+            self._music_assistant_player() if kwargs.get(ATTR_MEDIA_ANNOUNCE) else None
+        )
+        if target:
+            state = self.hass.states.get(target)
+            if state is not None and state.state == MediaPlayerState.PLAYING:
+                data: dict[str, Any] = {
+                    ATTR_ENTITY_ID: target,
+                    ATTR_MEDIA_CONTENT_ID: media_id,
+                    ATTR_MEDIA_CONTENT_TYPE: media_type,
+                    ATTR_MEDIA_ANNOUNCE: True,
+                }
+                if extra := kwargs.get(ATTR_MEDIA_EXTRA):
+                    data[ATTR_MEDIA_EXTRA] = extra
+                await self.hass.services.async_call(
+                    "media_player",
+                    "play_media",
+                    data,
+                    blocking=True,
+                    context=self._context,
+                )
+                return
         if media_source.is_media_source_id(media_id):
             item = await media_source.async_resolve_media(
                 self.hass, media_id, self.entity_id

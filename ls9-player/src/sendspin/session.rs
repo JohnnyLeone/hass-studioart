@@ -28,7 +28,8 @@ const BURST_INTERVAL_US: i64 = 5_000_000;
 /// A `server/time` reply later than this ends the burst.
 const TIME_REPLY_TIMEOUT_US: i64 = 1_000_000;
 /// Playback is in steady state this long after a start from empty or a
-/// full clear (the spec's definition).
+/// full clear (the spec's definition), and delay samples wait as long after
+/// a clear from a time on, whose resend arrives as a burst.
 const STEADY_AFTER_US: i64 = 10_000_000;
 
 /// Formats we offer, in priority order: (bit depth). All PCM, 48 kHz,
@@ -214,6 +215,9 @@ pub struct Session {
     /// Controller commands the server accepts from us (latest
     /// `server/state`), empty while the controller role is inactive.
     controller_commands: Vec<String>,
+    /// Activities of the latest `server/activate`, until the caller took
+    /// them for admission (see `take_activation`).
+    activation: Option<Vec<String>>,
     /// Local time from which chunks count as steady state (10 s after a
     /// start or restart from empty, as the spec defines it).
     steady_from: i64,
@@ -264,6 +268,7 @@ impl Session {
             buffer,
             running: false,
             controller_commands: Vec::new(),
+            activation: None,
             steady_from: 0,
             next_policy: 0,
             next_summary: 0,
@@ -275,6 +280,30 @@ impl Session {
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// The server's identity (its static key, base64url), once known.
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    /// Activities declared by a `server/activate` since the last call: the
+    /// caller arbitrates every activation between connections.
+    pub fn take_activation(&mut self) -> Option<Vec<String>> {
+        self.activation.take()
+    }
+
+    /// Reject this connection (another one wins): `client/goodbye`
+    /// `concurrent_attempt`, then close.
+    pub fn reject(&mut self) {
+        self.goodbye("concurrent_attempt");
+    }
+
+    /// Close without a goodbye (a newer connection of the same server
+    /// supersedes this one; a goodbye would tell that server to stay away).
+    pub fn close_quietly(&mut self) {
+        self.phase = Phase::Closed;
+        self.out.push(Out::Close);
     }
 
     pub fn playback(&self) -> bool {
@@ -497,11 +526,11 @@ impl Session {
     }
 
     fn on_audio(&mut self, body: &[u8], now: i64) -> Result<(), Error> {
-        if body.len() < 12 {
-            return self.fail("audio chunk shorter than 13 bytes");
-        }
         if !self.playback() || !self.stream_active {
             return Ok(()); // discard outside an active playback stream
+        }
+        if body.len() < 12 {
+            return self.fail("audio chunk shorter than 13 bytes");
         }
         let Some(format) = self.format else {
             return Ok(());
@@ -574,9 +603,11 @@ impl Session {
             (Phase::Active, "stream/clear") => {
                 if self.stream_active && roles_include(p, "player") {
                     let from = p.get("from_timestamp").and_then(Value::as_i64);
-                    if from.is_none() {
-                        self.steady_from = now + STEADY_AFTER_US;
-                    }
+                    // A full clear restarts from empty, and a clear from a
+                    // time on makes the server resend what it had sent
+                    // ahead (an announcement mixed in): either way a burst
+                    // follows that is no steady-state delay.
+                    self.steady_from = now + STEADY_AFTER_US;
                     self.audio.push(Audio::Clear { from });
                 }
                 Ok(())
@@ -585,6 +616,9 @@ impl Session {
                 if self.stream_active && roles_include(p, "player") {
                     self.stream_active = false;
                     self.audio.push(Audio::End);
+                    // The output stops: the next stream starts from idle,
+                    // so the full lead time goes out before it can start.
+                    self.set_running(false)?;
                 }
                 Ok(())
             }
@@ -701,6 +735,7 @@ impl Session {
         }
         let was_playback = self.playback();
         self.activities = activities;
+        self.activation = Some(self.activities.clone());
         self.phase = Phase::Active;
         (self.log)(&format!(
             "sendspin: activated, activities {:?}, roles {:?}",
@@ -720,9 +755,13 @@ impl Session {
         if first {
             self.sync.next_burst = now;
             self.tick(now)?;
-        } else if self.player_active() && self.state_sent {
-            // A role (re)activation requires a fresh player state.
-            self.send_state()?;
+        } else if self.player_active() {
+            // A role (re)activation requires a fresh player state, at once
+            // once the clock is synchronized.
+            let synced = self.filter.lock().expect("filter").count >= 1;
+            if self.state_sent || synced {
+                self.send_state()?;
+            }
         }
         Ok(())
     }
@@ -779,7 +818,9 @@ impl Session {
             server_transmitted: t3,
             client_received: now,
         });
-        let _ = self.tick(now);
+        // The next request goes out on the next tick, stamped just before
+        // it is sent: stamping it with this reply's receive time would put
+        // the decrypt, parse and filter work between T1 and the send.
     }
 
     /// Drive clock synchronization and timing reports; call regularly

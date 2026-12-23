@@ -15,6 +15,7 @@ pub mod control;
 pub mod fake;
 pub mod fake_binder;
 pub mod json;
+pub mod luci;
 pub mod mdns;
 pub mod player;
 pub mod probe;
