@@ -96,7 +96,15 @@ class RevoxCoordinator(DataUpdateCoordinator[RevoxState]):
         if not changes:
             return
         registry = dr.async_get(self.hass)
-        device = registry.async_get_device(identifiers={(DOMAIN, self.unique_base)})
+        identifier = (DOMAIN, self.unique_base)
+        if hasattr(registry, "async_get_device_by_identifier"):
+            # Home Assistant 2026.10 and later: identifiers are unique per
+            # config entry, and async_get_device is deprecated.
+            device = registry.async_get_device_by_identifier(
+                identifier, self.config_entry.entry_id
+            )
+        else:
+            device = registry.async_get_device(identifiers={identifier})
         if device is not None:
             registry.async_update_device(device.id, **changes)
 

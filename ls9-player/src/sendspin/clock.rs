@@ -128,11 +128,7 @@ impl TimeFilter {
     }
 
     fn d(&self) -> f64 {
-        if self.use_drift {
-            self.drift
-        } else {
-            0.0
-        }
+        if self.use_drift { self.drift } else { 0.0 }
     }
 
     pub fn compute_server_time(&self, t_client: i64) -> i64 {

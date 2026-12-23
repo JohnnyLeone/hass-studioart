@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use super::clock::{Burst, Exchange, TimeFilter};
 use super::noise::{self, Identity, Transport};
 use crate::b64;
-use crate::json::{self, obj, strings, Value};
+use crate::json::{self, Value, obj, strings};
 
 /// Binary message types.
 const KIND_JSON: u8 = 0;

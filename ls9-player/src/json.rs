@@ -352,10 +352,8 @@ impl Parser<'_> {
             self.at += 1;
         }
         let text = std::str::from_utf8(&self.s[start..self.at]).unwrap_or("");
-        if !float {
-            if let Ok(n) = text.parse::<i64>() {
-                return Ok(Value::Int(n));
-            }
+        if !float && let Ok(n) = text.parse::<i64>() {
+            return Ok(Value::Int(n));
         }
         match text.parse::<f64>() {
             Ok(f) if f.is_finite() => Ok(Value::Float(f)),

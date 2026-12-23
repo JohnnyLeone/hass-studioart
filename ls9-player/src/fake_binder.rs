@@ -12,9 +12,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::binder::{Parcel, OBJECT_FLAGS, TYPE_HANDLE};
+use crate::binder::{OBJECT_FLAGS, Parcel, TYPE_HANDLE};
 use crate::player::Error;
-use crate::transport::{br, Command, Driver, Txn, TF_ONE_WAY};
+use crate::transport::{Command, Driver, TF_ONE_WAY, Txn, br};
 
 /// Handle the fake service manager gives out for `libre.sourceswitch`.
 pub const SERVICE_HANDLE: u32 = 7;
@@ -167,17 +167,18 @@ impl Kernel {
     fn transaction(&mut self, target: u32, code: u32, parcel: &Parcel) {
         self.put(br::NOOP);
         self.put(br::TRANSACTION_COMPLETE);
-        if target != 0 && self.listener.is_none() {
-            if let Some(&at) = parcel.offsets.first() {
-                let at = at as usize + 8;
-                let b = &parcel.data[at..at + 4];
-                let ptr = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                self.listener = Some(ptr);
-                for cmd in [br::INCREFS, br::ACQUIRE] {
-                    self.put(cmd);
-                    self.put(ptr);
-                    self.put(0);
-                }
+        if target != 0
+            && self.listener.is_none()
+            && let Some(&at) = parcel.offsets.first()
+        {
+            let at = at as usize + 8;
+            let b = &parcel.data[at..at + 4];
+            let ptr = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            self.listener = Some(ptr);
+            for cmd in [br::INCREFS, br::ACQUIRE] {
+                self.put(cmd);
+                self.put(ptr);
+                self.put(0);
             }
         }
         let reply = self.answer(target, code);
@@ -288,7 +289,7 @@ impl Driver for FakeBinder {
         let (start, bytes) = k
             .buffers
             .iter()
-            .find(|(&start, bytes)| ptr >= start && ptr < start + bytes.len() as u32)
+            .find(|&(&start, bytes)| ptr >= start && ptr < start + bytes.len() as u32)
             .ok_or_else(|| Error(format!("fake binder: no buffer at {ptr:#x}")))?;
         let at = (ptr - start) as usize;
         bytes

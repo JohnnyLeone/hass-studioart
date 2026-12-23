@@ -183,7 +183,7 @@ mod tests {
         assert_eq!((get(&p, 36), get(&p, 40)), (1 << 10, 0)); // format
         assert_eq!((get(&p, 68), get(&p, 72)), (1, 0)); // subformat
         assert_eq!(get(&p, 100), 0); // mask 3 untouched
-                                     // intervals start at 260: sample bits 32, frame bits 64, 2 ch, 48 kHz
+        // intervals start at 260: sample bits 32, frame bits 64, 2 ch, 48 kHz
         assert_eq!([get(&p, 260), get(&p, 264), get(&p, 268)], [32, 32, 4]);
         assert_eq!([get(&p, 272), get(&p, 276)], [64, 64]);
         assert_eq!([get(&p, 284), get(&p, 288)], [2, 2]);

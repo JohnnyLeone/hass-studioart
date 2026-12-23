@@ -1,8 +1,8 @@
 [package]
 name = "ls9-player"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.87"
+edition = "2024"
+rust-version = "1.100"
 license = "MIT"
 description = "Temporary audio player for the Libre LS9 module in the Revox STUDIOART A100"
 publish = false

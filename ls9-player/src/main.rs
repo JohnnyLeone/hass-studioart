@@ -43,7 +43,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: ls9-player probe | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] | --version");
+            eprintln!(
+                "usage: ls9-player probe | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] | --version"
+            );
             ExitCode::from(2)
         }
     }
@@ -103,8 +105,8 @@ mod ls9 {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use ls9_player::session::{self, play_tone, RunOptions, ToneOptions};
-    use ls9_player::supervisor::{recover, Tracker};
+    use ls9_player::session::{self, RunOptions, ToneOptions, play_tone};
+    use ls9_player::supervisor::{Tracker, recover};
     use ls9_player::sys::{self, AlsaOutput, LinuxBinder};
     use ls9_player::transport::BinderFocus;
     use ls9_player::wav::WavReader;

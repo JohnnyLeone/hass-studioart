@@ -21,7 +21,7 @@ use super::noise::Identity;
 use super::playout::{Playout, RATE};
 use super::session::{Audio, Config, Out, Session};
 use crate::mdns;
-use crate::player::{Error, Event, FocusEvents, Output, Player, State, DEFAULT_SOURCE};
+use crate::player::{DEFAULT_SOURCE, Error, Event, FocusEvents, Output, Player, State};
 use crate::websocket::{self, Event as WsEvent};
 
 const BLOCK_FRAMES: usize = 1024;

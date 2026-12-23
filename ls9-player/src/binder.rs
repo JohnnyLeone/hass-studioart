@@ -11,7 +11,7 @@
 //! - The service manager lookup does use the usual strict-mode word and
 //!   interface name.
 
-use crate::control::{parse_volume, Control};
+use crate::control::{Control, parse_volume};
 use crate::player::{Event, Reported};
 
 /// `libre.ISourceSwitch` transaction codes.

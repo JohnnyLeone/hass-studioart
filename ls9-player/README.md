@@ -202,6 +202,7 @@ Assistant then needs a new approval.
 | Playback | After approval, `stream/start` with 24-bit PCM, output claimed in 20 ms, first audio after Music Assistant's 1.4 s lead. About 10 s buffered, no late chunks, no snaps |
 | Speaker controls | Touch Pause/Resume and volume callbacks arrived during playback |
 | Sync correction | First build: about 100 dropped and 85 repeated frames per 10 s, the repeats from noise in the ALSA delay readings. With the 200 ms average: about 11 drops and almost no repeats per 10 s after the first 10 s, tracking about 23 ppm of drift |
+| Long run | 19 minutes until the stream ended normally (`stream/end`): no snaps, no late chunks, 10 s buffered throughout, 1,741 dropped and 152 repeated frames (about 15 drops per 10 s) |
 | Process | 5 threads, VmRSS 328 kB idle; binary 563,736 bytes |
 | Reconnects | A clean stop (SIGTERM) said goodbye and Music Assistant reconnected 0.1 s after the restart, still approved |
 
@@ -243,11 +244,14 @@ cargo run -- probe
 ./build-armv7.sh
 ```
 
-It builds in an emulated `linux/arm/v7` Alpine container, runs clippy, the
-tests, `selftest` and `probe` there, checks that `tone` fails cleanly
-without `/dev/binder`, and copies the binary to `ls9-player-armv7`.
-The binary is a static, non-PIE musl executable (ARMv7, EABI5,
-hard-float, about 560 KB with Sendspin):
+It builds in an emulated `linux/arm/v7` Alpine 3.25 container with
+Alpine's Rust 1.100 (the crate's `rust-version`, edition 2024), runs
+clippy, the tests, `selftest` and `probe` there, checks that `tone`,
+`supervise tone` and `play` fail cleanly without `/dev/binder`, and copies
+the binary to `ls9-player-armv7`. `.cargo/config.toml` makes Cargo pick
+dependency versions that build with that Rust, and `Cargo.lock` is
+committed. The binary is a static, non-PIE musl executable (ARMv7, EABI5,
+hard-float, about 550 KB with Sendspin):
 
 - static musl avoids the LS9's glibc 2.27 and its library set
 - non-PIE: QEMU's user-mode emulation crashed the static-PIE test binary

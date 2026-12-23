@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::alsa::{self, PcmConfig};
 use crate::player::{Error, Format, Output};
-use crate::transport::{encode, Command, Driver, BINDER_WRITE_READ};
+use crate::transport::{BINDER_WRITE_READ, Command, Driver, encode};
 
 #[cfg(target_env = "musl")]
 type OffT = i64;
@@ -28,7 +28,7 @@ struct PollFd {
     revents: c_short,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn mmap(
         addr: *mut c_void,

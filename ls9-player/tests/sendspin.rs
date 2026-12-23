@@ -218,11 +218,12 @@ fn client_hello_offers_pcm_24_and_16_bit_at_48_khz_unpaired() {
             .unwrap()
             > 0
     );
-    assert!(p
-        .get("supported_pair_methods")
-        .unwrap()
-        .get("pairing_psk")
-        .is_some());
+    assert!(
+        p.get("supported_pair_methods")
+            .unwrap()
+            .get("pairing_psk")
+            .is_some()
+    );
     assert_eq!(
         p.get("unpaired_access")
             .unwrap()
