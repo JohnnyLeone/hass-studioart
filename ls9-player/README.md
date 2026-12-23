@@ -215,10 +215,13 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   (`arrival - client_time(timestamp - send_ahead)`), over a 60 s window.
   `min_buffer_ms` starts at 300 and then follows the 99th percentile of
   that delay plus the local pipeline (110 ms: the 85 ms ALSA queue and one
-  1024-frame block) and a 30 ms margin, at least 150 ms. A new value is
+  1024-frame block) and a 30 ms margin, at least 150 ms. Chunks the
+  server sends faster than real time (less than half their length after
+  the previous one: a buffer refill after an announcement, a start or a
+  clear) give no sample. A new value is
   reported only after 30 s of samples, a rise after it held 5 s, a drop
   after 60 s, and nothing inside a ±20 % band. `required_lead_time_ms` is
-  1500 from idle (focus claim, controller unmute, ALSA) and 250 while the
+  2000 from idle (focus claim, controller unmute, ALSA) and 250 while the
   output plays, so a seek or track jump restarts faster
 - **Output delay**: `set_output_delay` is offered and the value is kept in
   `output_delay_ms` next to the identity, so it survives restarts as the
@@ -292,11 +295,12 @@ brings the music back without stopping, as on every Sendspin speaker.
 
 - **To the Music Assistant player**: mixed over the music as above.
 - **To the Home Assistant integration's media player**: Home Assistant's
-  `tts.speak` marks the call as an announcement. While the speaker plays
-  through its Sendspin player, the integration hands it to that player in
+  `tts.speak` marks the call as an announcement. Whenever the speaker's
+  Sendspin player is available, the integration hands it to that player in
   Music Assistant (found by manufacturer Revox, a STUDIOART model and the
-  speaker's name), so it is mixed in too. Otherwise the speaker plays the
-  URL itself (Libre source 17).
+  speaker's name): with its chime and announcement volume, mixed in while
+  music plays. Otherwise the speaker plays the URL itself (Libre source 17,
+  no chime, the current volume).
 - Send it to one of the two, not both (an area or device target reaches
   both): both paths then compete for the single output.
 

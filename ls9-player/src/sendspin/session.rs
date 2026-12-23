@@ -80,8 +80,9 @@ impl Default for Config {
             software_version: format!("ls9-player {}", env!("CARGO_PKG_VERSION")),
             // About 10 s of 24-bit stereo at 48 kHz.
             buffer_capacity: 3_000_000,
-            // Focus claim, controller unmute (0.6-0.9 s) and ALSA buffer.
-            required_lead_time_ms: 1500,
+            // Focus claim, PCM open (up to 0.5 s seen), controller unmute
+            // (0.6-0.9 s) and the ALSA buffer: 1.5 s cut first words.
+            required_lead_time_ms: 2000,
             // ALSA queue (4 x 1024 frames, 85 ms), a block, scheduling.
             running_lead_time_ms: 250,
             min_buffer_ms: 300,
@@ -221,6 +222,8 @@ pub struct Session {
     /// Local time from which chunks count as steady state (10 s after a
     /// start or restart from empty, as the spec defines it).
     steady_from: i64,
+    /// Server transmit time of the previous chunk, to tell bursts.
+    last_transmit: Option<i64>,
     next_policy: i64,
     next_summary: i64,
     out: Vec<Out>,
@@ -270,6 +273,7 @@ impl Session {
             controller_commands: Vec::new(),
             activation: None,
             steady_from: 0,
+            last_transmit: None,
             next_policy: 0,
             next_summary: 0,
             out: Vec::new(),
@@ -549,7 +553,23 @@ impl Session {
                     .then(|| filter.compute_client_time(timestamp - i64::from(send_ahead)));
                 let delay_us = i64::from(self.config.output_delay_ms) * 1000;
                 let play_at = filter.compute_client_time(timestamp - delay_us);
-                let steady = now >= self.steady_from;
+                // A chunk sent less than half its own length after the
+                // previous one belongs to a burst (the server filling its
+                // buffer after a start, a clear or an announcement): its
+                // queueing is no steady-state delay.
+                let frames = data.len() / format.frame_bytes();
+                let rate = i64::from(format.sample_rate.max(1));
+                let duration_us = frames as i64 * 1_000_000 / rate;
+                let sent = (send_ahead != 0 && send_ahead != u32::MAX)
+                    .then(|| timestamp - i64::from(send_ahead));
+                let burst = matches!(
+                    (sent, self.last_transmit),
+                    (Some(t), Some(last)) if t - last < duration_us / 2
+                );
+                if sent.is_some() {
+                    self.last_transmit = sent;
+                }
+                let steady = now >= self.steady_from && !burst;
                 self.stats
                     .chunk(now, transmitted, play_at, data.len(), steady);
             }

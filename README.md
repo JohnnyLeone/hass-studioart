@@ -110,12 +110,14 @@ For this to work the speaker must be able to reach your Home Assistant URL
 current source like any other stream; there is no automatic pause/resume.
 
 **With the Sendspin player** ([ls9-player](ls9-player/README.md#announcements-tts)):
-while the speaker plays through its Sendspin player in Music Assistant, an
+whenever the speaker's Sendspin player is available in Music Assistant, an
 announcement sent to this media player goes to that Music Assistant player
-instead, which mixes it over the music (lowered, then restored) without
-stopping it. The integration finds that player by its device (manufacturer
-Revox, a STUDIOART model and the speaker's name) and falls back to playing
-the URL when there is no single match or Sendspin is not playing. Target
+instead. Music Assistant plays its chime, applies its announcement volume
+and, while music plays, mixes the speech over it (lowered, then restored)
+without stopping it. The integration finds that player by its device
+(manufacturer Revox, a STUDIOART model and the speaker's name) and falls
+back to playing the URL when there is no single match or the player is
+unavailable (no chime, the speaker's current volume). Target
 either this media player or the Music Assistant one, not both (an area or
 device target reaches both).
 

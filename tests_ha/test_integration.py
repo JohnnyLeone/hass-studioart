@@ -847,14 +847,28 @@ async def test_announcement_goes_to_the_playing_sendspin_player(hass, client, en
     client.play_url.assert_not_awaited()
 
 
-async def test_announcement_plays_here_when_sendspin_is_idle(hass, client, entry):
+async def test_announcement_goes_to_an_idle_sendspin_player_too(hass, client, entry):
+    """Idle or off: Music Assistant still plays its chime at its volume."""
     await _setup(hass, entry)
     player = _entity_id(hass, "media_player", "media_player")
     ma = _add_music_assistant_player(hass)
-    hass.states.async_set(ma, "idle")
+    for idle in ("idle", "off", "paused"):
+        hass.states.async_set(ma, idle)
+        calls = await _play_media(hass, player, announce=True)
+        assert [c["entity_id"] for c in calls] == [ma], idle
+    client.play_url.assert_not_awaited()
 
-    assert await _play_media(hass, player, announce=True) == []
-    client.play_url.assert_awaited_once_with(TTS_URL)
+
+async def test_announcement_plays_here_when_sendspin_is_unavailable(
+    hass, client, entry
+):
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    ma = _add_music_assistant_player(hass)
+    for gone in ("unavailable", "unknown"):
+        hass.states.async_set(ma, gone)
+        assert await _play_media(hass, player, announce=True) == []
+    assert client.play_url.await_count == 2
 
 
 async def test_plain_media_and_unclear_matches_play_here(hass, client, entry):
