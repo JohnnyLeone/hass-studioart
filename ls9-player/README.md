@@ -171,16 +171,13 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   (`client_id`) is kept in the state directory with mode 0600, on the
   persistent `/lsync` partition by default, so the approval survives
   reboots
-- **One player with AirPlay**: `client/hello` carries the speaker's own
-  name (status JSON `Name` from port 50007) and the MAC address of the
-  active interface (`device_info.mac_address`). Music Assistant ties
-  protocols to a device by MAC: a Sendspin client that reports a hardware
-  MAC on its first connection joins the existing player of that device as
-  an audio protocol, next to AirPlay, instead of becoming a player of its
-  own. Music Assistant also holds the speaker's Wi-Fi MAC for its AirPlay
-  player (resolved by ARP; AirPlay itself reports the Ethernet MAC as its
-  `deviceid`). A key Music Assistant already filed as a separate player
-  keeps that player, so linking needs a new key
+- **Device identity**: `client/hello` carries the speaker's own name
+  (status JSON `Name` from port 50007) and a hardware MAC address
+  (`device_info.mac_address`). It is the Ethernet MAC even when the
+  speaker runs on Wi-Fi, because that is the device id AirPlay reports
+  (`deviceid`, the RAOP name prefix) and the MAC Music Assistant keeps for
+  the speaker's AirPlay player. Without an Ethernet MAC, the first
+  interface that is up and has a hardware MAC is used
 - **Unpaired access**: Music Assistant's operator approves the player once
   per identity; then it activates playback. Pairing is not implemented and
   is answered with `pair/abort`
@@ -216,11 +213,34 @@ other roles, output delay calibration through the controller and the
 Kleernet partner (matters when grouping with other Sendspin speakers), and
 start at boot.
 
-In Music Assistant, an unapproved Sendspin protocol counts as needing
-setup and offers no controls. Once approved, the player's Volume and Mute
-controls offer "Follow protocol"; Music Assistant's AirPlay protocol has
-no native volume for the A100, so commands then go to Sendspin, which sets
-the speaker's own volume for every source.
+### Music Assistant shows two players
+
+Music Assistant lists the speaker twice: its AirPlay player and a
+separate player for this Sendspin client. This is how Music Assistant
+works, not something the client can fix:
+
+- A Music Assistant player has one Sendspin output. Music Assistant's
+  AirPlay provider fills it for every AirPlay device with its own
+  Sendspin bridge (a server-side client that feeds AirPlay). The bridge
+  can be switched off under the player's output protocols but not
+  removed, and its stored record still counts as the player's Sendspin
+  output.
+- A protocol that rides on another, like the bridge, waits while the
+  player already has a Sendspin output. A native client does not wait: it
+  becomes a player of its own. Only the Cast provider adopts a client that
+  connected by itself; AirPlay does not.
+- AirPlay is found and bridged right after Music Assistant starts, so the
+  bridge is attached before this client connects.
+
+Matching identifiers (name, Ethernet MAC) are therefore not enough to
+merge the two. Use the Sendspin player for Music Assistant (native volume
+and mute); phones keep using AirPlay on the speaker directly. A native
+client taking over the bridge of the same device would need a change in
+Music Assistant.
+
+In Music Assistant, an unapproved Sendspin player counts as needing
+setup and offers no controls. Once approved, it offers volume and mute,
+which set the speaker's own volume for every source.
 
 ### First runs (2026-12-23)
 
@@ -236,13 +256,16 @@ the speaker's own volume for every source.
 | Process | 5 threads, VmRSS 328 kB idle; binary 563,736 bytes |
 | Reconnects | A clean stop (SIGTERM) said goodbye and Music Assistant reconnected 0.1 s after the restart, still approved |
 
-**One player, native volume and mute (2026-12-23).** With a new key in
-`/lsync`, the player sent its name and MAC address. Music Assistant listed
-Sendspin as a second protocol of the speaker's existing AirPlay player.
-After the operator approved it, Music Assistant declared `playback`; its
-volume slider sent 10, 8, 10, 28, 24 and 22, each set on the speaker and
-confirmed by the speaker's push about 0.1 s later. Mute set 0 and unmute
-restored 22. The key was reused after a restart.
+**Native volume and mute (2026-12-23).** With a new key in `/lsync`, the
+player sent its name and MAC address. After the operator approved it,
+Music Assistant declared `playback`; its volume slider sent 10, 8, 10, 28,
+24 and 22, each set on the speaker and confirmed by the speaker's push
+about 0.1 s later. Mute set 0 and unmute restored 22. The key was reused
+after a restart. The Sendspin protocol that first appeared on the
+speaker's AirPlay player was Music Assistant's AirPlay bridge, not this
+client, which stayed a player of its own (see
+[Music Assistant shows two players](#music-assistant-shows-two-players)).
+Reporting the Ethernet MAC instead of the Wi-Fi MAC did not change that.
 
 Two fixes came out of these runs: a plain HTTP request to port 8928 had
 replaced the live session, so a connection now replaces it only after a

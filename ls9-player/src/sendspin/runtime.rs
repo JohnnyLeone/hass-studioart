@@ -85,26 +85,55 @@ enum ControlMsg {
     Shutdown,
 }
 
-/// MAC address of the first interface that is up and has a hardware
-/// (globally administered, unicast) address. Entries are
-/// `(name, operstate, address)` as in `/sys/class/net`.
+/// Interface whose MAC names the device. Libre uses the Ethernet MAC as the
+/// LS9's device id, also on Wi-Fi: it is the AirPlay `deviceid` and the
+/// prefix of the RAOP name, so Music Assistant files the speaker's AirPlay
+/// player under it.
+const DEVICE_ID_INTERFACE: &str = "eth0";
+
+fn hardware_mac(mac: &str) -> Option<String> {
+    let mac = mac.trim().to_lowercase();
+    let first = u8::from_str_radix(mac.get(..2)?, 16).ok()?;
+    let valid = mac.len() == 17
+        && first & 0b11 == 0
+        && mac != "00:00:00:00:00:00"
+        && mac
+            .split(':')
+            .all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
+    valid.then_some(mac)
+}
+
+/// The MAC address that identifies the speaker to Music Assistant: the
+/// Ethernet interface's hardware address, which AirPlay reports as the
+/// device id, whether or not a cable is plugged in. Without one, the first
+/// interface that is up with a hardware (globally administered, unicast)
+/// address. Entries are `(name, operstate, address)` as in `/sys/class/net`.
+///
+/// The Sendspin spec describes `device_info.mac_address` as the MAC of the
+/// interface the connection uses. Music Assistant uses it to tie the client
+/// to the device's other protocols, which the device id does reliably; the
+/// Wi-Fi MAC only matches when Music Assistant's ARP lookup sees the speaker.
 pub fn pick_mac(entries: &[(String, String, String)]) -> Option<String> {
+    if let Some(mac) = entries
+        .iter()
+        .find(|(name, _, _)| name == DEVICE_ID_INTERFACE)
+        .and_then(|(_, _, mac)| hardware_mac(mac))
+    {
+        return Some(mac);
+    }
     let mut sorted: Vec<&(String, String, String)> = entries.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     sorted.into_iter().find_map(|(name, state, mac)| {
-        let mac = mac.trim().to_lowercase();
-        let first = u8::from_str_radix(mac.get(..2)?, 16).ok()?;
-        let valid = mac.len() == 17
-            && first & 0b11 == 0
-            && mac != "00:00:00:00:00:00"
-            && mac
-                .split(':')
-                .all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok());
-        (name != "lo" && state.trim() == "up" && valid).then_some(mac)
+        if name != "lo" && state.trim() == "up" {
+            hardware_mac(mac)
+        } else {
+            None
+        }
     })
 }
 
-/// The MAC address of the active interface, from `/sys/class/net`.
+/// The speaker's identifying MAC address (see [`pick_mac`]), from
+/// `/sys/class/net`.
 pub fn detect_mac() -> Option<String> {
     let entries: Vec<(String, String, String)> = std::fs::read_dir("/sys/class/net")
         .ok()?
@@ -694,11 +723,21 @@ mod tests {
     }
 
     #[test]
-    fn picks_the_hardware_mac_of_an_interface_that_is_up() {
+    fn prefers_the_ethernet_device_id_even_when_the_cable_is_out() {
         let entries = [
             entry("lo", "unknown", "00:00:00:00:00:00"),
             entry("eth0", "down", "00:11:22:33:44:55"),
             entry("p2p0", "down", "02:11:22:33:44:66"),
+            entry("wlan0", "up", "00:AA:BB:CC:DD:EE"),
+        ];
+        assert_eq!(pick_mac(&entries), Some("00:11:22:33:44:55".into()));
+    }
+
+    #[test]
+    fn falls_back_to_the_hardware_mac_of_an_interface_that_is_up() {
+        let entries = [
+            entry("lo", "unknown", "00:00:00:00:00:00"),
+            entry("eth0", "down", "02:11:22:33:44:55"), // locally administered
             entry("wlan0", "up", "00:AA:BB:CC:DD:EE"),
         ];
         assert_eq!(pick_mac(&entries), Some("00:aa:bb:cc:dd:ee".into()));
