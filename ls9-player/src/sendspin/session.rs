@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use super::clock::{Burst, Exchange, TimeFilter};
 use super::noise::{self, Identity, Transport};
+use super::stats::{BufferPolicy, LinkStats};
 use crate::b64;
 use crate::json::{self, Value, obj, strings};
 
@@ -26,6 +27,9 @@ const MAX_REASSEMBLED: usize = 1 << 20;
 const BURST_INTERVAL_US: i64 = 5_000_000;
 /// A `server/time` reply later than this ends the burst.
 const TIME_REPLY_TIMEOUT_US: i64 = 1_000_000;
+/// Playback is in steady state this long after a start from empty or a
+/// full clear (the spec's definition).
+const STEADY_AFTER_US: i64 = 10_000_000;
 
 /// Formats we offer, in priority order: (bit depth). All PCM, 48 kHz,
 /// stereo, the LS9 output's own rate.
@@ -40,8 +44,23 @@ pub struct Config {
     pub software_version: String,
     /// Bytes of outstanding audio chunks the player can hold.
     pub buffer_capacity: i64,
+    /// Lead the player needs to start a stream from idle (claim, PCM
+    /// open, controller unmute).
     pub required_lead_time_ms: i64,
+    /// Lead it needs while its output runs: a `stream/clear` then only
+    /// waits for the ALSA queue.
+    pub running_lead_time_ms: i64,
+    /// `min_buffer_ms` until the arrival delays have been measured.
     pub min_buffer_ms: i64,
+    /// Lowest `min_buffer_ms` ever reported.
+    pub min_buffer_floor_ms: i64,
+    /// Audio queued locally ahead of playback (ALSA queue plus one render
+    /// block); part of every buffer the player needs.
+    pub pipeline_ms: i64,
+    /// Delay after the speaker's output, persisted by the caller.
+    pub output_delay_ms: u16,
+    /// Offer `set_output_delay` (the caller can persist it).
+    pub output_delay_settable: bool,
     /// MAC address of the interface the connection uses, as
     /// `aa:bb:cc:dd:ee:ff`. Music Assistant links the player to the other
     /// protocols of the same device (AirPlay) by it.
@@ -62,7 +81,13 @@ impl Default for Config {
             buffer_capacity: 3_000_000,
             // Focus claim, controller unmute (0.6-0.9 s) and ALSA buffer.
             required_lead_time_ms: 1500,
+            // ALSA queue (4 x 1024 frames, 85 ms), a block, scheduling.
+            running_lead_time_ms: 250,
             min_buffer_ms: 300,
+            min_buffer_floor_ms: 150,
+            pipeline_ms: 110,
+            output_delay_ms: 0,
+            output_delay_settable: false,
             mac_address: None,
             controls: false,
         }
@@ -72,6 +97,9 @@ impl Default for Config {
 /// A player command from the server, for the speaker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// `set_output_delay`, already applied to the reported state; the
+    /// caller persists it and moves playback.
+    OutputDelay(u16),
     Volume(u8),
     Mute(bool),
 }
@@ -178,6 +206,16 @@ pub struct Session {
     volume: Option<(u8, bool)>,
     commands: Vec<Command>,
     pub server_name: String,
+    /// Network timing of this connection.
+    pub stats: LinkStats,
+    buffer: BufferPolicy,
+    /// The output is claimed and playing (lower lead time).
+    running: bool,
+    /// Local time from which chunks count as steady state (10 s after a
+    /// start or restart from empty, as the spec defines it).
+    steady_from: i64,
+    next_policy: i64,
+    next_summary: i64,
     out: Vec<Out>,
     audio: Vec<Audio>,
     log: fn(&str),
@@ -190,6 +228,11 @@ impl Session {
         filter: Arc<Mutex<TimeFilter>>,
         log: fn(&str),
     ) -> Self {
+        let buffer = BufferPolicy::new(
+            config.min_buffer_ms,
+            config.min_buffer_floor_ms,
+            config.pipeline_ms * 1000,
+        );
         Session {
             config,
             identity,
@@ -214,6 +257,12 @@ impl Session {
             volume: None,
             commands: Vec::new(),
             server_name: String::new(),
+            stats: LinkStats::default(),
+            buffer,
+            running: false,
+            steady_from: 0,
+            next_policy: 0,
+            next_summary: 0,
             out: Vec::new(),
             audio: Vec::new(),
             log,
@@ -415,13 +464,13 @@ impl Session {
                 };
                 self.on_message(&msg, now)
             }
-            KIND_AUDIO => self.on_audio(body),
+            KIND_AUDIO => self.on_audio(body, now),
             // Binary types of roles we don't implement are ignored.
             _ => Ok(()),
         }
     }
 
-    fn on_audio(&mut self, body: &[u8]) -> Result<(), Error> {
+    fn on_audio(&mut self, body: &[u8], now: i64) -> Result<(), Error> {
         if body.len() < 12 {
             return self.fail("audio chunk shorter than 13 bytes");
         }
@@ -432,9 +481,23 @@ impl Session {
             return Ok(());
         };
         let timestamp = i64::from_be_bytes(body[..8].try_into().expect("8 bytes"));
+        let send_ahead = u32::from_be_bytes(body[8..12].try_into().expect("4 bytes"));
         let data = &body[12..];
         if !data.len().is_multiple_of(format.frame_bytes()) {
             return self.fail("audio chunk with a partial frame");
+        }
+        {
+            let filter = self.filter.lock().expect("filter");
+            if filter.count >= 1 {
+                // 0 and u32::MAX mean no lead was measured.
+                let transmitted = (send_ahead != 0 && send_ahead != u32::MAX)
+                    .then(|| filter.compute_client_time(timestamp - i64::from(send_ahead)));
+                let delay_us = i64::from(self.config.output_delay_ms) * 1000;
+                let play_at = filter.compute_client_time(timestamp - delay_us);
+                let steady = now >= self.steady_from;
+                self.stats
+                    .chunk(now, transmitted, play_at, data.len(), steady);
+            }
         }
         self.audio.push(Audio::Chunk {
             timestamp,
@@ -481,10 +544,13 @@ impl Session {
                 self.on_time(p, now);
                 Ok(())
             }
-            (Phase::Active, "stream/start") => self.on_stream_start(p),
+            (Phase::Active, "stream/start") => self.on_stream_start(p, now),
             (Phase::Active, "stream/clear") => {
                 if self.stream_active && roles_include(p, "player") {
                     let from = p.get("from_timestamp").and_then(Value::as_i64);
+                    if from.is_none() {
+                        self.steady_from = now + STEADY_AFTER_US;
+                    }
                     self.audio.push(Audio::Clear { from });
                 }
                 Ok(())
@@ -611,7 +677,7 @@ impl Session {
         Ok(())
     }
 
-    fn on_stream_start(&mut self, p: &Value) -> Result<(), Error> {
+    fn on_stream_start(&mut self, p: &Value, now: i64) -> Result<(), Error> {
         let Some(player) = p.get("player") else {
             return Ok(());
         };
@@ -635,6 +701,10 @@ impl Session {
             ));
         }
         self.format = Some(format);
+        if !self.stream_active {
+            self.stats.stream_started();
+            self.steady_from = now + STEADY_AFTER_US;
+        }
         self.stream_active = true;
         self.audio.push(Audio::Start(format));
         Ok(())
@@ -662,11 +732,13 @@ impl Session {
         let _ = self.tick(now);
     }
 
-    /// Drive clock synchronization; call regularly (every 10-50 ms).
+    /// Drive clock synchronization and timing reports; call regularly
+    /// (every 10-50 ms).
     pub fn tick(&mut self, now: i64) -> Result<(), Error> {
         if self.phase != Phase::Active {
             return Ok(());
         }
+        self.timing(now)?;
         if let Some(sent) = self.sync.pending {
             if now - sent > TIME_REPLY_TIMEOUT_US {
                 self.sync.pending = None;
@@ -678,6 +750,7 @@ impl Session {
         if self.sync.burst.done() {
             if let Some(best) = self.sync.burst.result() {
                 self.filter.lock().expect("filter").update(best);
+                self.stats.time_exchange(now, 2 * best.max_error());
             }
             self.sync.burst = Burst::default();
             self.sync.next_burst = self.sync.burst_started + BURST_INTERVAL_US;
@@ -698,6 +771,71 @@ impl Session {
         Ok(())
     }
 
+    /// Once a second: adapt `min_buffer_ms`. Every 10 s while a stream
+    /// runs: log the network numbers.
+    fn timing(&mut self, now: i64) -> Result<(), Error> {
+        if now >= self.next_policy {
+            self.next_policy = now + 1_000_000;
+            self.stats.delay.prune(now);
+            let before = self.buffer.reported_ms();
+            if let Some(ms) = self.buffer.update(now, &self.stats.delay) {
+                (self.log)(&format!(
+                    "net: min_buffer {before} -> {ms} ms (arrival delay p99 {:.1} ms)",
+                    self.stats.delay.percentile(99).unwrap_or(0) as f64 / 1000.0
+                ));
+                if self.state_sent && self.player_active() {
+                    self.send_state()?;
+                }
+            }
+        }
+        if self.stream_active && now >= self.next_summary {
+            if self.next_summary != 0 {
+                let s = self.stats.summary(now);
+                let error = self.filter.lock().expect("filter").error_us();
+                (self.log)(&format!(
+                    "net: {:.0} chunks/s {:.0} kbit/s, delay p50 {:.1} p99 {:.1} max {:.1} ms, \
+                     lead min {:.0} ms, rtt p50 {:.1} max {:.1} ms, clock ±{:.0} µs, \
+                     min_buffer {} ms",
+                    s.chunks_per_s,
+                    s.kbit_per_s,
+                    s.delay_p50_ms,
+                    s.delay_p99_ms,
+                    s.delay_max_ms,
+                    s.lead_min_ms,
+                    s.round_trip_p50_ms,
+                    s.round_trip_max_ms,
+                    error,
+                    self.buffer.reported_ms()
+                ));
+            } else {
+                self.stats.summary(now);
+            }
+            self.next_summary = now + 10_000_000;
+        } else if !self.stream_active {
+            self.next_summary = 0;
+        }
+        Ok(())
+    }
+
+    /// The output is claimed and playing, or not any more. While it runs,
+    /// a restart only waits for the ALSA queue, so the lead time reported
+    /// drops; it goes back up before the next stream starts from idle.
+    pub fn set_running(&mut self, running: bool) -> Result<(), Error> {
+        if self.running == running {
+            return Ok(());
+        }
+        self.running = running;
+        if self.state_sent && self.player_active() {
+            self.send_state()?;
+        }
+        Ok(())
+    }
+
+    /// Current `min_buffer_ms` report.
+    pub fn min_buffer_ms(&self) -> i64 {
+        self.buffer.reported_ms()
+    }
+
     fn after_sync(&mut self) -> Result<(), Error> {
         let synced = self.filter.lock().expect("filter").count >= 1;
         if synced && !self.state_sent && self.player_active() {
@@ -715,12 +853,12 @@ impl Session {
             }
         }
         player.extend([
-            ("output_delay_ms", 0i64.into()),
             (
-                "required_lead_time_ms",
-                self.config.required_lead_time_ms.into(),
+                "output_delay_ms",
+                i64::from(self.config.output_delay_ms).into(),
             ),
-            ("min_buffer_ms", self.config.min_buffer_ms.into()),
+            ("required_lead_time_ms", self.lead_time_ms().into()),
+            ("min_buffer_ms", self.buffer.reported_ms().into()),
             ("supported_commands", strings(self.offered_commands())),
         ]);
         let state = obj(vec![("available", true.into()), ("player", obj(player))]);
@@ -733,10 +871,24 @@ impl Session {
     /// speaker's volume is known and can be set (the spec requires `volume`
     /// and `muted` in the state whenever they are offered).
     fn offered_commands(&self) -> &'static [&'static str] {
-        if self.config.controls && self.volume.is_some() {
-            &["volume", "mute"]
+        match (
+            self.config.controls && self.volume.is_some(),
+            self.config.output_delay_settable,
+        ) {
+            (true, true) => &["volume", "mute", "set_output_delay"],
+            (true, false) => &["volume", "mute"],
+            (false, true) => &["set_output_delay"],
+            (false, false) => &[],
+        }
+    }
+
+    fn lead_time_ms(&self) -> i64 {
+        if self.running {
+            self.config
+                .running_lead_time_ms
+                .min(self.config.required_lead_time_ms)
         } else {
-            &[]
+            self.config.required_lead_time_ms
         }
     }
 
@@ -779,6 +931,17 @@ impl Session {
             "mute" => match player.get("mute").and_then(Value::as_bool) {
                 Some(m) => self.commands.push(Command::Mute(m)),
                 None => return self.fail("server/command mute without a boolean"),
+            },
+            "set_output_delay" => match player.get("output_delay_ms").and_then(Value::as_i64) {
+                Some(ms @ 0..=5000) => {
+                    let ms = ms as u16;
+                    self.commands.push(Command::OutputDelay(ms));
+                    if ms != self.config.output_delay_ms {
+                        self.config.output_delay_ms = ms;
+                        self.send_state()?;
+                    }
+                }
+                _ => return self.fail("server/command set_output_delay out of range"),
             },
             _ => {}
         }

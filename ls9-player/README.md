@@ -202,16 +202,43 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   the speaker while muted unmutes
 - **Speaker controls**: touch Pause/Resume mutes and resumes in sync; an
   AirPlay takeover makes the player leave its group
+- **Timing parameters** (`src/sendspin/stats.rs`): every chunk's arrival
+  delay is measured from its `send_ahead`, as the spec defines it
+  (`arrival - client_time(timestamp - send_ahead)`), over a 60 s window.
+  `min_buffer_ms` starts at 300 and then follows the 99th percentile of
+  that delay plus the local pipeline (110 ms: the 85 ms ALSA queue and one
+  1024-frame block) and a 30 ms margin, at least 150 ms. A new value is
+  reported only after 30 s of samples, a rise after it held 5 s, a drop
+  after 60 s, and nothing inside a ±20 % band. `required_lead_time_ms` is
+  1500 from idle (focus claim, controller unmute, ALSA) and 250 while the
+  output plays, so a seek or track jump restarts faster
+- **Output delay**: `set_output_delay` is offered and the value is kept in
+  `output_delay_ms` next to the identity, so it survives restarts as the
+  spec requires. Playback runs that much ahead of the timeline, for
+  Music Assistant's calibration or a manual offset
+- **Connection health**: after the upgrade the socket has a 30 s read
+  timeout (the server answers a time burst every 5 s, so silence that long
+  means the link is dead), a 5 s write timeout, TCP keepalive (10 s idle,
+  3 probes 3 s apart) and the DSCP EF mark, which puts the player's time
+  requests in the Wi-Fi voice queue. A failed send ends the connection at
+  once. Reads go through a 64 KiB buffer instead of one syscall per
+  WebSocket header field
+- **Logs**: every 10 s while streaming, a `net:` line with chunks/s,
+  kbit/s, arrival delay (p50, p99, max), the smallest lead a chunk
+  arrived with, the time-sync round trip and the clock error; an
+  `audio: underrun` line when the buffer runs dry; and at the end of every
+  session its length, how long before the end the last message arrived,
+  the WebSocket close code and reason, and the cause in words (dead link,
+  TCP closed without a WebSocket close, reset)
 
 Power is not part of Sendspin. The Home Assistant integration's media
 player offers turn on/off with an assumed state (V44 never reports its
 power state, [details](../docs/HARDWARE.md#power-actions-on-v44)); Music
 Assistant can use it as the speaker's power control.
 
-Not yet: pairing and re-handshake,
-other roles, output delay calibration through the controller and the
-Kleernet partner (matters when grouping with other Sendspin speakers), and
-start at boot.
+Not yet: pairing and re-handshake, other roles, measuring the speaker's
+own delay after the ALSA output (DSP and the Kleernet partner; matters when
+grouping with other Sendspin speakers), and start at boot.
 
 ### Music Assistant shows two players
 

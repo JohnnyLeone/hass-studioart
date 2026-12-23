@@ -517,3 +517,164 @@ fn commands_not_offered_are_ignored_and_bad_values_close() {
     let bad = r#"{"type":"server/command","payload":{"player":{"command":"volume","volume":101}}}"#;
     assert!(s.send_raw(0, bad.as_bytes(), 0).is_err());
 }
+
+fn chunk_ahead(timestamp: i64, send_ahead: u32, data: &[u8]) -> Vec<u8> {
+    let mut body = timestamp.to_be_bytes().to_vec();
+    body.extend_from_slice(&send_ahead.to_be_bytes());
+    body.extend_from_slice(data);
+    body
+}
+
+const START_16: &str = r#"{"type":"stream/start","payload":{"server_transmitted":5,"player":{"codec":"pcm","sample_rate":48000,"channels":2,"bit_depth":16}}}"#;
+
+#[test]
+fn chunks_measure_arrival_delay_and_lead_from_send_ahead() {
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    s.send(START_16, 1_400_000);
+    // The burst that fills the buffer is no steady state: no delay sample.
+    s.send_raw(4, &chunk_ahead(2_500_000, 900_000, &[0u8; 8]), 1_450_000)
+        .unwrap();
+    assert!(s.session.stats.delay.is_empty());
+    // 10 s later: server clock is 1_000_005 µs ahead. Sent at server 12.5 s
+    // (local 11_499_995), arrives at local 11_503_000: 3_005 µs on the way.
+    // Plays at server 13 s (local 11_999_995): 496_995 µs of lead.
+    s.send_raw(4, &chunk_ahead(13_000_000, 500_000, &[0u8; 8]), 11_503_000)
+        .unwrap();
+    // Saturated send_ahead values are no delay samples.
+    s.send_raw(4, &chunk_ahead(13_000_100, 0, &[0u8; 8]), 11_503_100)
+        .unwrap();
+    s.send_raw(4, &chunk_ahead(13_000_200, u32::MAX, &[0u8; 8]), 11_503_200)
+        .unwrap();
+    let stats = &s.session.stats;
+    assert_eq!((stats.chunks, stats.unmeasured, stats.bytes), (4, 2, 32));
+    assert_eq!(stats.delay.len(), 1);
+    let delay = stats.delay.max().unwrap();
+    assert!((delay - 3_005).abs() <= 2, "{delay}");
+    let lead = stats.lead.max().unwrap();
+    assert!((lead - 496_995).abs() <= 2, "{lead}");
+}
+
+fn settable() -> Config {
+    Config {
+        output_delay_settable: true,
+        output_delay_ms: 40,
+        ..Config::default()
+    }
+}
+
+#[test]
+fn output_delay_is_reported_settable_and_validated() {
+    let (mut s, _) = Server::connect_with(settable());
+    let state = player_state(&s.activate_and_sync());
+    assert_eq!(
+        state.get("output_delay_ms").and_then(Value::as_i64),
+        Some(40)
+    );
+    assert_eq!(
+        state.get("supported_commands").unwrap(),
+        &json::strings(&["set_output_delay"])
+    );
+    s.send(
+        r#"{"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":120}}}"#,
+        0,
+    );
+    assert_eq!(s.session.take_commands(), [Command::OutputDelay(120)]);
+    let state = player_state(&s.receive());
+    assert_eq!(
+        state.get("output_delay_ms").and_then(Value::as_i64),
+        Some(120)
+    );
+    // The output delay moves the lead of the chunks measured after it.
+    s.send(START_16, 1_400_000);
+    s.send_raw(4, &chunk_ahead(3_000_000, 500_000, &[0u8; 8]), 1_503_000)
+        .unwrap();
+    let lead = s.session.stats.lead.max().unwrap();
+    assert!((lead - 376_995).abs() <= 2, "{lead}");
+
+    let bad = r#"{"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":5001}}}"#;
+    assert!(s.send_raw(0, bad.as_bytes(), 0).is_err());
+}
+
+#[test]
+fn output_delay_is_not_offered_unless_it_can_be_kept() {
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    s.send(
+        r#"{"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":120}}}"#,
+        0,
+    );
+    assert!(s.session.take_commands().is_empty());
+}
+
+#[test]
+fn lead_time_drops_while_the_output_runs_and_returns_after() {
+    let (mut s, _) = Server::connect();
+    let state = player_state(&s.activate_and_sync());
+    let lead = |v: &Value| v.get("required_lead_time_ms").and_then(Value::as_i64);
+    assert_eq!(lead(&state), Some(1500));
+    assert_eq!(
+        state.get("min_buffer_ms").and_then(Value::as_i64),
+        Some(300)
+    );
+    s.session.set_running(true).unwrap();
+    assert_eq!(lead(&player_state(&s.receive())), Some(250));
+    // No repeat for an unchanged state.
+    s.session.set_running(true).unwrap();
+    assert!(s.receive().is_empty());
+    s.session.set_running(false).unwrap();
+    assert_eq!(lead(&player_state(&s.receive())), Some(1500));
+}
+
+#[test]
+fn min_buffer_follows_a_quiet_network_down_after_a_minute() {
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    s.send(START_16, 1_400_000);
+    let mut reported = Vec::new();
+    // 110 s of chunks every 20 ms, 2 ms on the way, answering time bursts.
+    let mut now = 1_500_000;
+    while now < 111_500_000 {
+        let server_now = now + 1_000_005;
+        s.send_raw(
+            4,
+            &chunk_ahead(server_now + 500_000, 502_000, &[0u8; 8]),
+            now,
+        )
+        .unwrap();
+        s.session.tick(now).unwrap();
+        for v in s.receive() {
+            match kind(&v) {
+                "client/time" => {
+                    let t1 = v
+                        .get("payload")
+                        .unwrap()
+                        .get("client_transmitted")
+                        .and_then(Value::as_i64)
+                        .unwrap();
+                    let reply = format!(
+                        r#"{{"type":"server/time","payload":{{"client_transmitted":{t1},"server_received":{},"server_transmitted":{}}}}}"#,
+                        t1 + 1_000_200,
+                        t1 + 1_000_210
+                    );
+                    s.send(&reply, t1 + 400);
+                }
+                "client/state" => reported.push(
+                    v.get("payload")
+                        .unwrap()
+                        .get("player")
+                        .unwrap()
+                        .get("min_buffer_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap(),
+                ),
+                _ => {}
+            }
+        }
+        now += 20_000;
+    }
+    // Samples from 10 s after the start, settled after 30 s of them, then
+    // the lower value held 60 s.
+    assert_eq!(reported, [150]);
+    assert_eq!(s.session.min_buffer_ms(), 150);
+}
