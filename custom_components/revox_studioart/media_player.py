@@ -16,12 +16,13 @@ from homeassistant.components.media_player import (
     MediaType,
     async_process_play_media_url,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
-from .api import RevoxState
+from .api import RevoxError, RevoxState
 from .const import (
     DOMAIN,
     SKIP_SOURCE_IDS,
@@ -49,8 +50,11 @@ _PLAY_STATES = {1: MediaPlayerState.PLAYING, 2: MediaPlayerState.PAUSED}
 # documented ASCII sources. Names overlapping in both maps prefer the id.
 SOURCE_LIST: list[str] = sorted(set(SOURCE_IDS) | set(SOURCE_COMMANDS))
 
-# No TURN_ON/TURN_OFF: the speaker has no usable power state (STBY is 1 even
-# while playing). V44 wake and standby are separate momentary buttons.
+# The speaker never reports its power state: V44 keeps it in RAM and tells
+# neither the LS9 nor the network (STBY is a saved setting, 1 even while
+# playing; docs/HARDWARE.md#power-actions-on-v44). Turn on/off are offered on
+# V44 with an assumed state: standby and wake are safe to repeat, because
+# each acts only in the matching state.
 SUPPORT = (
     MediaPlayerEntityFeature.VOLUME_SET
     | MediaPlayerEntityFeature.VOLUME_STEP
@@ -61,6 +65,12 @@ SUPPORT = (
     | MediaPlayerEntityFeature.PLAY_MEDIA
     | MediaPlayerEntityFeature.BROWSE_MEDIA
 )
+
+POWER_SUPPORT = MediaPlayerEntityFeature.TURN_ON | MediaPlayerEntityFeature.TURN_OFF
+
+# V44 ignores a wake that arrives before its three-second standby transition
+# has finished, so turn on sends a second wake after this delay.
+WAKE_RETRY_SECONDS = 4.0
 
 # Offered only while a source that honours them is active (see SKIP_SOURCE_IDS).
 SKIP_SUPPORT = (
@@ -92,6 +102,9 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
         # sources can take a few seconds to actually transition
         self._pending_state: MediaPlayerState | None = None
         self._pending_until = 0.0
+        # Set by turn off, cleared by turn on or when playback shows up.
+        self._assumed_off = False
+        self._cancel_wake_retry: Any = None
 
     def _actual_state(self) -> MediaPlayerState:
         """The state as reported by the device, ignoring pending commands."""
@@ -99,7 +112,9 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
         if st is None or not st.available:
             return MediaPlayerState.OFF
         # NB: the device's STBY flag is 1 even while actively playing, so it
-        # cannot be used for the power state.
+        # cannot be used for the power state; turn off sets an assumed one.
+        if self._assumed_off and st.play_state != 1:
+            return MediaPlayerState.OFF
         return _PLAY_STATES.get(st.play_state or 0, MediaPlayerState.IDLE)
 
     @property
@@ -111,6 +126,10 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        # Playback means the speaker is on, whatever turn off assumed.
+        st = self.coordinator.data
+        if self._assumed_off and st is not None and st.play_state == 1:
+            self._assumed_off = False
         # Drop the optimistic state once the device confirms it, so a later
         # change made elsewhere (e.g. pause in the app) shows immediately.
         if self._pending_state == self._actual_state():
@@ -134,9 +153,18 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
         st = self.coordinator.data
+        features = SUPPORT
         if st is not None and st.source in SKIP_SOURCE_IDS:
-            return SUPPORT | SKIP_SUPPORT
-        return SUPPORT
+            features |= SKIP_SUPPORT
+        if st is not None and st.has_v44_controller:
+            features |= POWER_SUPPORT
+        return features
+
+    @property
+    def assumed_state(self) -> bool:
+        # The power state is assumed (see POWER_SUPPORT).
+        st = self.coordinator.data
+        return st is not None and st.has_v44_controller
 
     @property
     def source(self) -> str | None:
@@ -275,6 +303,44 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
             self._pending_state = None
             self.async_write_ha_state()
             raise
+
+    async def async_turn_off(self) -> None:
+        """V44 Standby now: mutes, pauses the stream, standby after 3 s."""
+        self._cancel_retry()
+        await self.coordinator.async_command(self.coordinator.client.standby_now())
+        self._assumed_off = True
+        self.async_write_ha_state()
+
+    async def async_turn_on(self) -> None:
+        """V44 wake, repeated once in case standby had not completed yet."""
+        await self.coordinator.async_command(self.coordinator.client.wake())
+        self._assumed_off = False
+        self.async_write_ha_state()
+        self._cancel_retry()
+        self._cancel_wake_retry = async_call_later(
+            self.hass,
+            WAKE_RETRY_SECONDS,
+            HassJob(self._retry_wake, cancel_on_shutdown=True),
+        )
+
+    async def _retry_wake(self, _now: datetime) -> None:
+        self._cancel_wake_retry = None
+        if self._assumed_off:
+            return
+        try:
+            await self.coordinator.client.wake()
+        except RevoxError:
+            # A missed retry only matters if the first wake was ignored too.
+            return
+
+    def _cancel_retry(self) -> None:
+        if self._cancel_wake_retry is not None:
+            self._cancel_wake_retry()
+            self._cancel_wake_retry = None
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._cancel_retry()
+        await super().async_will_remove_from_hass()
 
     async def async_media_play(self) -> None:
         await self._play_pause(True)

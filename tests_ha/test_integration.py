@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from ipaddress import ip_address
 
 import pytest
 import voluptuous as vol
+from homeassistant.components.media_player import MediaPlayerEntityFeature
 from homeassistant.config_entries import SOURCE_USER, SOURCE_ZEROCONF, ConfigEntryState
 from homeassistant.const import CONF_HOST, CONF_PORT, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
@@ -14,7 +16,11 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.revox_studioart.api import RevoxError
 from custom_components.revox_studioart.const import DOMAIN
@@ -756,3 +762,67 @@ async def test_paired_a100_and_b100_are_shown_and_unpaired_separately(
         hass.states.get(_entity_id(hass, "sensor", "paired_b100")).state
         == STATE_UNAVAILABLE
     )
+
+
+async def _media_player_call(hass, entity_id, service):
+    await hass.services.async_call(
+        "media_player", service, {"entity_id": entity_id}, blocking=True
+    )
+
+
+async def test_power_uses_standby_and_wake_with_an_assumed_state(hass, client, entry):
+    client.async_get_state.return_value = make_state(mcu_type=1)
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    state = hass.states.get(player)
+    features = state.attributes["supported_features"]
+    assert features & MediaPlayerEntityFeature.TURN_ON
+    assert features & MediaPlayerEntityFeature.TURN_OFF
+    assert state.attributes.get("assumed_state") is True
+
+    await _media_player_call(hass, player, "turn_off")
+    client.standby_now.assert_awaited_once_with()
+    assert hass.states.get(player).state == "off"
+
+    await _media_player_call(hass, player, "turn_on")
+    client.wake.assert_awaited_once_with()
+    assert hass.states.get(player).state == "idle"
+    # A second wake follows, in case the first came before standby completed.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    assert client.wake.await_count == 2
+
+
+async def test_playback_clears_an_assumed_off(hass, client, entry):
+    client.async_get_state.return_value = make_state(mcu_type=1)
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    await _media_player_call(hass, player, "turn_off")
+    assert hass.states.get(player).state == "off"
+    # Someone woke it on the panel and started playback.
+    entry.runtime_data.async_set_updated_data(make_state(mcu_type=1, play_state=1))
+    assert hass.states.get(player).state == "playing"
+    entry.runtime_data.async_set_updated_data(make_state(mcu_type=1, play_state=0))
+    assert hass.states.get(player).state == "idle"
+
+
+async def test_turning_off_again_cancels_the_wake_retry(hass, client, entry):
+    client.async_get_state.return_value = make_state(mcu_type=1)
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    await _media_player_call(hass, player, "turn_on")
+    await _media_player_call(hass, player, "turn_off")
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    assert client.wake.await_count == 1
+    assert hass.states.get(player).state == "off"
+
+
+async def test_no_power_control_without_the_v44_controller(hass, client, entry):
+    client.async_get_state.return_value = make_state(mcu_type=2)
+    await _setup(hass, entry)
+    state = hass.states.get(_entity_id(hass, "media_player", "media_player"))
+    features = state.attributes["supported_features"]
+    assert not features & MediaPlayerEntityFeature.TURN_ON
+    assert not features & MediaPlayerEntityFeature.TURN_OFF
+    assert "assumed_state" not in state.attributes

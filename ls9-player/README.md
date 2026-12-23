@@ -206,7 +206,12 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 - **Speaker controls**: touch Pause/Resume mutes and resumes in sync; an
   AirPlay takeover makes the player leave its group
 
-Not yet: pairing and re-handshake, power (Sendspin has none; see below),
+Power is not part of Sendspin. The Home Assistant integration's media
+player offers turn on/off with an assumed state (V44 never reports its
+power state, [details](../docs/HARDWARE.md#power-actions-on-v44)); Music
+Assistant can use it as the speaker's power control.
+
+Not yet: pairing and re-handshake,
 other roles, output delay calibration through the controller and the
 Kleernet partner (matters when grouping with other Sendspin speakers), and
 start at boot.
@@ -300,10 +305,5 @@ speaker.
 1. Longer Sendspin sessions: find why Music Assistant closed the
    connection once; measure the output delay through the controller and the
    Kleernet partner against another Sendspin speaker.
-2. Power for Music Assistant: V44 keeps its power state in RAM and never
-   reports it to the LS9 or the network ([firmware](../docs/HARDWARE.md#power-actions-on-v44)).
-   Standby and wake are safe to repeat (each acts only in the matching
-   state), so turn on/off can work with an assumed state in the Home
-   Assistant integration.
-3. Restart policy and start at boot, after backups and with rollback
+2. Restart policy and start at boot, after backups and with rollback
    (docs/LS9_USERSPACE.md).
