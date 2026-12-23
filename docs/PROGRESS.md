@@ -10,7 +10,7 @@ Prove independent recovery before testing a replacement root filesystem.
 
 | Area | Status | Where |
 |---|---|---|
-| Home Assistant integration | ✅ Released (v0.18.0) | [README](../README.md) |
+| Home Assistant integration | ✅ Released (v0.19.0) | [README](../README.md) |
 | Network protocol (ports 50007, 7777) | ✅ Mostly mapped | [PROTOCOL.md](PROTOCOL.md) |
 | LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust player with Binder transport, ALSA output and a `tone` command. Ran on the chief A100 from `/tmp`: granted, tone heard on both speakers, touch pause/resume and volume callbacks work, hands over to AirPlay, released cleanly. A supervisor clears the controller's stale source after a crash. Plays local 48 kHz WAV clips, left/right correct on the pair. **Sendspin player plays Music Assistant's stream** (own mDNS, Noise-encrypted 1.0.0-rc2, timed PCM) and joins the speaker's existing Music Assistant player next to AirPlay, with native volume and mute; power through the Home Assistant integration's turn on/off (assumed state, the controller never reports it); pairing and delay calibration pending | [ls9-player](../ls9-player/README.md) · [First implementation](LS9_USERSPACE.md#first-implementation) |
 | LS9 backup | 🟡 Nine files verified against existing checksums. Five live partition copies missing | [Inventory](LS9_USERSPACE.md#backup-inventory) |
