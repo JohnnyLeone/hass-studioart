@@ -8,7 +8,7 @@ use ls9_player::b64;
 use ls9_player::json::{self, Value};
 use ls9_player::sendspin::clock::TimeFilter;
 use ls9_player::sendspin::noise::{Identity, PROTOCOL, SENTINEL_PSK};
-use ls9_player::sendspin::session::{Audio, Config, Out, PcmFormat, Phase, Session};
+use ls9_player::sendspin::session::{Audio, Command, Config, Out, PcmFormat, Phase, Session};
 
 fn quiet(_: &str) {}
 
@@ -28,9 +28,13 @@ fn text(out: &Out) -> Value {
 impl Server {
     /// Run the handshake up to and including server/hello → client/hello.
     fn connect() -> (Server, Value) {
+        Server::connect_with(Config::default())
+    }
+
+    fn connect_with(config: Config) -> (Server, Value) {
         let filter = Arc::new(Mutex::new(TimeFilter::default()));
         let identity = Identity::generate().unwrap();
-        let mut session = Session::new(Config::default(), identity, Arc::clone(&filter), quiet);
+        let mut session = Session::new(config, identity, Arc::clone(&filter), quiet);
         session.start();
         let out = session.take_out();
         let init = text(&out[0]);
@@ -411,4 +415,105 @@ fn volume_from_the_speaker_is_reported_read_only() {
     // The same value again sends nothing.
     s.session.set_volume(44).unwrap();
     assert!(s.receive().is_empty());
+}
+
+fn controlled() -> Config {
+    Config {
+        name: "Küche".into(),
+        mac_address: Some("00:11:22:33:44:55".into()),
+        controls: true,
+        ..Config::default()
+    }
+}
+
+fn player_state(sent: &[Value]) -> Value {
+    sent.iter()
+        .rev()
+        .find(|v| kind(v) == "client/state")
+        .expect("client/state")
+        .get("payload")
+        .unwrap()
+        .get("player")
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn hello_carries_the_speaker_name_and_mac_address() {
+    let (_, hello) = Server::connect_with(controlled());
+    let p = hello.get("payload").unwrap();
+    assert_eq!(p.get("name").and_then(Value::as_str), Some("Küche"));
+    let info = p.get("device_info").unwrap();
+    assert_eq!(
+        info.get("mac_address").and_then(Value::as_str),
+        Some("00:11:22:33:44:55")
+    );
+    assert_eq!(
+        info.get("manufacturer").and_then(Value::as_str),
+        Some("Revox")
+    );
+    // Without a MAC address the field is left out.
+    let (_, hello) = Server::connect();
+    let info = hello.get("payload").unwrap().get("device_info").unwrap();
+    assert!(info.get("mac_address").is_none());
+}
+
+#[test]
+fn volume_and_mute_are_offered_once_the_volume_is_known() {
+    let (mut s, _) = Server::connect_with(controlled());
+    let sent = s.activate_and_sync();
+    // Volume unknown yet: no commands offered.
+    assert_eq!(
+        player_state(&sent).get("supported_commands").unwrap(),
+        &Value::Array(vec![])
+    );
+    s.session.set_volume_state(30, false).unwrap();
+    let state = player_state(&s.receive());
+    assert_eq!(
+        state.get("supported_commands").unwrap(),
+        &json::strings(&["volume", "mute"])
+    );
+    assert_eq!(state.get("volume").and_then(Value::as_i64), Some(30));
+    assert_eq!(state.get("muted").and_then(Value::as_bool), Some(false));
+
+    s.send(
+        r#"{"type":"server/command","payload":{"player":{"command":"volume","volume":45}}}"#,
+        0,
+    );
+    s.send(
+        r#"{"type":"server/command","payload":{"player":{"command":"mute","mute":true}}}"#,
+        0,
+    );
+    assert_eq!(
+        s.session.take_commands(),
+        [Command::Volume(45), Command::Mute(true)]
+    );
+    s.session.set_volume_state(45, true).unwrap();
+    let state = player_state(&s.receive());
+    assert_eq!(
+        (
+            state.get("volume").and_then(Value::as_i64),
+            state.get("muted").and_then(Value::as_bool)
+        ),
+        (Some(45), Some(true))
+    );
+}
+
+#[test]
+fn commands_not_offered_are_ignored_and_bad_values_close() {
+    // Read-only player: a volume command is ignored.
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    s.session.set_volume(20).unwrap();
+    s.send(
+        r#"{"type":"server/command","payload":{"player":{"command":"volume","volume":45}}}"#,
+        0,
+    );
+    assert!(s.session.take_commands().is_empty());
+
+    let (mut s, _) = Server::connect_with(controlled());
+    s.activate_and_sync();
+    s.session.set_volume_state(30, false).unwrap();
+    let bad = r#"{"type":"server/command","payload":{"player":{"command":"volume","volume":101}}}"#;
+    assert!(s.send_raw(0, bad.as_bytes(), 0).is_err());
 }

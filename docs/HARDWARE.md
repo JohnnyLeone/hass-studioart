@@ -3005,6 +3005,48 @@ speaker stays controllable over the network and wakes on `0x33`. The
 `1` in `Wakeup from 1` is a caller-supplied reason code. The wake
 routine checks the previous power state separately at `0x39F0A`.
 
+**Retest: is there a power state on the network? (2026-12-23)** Same
+chief A100, an AirPlay session from Music Assistant active. A recorder
+followed the event port (7777), every port-50007 frame and the status and
+playback JSON every 2 s, with the LS9's LUCI log alongside:
+
+| Signal | At standby (group 2 `0x4D` 0) | At wake (group 2 `0x33`) |
+|---|---|---|
+| Status JSON `STBY` | Stays `1` (it is `1` while playing too) | Stays `1` |
+| Status JSON `netstate` | Unchanged | Unchanged |
+| Event port | `Play Status` `1` and `Current Source` `0` within 40 ms; no `NET_STANDBY_START`/`END` or `STANDBY_STATUS` | Nothing |
+| Controller → LS9 (LUCI) | `Play Control` `STOP` (MID 40), then the LS9 sends `Play Status` and `Current Source` | The wake frame reaches the controller in a tunnel message (MID 112); no reply that marks a wake |
+| Playback JSON | `state` 1 → 0 | Stays 0 |
+| Observed | Both speakers off | First wake (30 s after standby): the speaker stayed off, as far as the listener could tell. Second wake, about 2.5 minutes later: on again |
+
+So the network shows standby only as a stop that any normal stop also
+produces, and shows nothing at wake. There is no reliable power state for
+Home Assistant or Music Assistant without the controller's own log. Music
+Assistant's AirPlay sender also kept "playing" after the standby stopped
+the speaker's AirPlay renderer, with its progress running.
+
+**Where V44 keeps the power state, and who can read it.** The state is the
+power byte at RAM `0x20000151` (3 active, 4 standby; see
+[A100_BOOT.md](A100_BOOT.md#shutdown-and-wake)). The firmware never sends it
+over a path the LS9 or the network can see:
+
+| Path | What V44 does |
+|---|---|
+| Port 50007 power action `0x024D` | Value 0 calls `0x3BC38`, value 1 the power-off key, value 2 restart. No reply |
+| `0x3BC38` (Standby now) | Queues job `0x0C`, the LUCI `Play Control` `STOP` to the LS9, unless a flag at `+0x2E` is set or the source is Analog IN (`0x19`); then starts timer 9, which enters state 4 three seconds later without a message |
+| Port 50007 wake `0x0233` | Calls the wake routine `0x39EE4(1)` and the touch-wake helper. No reply |
+| Wake routine `0x39EE4` | Refreshes the activity time and clears the AUX standby flag. Resumes (dispatcher action 5) **only if the power byte is 4**, logging `Wakeup from %d` on the service USB. Otherwise does nothing. Sends nothing to the LS9 |
+| Status JSON (`0x0237`) | `STBY` is saved setting `0x11`, not the power byte |
+| ASCII console `cmd playstate` | Prints the byte before it, `0x20000150`, which the LS9 message handler sets from the play status. Read live: `get playstate:1 OK` |
+| Other console words | None reads the power byte (no reference to it in the parser range) |
+| Service shell `getvalue` (`powerflag`) and the debug log (`standby`, `Wakeup from`) | Only on the controller's USB service port |
+
+So a remote client can send standby and wake but cannot read the result.
+Two consequences: wake is harmless when the speaker is already on (the
+routine ignores it outside state 4), and standby is harmless when it is
+already in standby (timer 9 only acts in state 3). A wake that comes too
+early, before the three-second standby transition finishes, is ignored.
+
 **What each power action requests.** Atmel V44 dispatches the first
 payload byte at `0x22E84`. The table separates observed behaviour from
 static analysis. No power actions were sent to investigate these branches.

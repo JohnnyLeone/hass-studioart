@@ -152,7 +152,7 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 | `selftest` | Scripted handover against in-memory backends |
 | `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover, the stop key, or SIGINT, SIGTERM or SIGHUP, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
 | `play <file.wav> [source]` | LS9 only. Check the file, then play it like `tone`: claim, report playing, wait 1.5 s, stream, report stopped, release. Same stop, pause and takeover handling. Exit 2: unreadable or unsupported file; 3: no Binder or service; 4: denied |
-| `sendspin [--name N] [--port P] [--state DIR] [--source S]` | LS9 only. Run a Sendspin player (see [Sendspin](#sendspin)). Defaults: name "Revox STUDIOART A100", port 8928, identity in `/tmp/ls9-sendspin`, source 31. Run it under `supervise` |
+| `sendspin [--name N] [--port P] [--state DIR] [--source S] [--no-speaker]` | LS9 only. Run a Sendspin player (see [Sendspin](#sendspin)). Defaults: the speaker's own name, port 8928, identity in `/lsync/ls9-player` (persistent; `/tmp/ls9-sendspin` where `/lsync` is missing), source 31, volume and mute through the speaker's control port. `--name` fixes the name, `--no-speaker` drops the control port. Run it under `supervise` |
 | `test-clip <out.wav>` | Write a 9 s channel check: 440 Hz left only, 660 Hz right only, then an A major chord on both, each at −24 dBFS. Runs anywhere |
 | `supervise <command> …` | LS9 only. Run `ls9-player <command> …` as a child and pass its output through. Forward SIGINT, SIGTERM and SIGHUP to it as SIGTERM. If the child exits while holding the output and no other process has the PCM open, wait 250 ms, then claim the same source, report stopped and release. Exits with the child's code |
 
@@ -168,7 +168,19 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 - **WebSocket** server side, refusing upgrades with an `Origin` header
 - **Encryption**: `Noise_KKpsk2_25519_ChaChaPoly_SHA256` as responder,
   keyed by the published Sentinel PSK. The Curve25519 identity
-  (`client_id`) is kept in the state directory with mode 0600
+  (`client_id`) is kept in the state directory with mode 0600, on the
+  persistent `/lsync` partition by default, so the approval survives
+  reboots
+- **One player with AirPlay**: `client/hello` carries the speaker's own
+  name (status JSON `Name` from port 50007) and the MAC address of the
+  active interface (`device_info.mac_address`). Music Assistant ties
+  protocols to a device by MAC: a Sendspin client that reports a hardware
+  MAC on its first connection joins the existing player of that device as
+  an audio protocol, next to AirPlay, instead of becoming a player of its
+  own. Music Assistant also holds the speaker's Wi-Fi MAC for its AirPlay
+  player (resolved by ARP; AirPlay itself reports the Ethernet MAC as its
+  `deviceid`). A key Music Assistant already filed as a separate player
+  keeps that player, so linking needs a new key
 - **Unpaired access**: Music Assistant's operator approves the player once
   per identity; then it activates playback. Pairing is not implemented and
   is answered with `pair/abort`
@@ -182,15 +194,33 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   will play it (`SNDRV_PCM_IOCTL_DELAY`), and the error is averaged over
   about 200 ms and corrected by dropping or repeating one frame per block,
   the spec's suggested strategy
-- **Speaker controls**: touch Pause/Resume mutes and resumes in sync; the
-  knob's volume is reported to Music Assistant read-only; an AirPlay
-  takeover makes the player leave its group
+- **Volume and mute** (`src/speaker_api.rs`, `src/sendspin/volume.rs`):
+  the player keeps a connection to the speaker's control port (50007),
+  reads its volume and follows the `0x29` push the speaker sends on every
+  change (knob, app, AirPlay), and sets the volume with group 2 `0x2A`. It
+  offers Music Assistant the `volume` and `mute` commands. The A100 has no
+  mute, so mute is emulated as in the Home Assistant integration: the level
+  is kept and 0 is set; unmute restores it. A volume command while muted
+  only changes the level to restore, as the spec requires; turning up on
+  the speaker while muted unmutes
+- **Speaker controls**: touch Pause/Resume mutes and resumes in sync; an
+  AirPlay takeover makes the player leave its group
 
-Not yet: pairing and re-handshake, volume commands from Music Assistant,
+Power is not part of Sendspin. The Home Assistant integration's media
+player offers turn on/off with an assumed state (V44 never reports its
+power state, [details](../docs/HARDWARE.md#power-actions-on-v44)); Music
+Assistant can use it as the speaker's power control.
+
+Not yet: pairing and re-handshake,
 other roles, output delay calibration through the controller and the
 Kleernet partner (matters when grouping with other Sendspin speakers), and
-start at boot. The identity in `/tmp` is lost at reboot, so Music
-Assistant then needs a new approval.
+start at boot.
+
+In Music Assistant, an unapproved Sendspin protocol counts as needing
+setup and offers no controls. Once approved, the player's Volume and Mute
+controls offer "Follow protocol"; Music Assistant's AirPlay protocol has
+no native volume for the A100, so commands then go to Sendspin, which sets
+the speaker's own volume for every source.
 
 ### First runs (2026-12-23)
 
@@ -205,6 +235,14 @@ Assistant then needs a new approval.
 | Long run | 19 minutes until the stream ended normally (`stream/end`): no snaps, no late chunks, 10 s buffered throughout, 1,741 dropped and 152 repeated frames (about 15 drops per 10 s) |
 | Process | 5 threads, VmRSS 328 kB idle; binary 563,736 bytes |
 | Reconnects | A clean stop (SIGTERM) said goodbye and Music Assistant reconnected 0.1 s after the restart, still approved |
+
+**One player, native volume and mute (2026-12-23).** With a new key in
+`/lsync`, the player sent its name and MAC address. Music Assistant listed
+Sendspin as a second protocol of the speaker's existing AirPlay player.
+After the operator approved it, Music Assistant declared `playback`; its
+volume slider sent 10, 8, 10, 28, 24 and 22, each set on the speaker and
+confirmed by the speaker's push about 0.1 s later. Mute set 0 and unmute
+restored 22. The key was reused after a restart.
 
 Two fixes came out of these runs: a plain HTTP request to port 8928 had
 replaced the live session, so a connection now replaces it only after a
@@ -267,6 +305,5 @@ speaker.
 1. Longer Sendspin sessions: find why Music Assistant closed the
    connection once; measure the output delay through the controller and the
    Kleernet partner against another Sendspin speaker.
-2. Volume commands from Music Assistant, mapped to the controller.
-3. A persistent identity (outside `/tmp`), restart policy and start at
-   boot, after backups and with rollback (docs/LS9_USERSPACE.md).
+2. Restart policy and start at boot, after backups and with rollback
+   (docs/LS9_USERSPACE.md).

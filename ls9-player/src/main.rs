@@ -44,7 +44,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: ls9-player probe | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] | --version"
+                "usage: ls9-player probe | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] | --version"
             );
             ExitCode::from(2)
         }
@@ -101,7 +101,7 @@ mod ls9 {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, ExitCode, Stdio};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -113,12 +113,13 @@ mod ls9 {
 
     const PCM_STATUS: &str = "/proc/asound/card0/pcm0p/sub0/status";
 
-    thread_local!(static START: Instant = Instant::now());
+    /// One clock for every thread's log lines.
+    static START: OnceLock<Instant> = OnceLock::new();
 
     /// Timestamped log line. Write errors are ignored: a closed pipe to a
     /// dead supervisor must not abort the player while it holds the output.
     fn log(text: &str) {
-        let t = START.with(|s| s.elapsed().as_secs_f64());
+        let t = START.get_or_init(Instant::now).elapsed().as_secs_f64();
         let _ = writeln!(std::io::stdout(), "{t:7.3} {text}");
     }
 
@@ -261,12 +262,25 @@ mod ls9 {
     pub fn sendspin() -> ExitCode {
         use ls9_player::sendspin::runtime::{self, Options};
         sys::catch_stop_signals();
-        let mut options = Options::default();
+        let mut options = Options {
+            // The speaker's own control API, for its name and volume.
+            speaker_host: Some("127.0.0.1".into()),
+            name_from_speaker: true,
+            ..Options::default()
+        };
+        // Keep the identity across reboots on the persistent partition.
+        if std::path::Path::new("/lsync").is_dir() {
+            options.identity_path = "/lsync/ls9-player/identity".into();
+        }
         let mut args = std::env::args().skip(2);
         while let Some(arg) = args.next() {
             let mut value = || args.next().unwrap_or_default();
             match arg.as_str() {
-                "--name" => options.config.name = value(),
+                "--name" => {
+                    options.config.name = value();
+                    options.name_from_speaker = false;
+                }
+                "--no-speaker" => options.speaker_host = None,
                 "--port" => match value().parse() {
                     Ok(port) => options.port = port,
                     Err(_) => return usage_error("sendspin", "--port needs a number"),

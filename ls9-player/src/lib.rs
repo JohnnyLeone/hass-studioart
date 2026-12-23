@@ -20,6 +20,7 @@ pub mod player;
 pub mod probe;
 pub mod sendspin;
 pub mod session;
+pub mod speaker_api;
 pub mod supervisor;
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
 pub mod sys;

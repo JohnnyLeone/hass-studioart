@@ -42,6 +42,13 @@ pub struct Config {
     pub buffer_capacity: i64,
     pub required_lead_time_ms: i64,
     pub min_buffer_ms: i64,
+    /// MAC address of the interface the connection uses, as
+    /// `aa:bb:cc:dd:ee:ff`. Music Assistant links the player to the other
+    /// protocols of the same device (AirPlay) by it.
+    pub mac_address: Option<String>,
+    /// Offer the `volume` and `mute` commands (the speaker's volume can be
+    /// set).
+    pub controls: bool,
 }
 
 impl Default for Config {
@@ -56,8 +63,17 @@ impl Default for Config {
             // Focus claim, controller unmute (0.6-0.9 s) and ALSA buffer.
             required_lead_time_ms: 1500,
             min_buffer_ms: 300,
+            mac_address: None,
+            controls: false,
         }
     }
+}
+
+/// A player command from the server, for the speaker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Volume(u8),
+    Mute(bool),
 }
 
 /// Something to send on the WebSocket.
@@ -158,7 +174,9 @@ pub struct Session {
     sync: TimeSync,
     filter: Arc<Mutex<TimeFilter>>,
     state_sent: bool,
-    volume: Option<u8>,
+    /// `(volume, muted)` as last reported by the speaker side.
+    volume: Option<(u8, bool)>,
+    commands: Vec<Command>,
     pub server_name: String,
     out: Vec<Out>,
     audio: Vec<Audio>,
@@ -194,6 +212,7 @@ impl Session {
             filter,
             state_sent: false,
             volume: None,
+            commands: Vec::new(),
             server_name: String::new(),
             out: Vec::new(),
             audio: Vec::new(),
@@ -232,6 +251,11 @@ impl Session {
 
     pub fn take_out(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.out)
+    }
+
+    /// Player commands received since the last call.
+    pub fn take_commands(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.commands)
     }
 
     pub fn take_audio(&mut self) -> Vec<Audio> {
@@ -485,7 +509,8 @@ impl Session {
                 (self.log)(&format!("sendspin: group \"{name}\" {state}"));
                 Ok(())
             }
-            // No commands offered, nothing to unpair, other roles inactive.
+            (Phase::Active, "server/command") => self.on_command(p),
+            // Nothing to unpair, other roles inactive.
             (Phase::Active, _) => Ok(()),
             _ => self.fail(&format!("unexpected {kind} in {:?}", self.phase)),
         }
@@ -505,17 +530,20 @@ impl Session {
             .collect();
         obj(vec![
             ("name", self.config.name.as_str().into()),
-            (
-                "device_info",
-                obj(vec![
+            ("device_info", {
+                let mut info = vec![
                     ("product_name", self.config.product_name.as_str().into()),
                     ("manufacturer", self.config.manufacturer.as_str().into()),
                     (
                         "software_version",
                         self.config.software_version.as_str().into(),
                     ),
-                ]),
-            ),
+                ];
+                if let Some(mac) = &self.config.mac_address {
+                    info.push(("mac_address", mac.as_str().into()));
+                }
+                obj(info)
+            }),
             ("supported_roles", strings(&["player@v1"])),
             (
                 "player@v1_support",
@@ -680,8 +708,11 @@ impl Session {
 
     fn send_state(&mut self) -> Result<(), Error> {
         let mut player = Vec::new();
-        if let Some(volume) = self.volume {
+        if let Some((volume, muted)) = self.volume {
             player.push(("volume", i64::from(volume).into()));
+            if self.config.controls {
+                player.push(("muted", muted.into()));
+            }
         }
         player.extend([
             ("output_delay_ms", 0i64.into()),
@@ -690,7 +721,7 @@ impl Session {
                 self.config.required_lead_time_ms.into(),
             ),
             ("min_buffer_ms", self.config.min_buffer_ms.into()),
-            ("supported_commands", Value::Array(Vec::new())),
+            ("supported_commands", strings(self.offered_commands())),
         ]);
         let state = obj(vec![("available", true.into()), ("player", obj(player))]);
         self.send_json(Self::message("client/state", state))?;
@@ -698,14 +729,58 @@ impl Session {
         Ok(())
     }
 
-    /// The speaker's volume changed (knob, app). Reported read-only.
-    pub fn set_volume(&mut self, volume: u8) -> Result<(), Error> {
-        if self.volume == Some(volume) {
+    /// Commands the server may send: `volume` and `mute` once the
+    /// speaker's volume is known and can be set (the spec requires `volume`
+    /// and `muted` in the state whenever they are offered).
+    fn offered_commands(&self) -> &'static [&'static str] {
+        if self.config.controls && self.volume.is_some() {
+            &["volume", "mute"]
+        } else {
+            &[]
+        }
+    }
+
+    /// The speaker's volume or mute changed (a command applied, the knob,
+    /// the app, AirPlay).
+    pub fn set_volume_state(&mut self, volume: u8, muted: bool) -> Result<(), Error> {
+        let state = Some((volume.min(100), muted));
+        if self.volume == state {
             return Ok(());
         }
-        self.volume = Some(volume);
+        self.volume = state;
         if self.state_sent && self.player_active() {
             self.send_state()?;
+        }
+        Ok(())
+    }
+
+    /// Read-only volume report, for a speaker whose volume can't be set.
+    pub fn set_volume(&mut self, volume: u8) -> Result<(), Error> {
+        let muted = self.volume.is_some_and(|(_, m)| m);
+        self.set_volume_state(volume, muted)
+    }
+
+    fn on_command(&mut self, p: &Value) -> Result<(), Error> {
+        let Some(player) = p.get("player") else {
+            return Ok(());
+        };
+        if !self.player_active() {
+            return Ok(()); // inactive-role objects are ignored
+        }
+        let command = player.get("command").and_then(Value::as_str).unwrap_or("");
+        if !self.offered_commands().contains(&command) {
+            return Ok(()); // commands we don't offer are ignored
+        }
+        match command {
+            "volume" => match player.get("volume").and_then(Value::as_i64) {
+                Some(v @ 0..=100) => self.commands.push(Command::Volume(v as u8)),
+                _ => return self.fail("server/command volume out of range"),
+            },
+            "mute" => match player.get("mute").and_then(Value::as_bool) {
+                Some(m) => self.commands.push(Command::Mute(m)),
+                None => return self.fail("server/command mute without a boolean"),
+            },
+            _ => {}
         }
         Ok(())
     }
