@@ -91,7 +91,7 @@ impl Kernel {
     fn alloc(&mut self, mut data: Vec<u8>, offsets: &[u32]) -> (u32, u32) {
         self.next_buffer += 0x1000;
         let ptr = 0x10_0000 + self.next_buffer;
-        while data.len() % 4 != 0 {
+        while !data.len().is_multiple_of(4) {
             data.push(0);
         }
         let offsets_ptr = ptr + data.len() as u32;

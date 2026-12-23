@@ -12,7 +12,7 @@ Prove independent recovery before testing a replacement root filesystem.
 |---|---|---|
 | Home Assistant integration | ✅ Released (v0.18.0) | [README](../README.md) |
 | Network protocol (ports 50007, 7777) | ✅ Mostly mapped | [PROTOCOL.md](PROTOCOL.md) |
-| LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust player with Binder transport, ALSA output and a `tone` command. Ran on the chief A100 from `/tmp`: granted, tone heard on both speakers, touch pause/resume and volume callbacks work, hands over to AirPlay, released cleanly. A supervisor clears the controller's stale source after a crash. Plays local 48 kHz WAV clips, left/right correct on the pair. Sendspin pending | [ls9-player](../ls9-player/README.md) · [First implementation](LS9_USERSPACE.md#first-implementation) |
+| LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust player with Binder transport, ALSA output and a `tone` command. Ran on the chief A100 from `/tmp`: granted, tone heard on both speakers, touch pause/resume and volume callbacks work, hands over to AirPlay, released cleanly. A supervisor clears the controller's stale source after a crash. Plays local 48 kHz WAV clips, left/right correct on the pair. **Sendspin player plays Music Assistant's stream** (own mDNS, Noise-encrypted 1.0.0-rc2, timed PCM); pairing, volume commands and delay calibration pending | [ls9-player](../ls9-player/README.md) · [First implementation](LS9_USERSPACE.md#first-implementation) |
 | LS9 backup | 🟡 Nine files verified against existing checksums. Five live partition copies missing | [Inventory](LS9_USERSPACE.md#backup-inventory) |
 | LS9 recovery | ⛔ Independent boot and restore unproven on A100. No verified rootfs rollback | [Recovery checklist](LS9_USERSPACE.md#before-any-flash-trial) |
 | LS9 ↔ controller link | ✅ Reconstructed, partly verified live. Normal SET acknowledgement path traced in build 3957 | [UART replies](HARDWARE.md#traffic-observed-on-the-link) |
@@ -29,12 +29,12 @@ Prove independent recovery before testing a replacement root filesystem.
 
 ## Next steps
 
-1. Add Sendspin as a source for `ls9-player`, run under `supervise` on
-   build 3957.
+1. Run longer Sendspin sessions on build 3957: the one unexplained
+   disconnect, output delay against another Sendspin speaker, volume
+   commands.
 2. In parallel, complete the per-unit backups and verify independent LS9
    recovery. Keep one speaker as the stock reference.
-3. Test temporary playback, crash handling and AirPlay takeover before
-   adding Sendspin. Persistent startup and application rollback come later.
+3. Persistent startup and application rollback come after the backups.
 
 Controller research remains available for follow-up, including D83 timing,
 UART captures and the effect of early sync on saved B100 settings.

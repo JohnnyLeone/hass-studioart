@@ -545,6 +545,16 @@ impl<D: Driver> BinderFocus<D> {
     }
 }
 
+impl<D: Driver> crate::player::FocusEvents for BinderFocus<D> {
+    fn serve(&mut self, timeout_ms: i32) -> Result<(), Error> {
+        BinderFocus::serve(self, timeout_ms)
+    }
+
+    fn take_events(&mut self) -> Vec<Event> {
+        BinderFocus::take_events(self)
+    }
+}
+
 impl<D: Driver> Focus for BinderFocus<D> {
     fn request(&mut self, source: u32) -> Result<bool, Error> {
         let granted = self.focus_call(FocusCall::PlayMySource(source))? == Some(1);

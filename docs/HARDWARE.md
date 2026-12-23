@@ -3083,11 +3083,13 @@ for the current implementation priorities.
    below `0x13`. The S100 firmware identifies six higher ones
    ([S100 partner settings](PROTOCOL.md#s100-partner-settings)). Confirm
    them with an S100 capture.
-8. **Native Sendspin player.** The focus and output layer works
-   ([`tools/ssclient`](../tools/ssclient/README.md)). Next: add Sendspin's
-   network side (static ALSA-only build, `/dev/urandom` instead of
-   `getrandom` on kernel 3.8), feed decoded PCM to `hw:0,0` and pass the
-   play-control and volume callbacks on to the server.
+8. **Native Sendspin player.** Done as a first version in Rust:
+   [`ls9-player sendspin`](../ls9-player/README.md#sendspin) advertises
+   itself over mDNS, speaks the Noise-encrypted Sendspin 1.0.0-rc2 session
+   with Music Assistant and plays its PCM stream on `hw:0,0` through the
+   focus service (static musl build; `getrandom` falls back to
+   `/dev/urandom` on kernel 3.8). Open: pairing, volume commands from the
+   server, output delay calibration, start at boot.
 9. **Open implementation.** Make a local speaker simulator from synthetic
    status, playback and volume fixtures. A first milestone is volume sync in
    both directions with the physical speaker disconnected.

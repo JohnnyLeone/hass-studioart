@@ -65,12 +65,16 @@ also stops cleanly on SIGINT, SIGTERM and SIGHUP. The step 4 checks are
 done. On 2026-12-23 the first local clip played: `play` streamed a 9 s
 48 kHz WAV under `supervise`, and its left-only and right-only tones came
 from the correct speakers of the Kleernet pair. Step 3's local clip test is
-done; Sendspin is next.
+done. Also on 2026-12-23, `ls9-player sendspin` played Music Assistant's
+stream: our own mDNS responder advertised the player, Music Assistant
+connected over the encrypted Sendspin 1.0.0-rc2 session, and after the
+operator's approval it streamed 24-bit PCM that the player scheduled by
+server timestamps ([details](../ls9-player/README.md#sendspin)).
 
 The [live C experiment](HARDWARE.md#sendspin-on-the-stock-ls9) already
 played audio on both A100s, handled touch events and handed off to
-AirPlay. The Rust player has repeated the tone run. Crash
-recovery and the Sendspin player remain unimplemented. Defer startup changes, a local web API and MQTT until
+AirPlay. The Rust player has repeated all of it and adds crash recovery
+and a first Sendspin player. Defer startup changes, a local web API and MQTT until
 the temporary player passes the coexistence tests.
 
 The [controller emulator](CONTROLLER_REQUIREMENTS.md#verification-in-the-emulator)

@@ -9,12 +9,16 @@
 //! the LS9's kernel.
 
 pub mod alsa;
+pub mod b64;
 pub mod binder;
 pub mod control;
 pub mod fake;
 pub mod fake_binder;
+pub mod json;
+pub mod mdns;
 pub mod player;
 pub mod probe;
+pub mod sendspin;
 pub mod session;
 pub mod supervisor;
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
@@ -22,3 +26,4 @@ pub mod sys;
 pub mod tone;
 pub mod transport;
 pub mod wav;
+pub mod websocket;
