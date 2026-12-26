@@ -117,15 +117,14 @@ impl Playout {
     /// A full clear snaps the next block, as a seek needs.
     pub fn clear(&mut self, from: Option<i64>) {
         match from {
-            Some(t) => {
-                self.queue.retain(|c| c.timestamp < t);
-                // A chunk that runs past the cut keeps only its frames
-                // before it, so the resent audio is what plays from there.
-                if let Some(last) = self.queue.back_mut() {
-                    let keep = ((t - last.timestamp) as f64 / US_PER_FRAME).ceil() as usize;
-                    last.frames.truncate(keep.max(1));
-                }
-            }
+            Some(t) => self.queue.retain_mut(|chunk| {
+                // Match render's nearest frame, even when the timestamp
+                // rounded up to a whole µs. Overlapping chunks all end here.
+                let delta = t.saturating_sub(chunk.timestamp);
+                let keep = (delta as f64 / US_PER_FRAME).round() as usize;
+                chunk.frames.truncate(keep);
+                !chunk.frames.is_empty()
+            }),
             None => {
                 self.queue.clear();
                 self.cursor = None;
@@ -404,6 +403,18 @@ mod tests {
         // instead of 720 blocks (15 s) at one frame per block.
         assert!(blocks < 230, "{blocks} blocks");
         assert_eq!((p.stats.snaps, p.stats.underruns), (0, 0));
+    }
+
+    #[test]
+    fn a_timed_clear_replaces_the_first_resent_frame_even_when_rounded_up() {
+        let mut p = Playout::default();
+        p.push(0, S16, &ramp(1, 20));
+        // Two frames at 48 kHz are timestamped 42 µs.
+        p.clear(Some(us(2.0)));
+        p.push(us(2.0), S16, &ramp(101, 2));
+        let mut out = Vec::new();
+        p.render(4, 0, &mut out);
+        assert_eq!(lefts(&out), [1, 2, 101, 102]);
     }
 
     #[test]

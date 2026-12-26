@@ -843,6 +843,30 @@ fn a_player_role_activated_later_gets_its_state_at_once() {
 }
 
 #[test]
+fn removing_the_player_role_forgets_the_stream_and_its_running_state() {
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    s.send(START_16, 1_400_000);
+    s.session.set_running(true).unwrap();
+    s.receive();
+    s.session.take_audio();
+
+    activate_controller(&mut s, r#"["controller@v1"]"#);
+    assert_eq!(s.session.take_audio(), [Audio::Deactivate]);
+    s.session.set_running(true).unwrap(); // Late update from the audio thread.
+    activate_controller(&mut s, r#"["player@v1"]"#);
+    let state = player_state(&s.receive());
+    assert_eq!(
+        state.get("required_lead_time_ms").and_then(Value::as_i64),
+        Some(2000)
+    );
+    // Audio from the old stream cannot play before a new stream/start.
+    s.send_raw(4, &chunk(3_500_000, &[1; 4]), 2_000_100)
+        .unwrap();
+    assert!(s.session.take_audio().is_empty());
+}
+
+#[test]
 fn stream_end_raises_the_lead_time_before_the_next_start() {
     let (mut s, _) = Server::connect();
     s.activate_and_sync();

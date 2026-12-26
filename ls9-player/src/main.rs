@@ -384,7 +384,11 @@ mod ls9 {
             // queue; let it clear its focus before claiming.
             thread::sleep(Duration::from_millis(250));
         }
-        let pcm = std::fs::read_to_string(PCM_STATUS).unwrap_or_else(|_| "closed".into());
+        // Without positive confirmation that the PCM is closed, leave it alone.
+        let pcm = std::fs::read_to_string(PCM_STATUS).unwrap_or_else(|e| {
+            say(&format!("cannot check PCM status: {e}"));
+            String::new()
+        });
         match recover(held, &pcm, || {
             let mut focus = connect()?;
             // Serve the reference-count traffic before the claim.

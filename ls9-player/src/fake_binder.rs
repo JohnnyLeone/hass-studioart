@@ -44,6 +44,8 @@ pub struct Kernel {
     pub grant: bool,
     /// Fail calls with this focus transaction code (`BR_FAILED_REPLY`).
     pub fail_code: Option<u32>,
+    /// Simulate a failure while polling for listener callbacks.
+    pub fail_wait: bool,
     pub writes: Vec<Command>,
     /// What our listener answered, in order.
     pub listener_replies: Vec<Parcel>,
@@ -262,6 +264,9 @@ impl Driver for FakeBinder {
 
     fn wait(&mut self, _timeout_ms: i32) -> Result<bool, Error> {
         let mut k = self.0.borrow_mut();
+        if k.fail_wait {
+            return Err(Error("fake binder: poll failed".into()));
+        }
         k.waits += 1;
         if !k.pending.is_empty() {
             return Ok(true);

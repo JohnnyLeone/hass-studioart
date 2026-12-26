@@ -8,10 +8,10 @@ userspace is a later option. **Independent A100 recovery is unproven.**
 
 ## First implementation
 
-Build a small player that can yield the output to AirPlay and leave the
-speaker usable after an error. Rust with the standard library is the
-proposed language for the Linux service. Keep the first tests runnable
-on a development machine without a speaker.
+The [Rust player](../ls9-player/README.md) runs alongside the stock LS9
+services. It can yield the output to AirPlay and leave the speaker usable
+after an error. Its playback tests run on a development machine without
+a speaker.
 
 1. **Model playback on the desktop.** Separate the player state machine
    from the audio focus service and PCM output. Use synthetic callbacks
@@ -59,7 +59,8 @@ focus on `binderDied`, and AirPlay then got the output at once. But
 `mediaserver` told the controller nothing, so it kept source 31 as playing
 until AirPlay claimed the output. `ls9-player supervise` now covers this.
 It runs the player as a child, and when the child dies holding the output
-it claims and releases once. On the speaker, the controller got `Play
+it claims and releases once if ALSA confirms the PCM is closed. An
+unreadable status skips the claim. On the speaker, the controller got `Play
 Status` 1 and `Current Source` 0 about 260 ms after a `kill -9`. The player
 also stops cleanly on SIGINT, SIGTERM and SIGHUP. The step 4 checks are
 done. On 2026-12-23 the first local clip played: `play` streamed a 9 s
@@ -92,7 +93,7 @@ traces, but it does not boot Linux or test LS9 recovery.
 
 | Stage | What changes | How to recover | Evidence still needed |
 |---|---|---|---|
-| Temporary player | Manually launched process in RAM | Stop the player or reboot to remove it | Verify focus release after a crash and stock playback after reboot |
+| Temporary player | Manually launched process in RAM | Stop the player or reboot to remove it | Crash recovery verified on the A100. Check stock playback after reboot and paused handover on hardware |
 | Persistent application | Two application versions and a separate supervisor on stock Linux | Start the last healthy version, or disable the player and leave stock services running | Storage budget, reliable startup, independent disable path and failure tests |
 | Replacement userspace | Proposed custom root filesystem with the original kernel and V44 | Restore the unit's own known-good system independently of the installed userspace | Proven recovery, working controller link and explicit decisions about streaming compatibility |
 

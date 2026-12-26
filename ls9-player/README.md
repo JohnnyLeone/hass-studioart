@@ -35,9 +35,10 @@ So far it contains:
   integer or 32-bit float, `WAVE_FORMAT_EXTENSIBLE`, streamed in 64 KB
   reads and converted to stereo `S32_LE`. No resampler yet: other rates
   are refused with a hint to convert (`ffmpeg -ar 48000`)
-- **crash recovery** (`src/supervisor.rs`): follows the player's log to
-  know whether it holds the output, and after an unclean exit claims and
-  releases once so the controller learns playback stopped
+- **crash recovery** (`src/supervisor.rs`) tracks the player's claim.
+  If the player dies holding the output, the supervisor checks that ALSA
+  reports `closed` before reclaiming and releasing the source. It skips
+  recovery if the check fails.
 - fakes for tests (`src/fake.rs`, and `src/fake_binder.rs`, which plays the
   kernel, the service manager and `mediaserver`)
 
@@ -185,9 +186,10 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   Kalman time filter (offset and drift)
 - **Audio**: PCM at 48 kHz stereo, 24-bit preferred, 16-bit as the
   fallback every server must offer, so no decoder or resampler is needed.
-  `stream/start` claims the output through the focus service,
-  `stream/end` reports stopped and releases. Chunks are scheduled by their
-  server timestamps: each 1024-frame block is rendered for the moment ALSA
+  `stream/start` claims the output through the focus service.
+  `stream/end` releases it unless the speaker requested a pause.
+  Chunks are scheduled by their server timestamps. Each 1024-frame block
+  is rendered for the moment ALSA
   will play it (`SNDRV_PCM_IOCTL_DELAY`), and the error is averaged over
   about 200 ms and corrected by dropping or repeating one frame per block,
   the spec's suggested strategy
@@ -208,8 +210,9 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   paused) for up to 10 minutes, so the speaker's Resume still reaches it;
   a resumed claim waits 15 s for the stream. A Stop releases the output.
   Without the controller role a pause only mutes in sync, and a stop makes
-  the player leave its group. An AirPlay takeover makes the player leave
-  its group
+  the player leave its group. Losing the player role or its server connection
+  releases even a paused claim. A new session starts with an empty buffer
+  and its own queue of speaker controls.
 - **Timing parameters** (`src/sendspin/stats.rs`): every chunk's arrival
   delay is measured from its `send_ahead`, as the spec defines it
   (`arrival - client_time(timestamp - send_ahead)`), over a 60 s window.
@@ -306,12 +309,13 @@ brings the music back without stopping, as on every Sendspin speaker.
 
 **Takeovers** (`src/luci.rs`): the speaker reports its current source
 (LUCI ops `0x0A`, `0x32`) and `Play Status` (op `0x33`: 0 playing, 1
-stopped, 2 paused) on port 7777. When another source takes the output
-(AirPlay, the speaker playing a URL), the player asks Music Assistant to
-pause instead of leaving the group. When that source then stops, or the
-output returns to no source, within 2 minutes, it sends `play` and the
-queue continues; a pause of the other source, or a longer takeover, leaves
-it paused. The URL player keeps the output after its clip ends and only
+stopped, 2 paused) on port 7777. When AirPlay or a URL interrupts music,
+the player asks Music Assistant to pause. If the server cannot accept
+`pause`, the player leaves the group. If the other source stops or frees
+the output within 2 minutes, the player requests `play` on the same
+connection. A longer takeover or a pause of the other source leaves the
+queue paused. Music already paused on the speaker stays paused.
+The URL player keeps the output after its clip ends and only
 reports stopped. On the A100 a 2.7 s TTS clip from the URL player paused
 the music for 3.5 s: pause sent 3 ms after the takeover, `play` as the
 clip ended, the stream back 0.8 s later.

@@ -59,7 +59,7 @@ impl Tracker {
 /// Whether another process has the PCM open, from
 /// `/proc/asound/card0/pcm0p/sub0/status`. "closed" means free.
 pub fn pcm_busy(status: &str) -> bool {
-    !status.trim_start().starts_with("closed")
+    status.trim() != "closed"
 }
 
 /// What recovery did.
@@ -92,8 +92,9 @@ pub fn recover<F: Focus>(
     if !focus.request(source)? {
         return Ok(Recovery::Denied);
     }
-    let _ = focus.report(Reported::Stopped);
+    let stopped = focus.report(Reported::Stopped);
     focus.release();
+    stopped?;
     Ok(Recovery::Cleared)
 }
 
@@ -120,6 +121,8 @@ mod tests {
     #[test]
     fn pcm_status_closed_means_free() {
         assert!(!pcm_busy("closed\n"));
+        assert!(pcm_busy(""));
+        assert!(pcm_busy("closed?"));
         assert!(pcm_busy("state: RUNNING\nowner_pid   : 1217\n"));
     }
 
@@ -148,6 +151,16 @@ mod tests {
                 Call::Release
             ]
         );
+    }
+
+    #[test]
+    fn a_failed_stop_report_releases_the_claim_and_fails_recovery() {
+        let log = fake::log();
+        let mut focus = FakeFocus::granting(&log);
+        focus.fail_report = true;
+        let result = recover(Some(31), "closed", || Ok(focus));
+        assert!(result.is_err());
+        assert_eq!(log.borrow().last(), Some(&Call::Release));
     }
 
     #[test]

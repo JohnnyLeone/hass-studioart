@@ -145,6 +145,8 @@ pub enum Audio {
     Clear { from: Option<i64> },
     /// The stream ended: stop output and drop buffers.
     End,
+    /// The player role or its connection is gone. Release even a paused claim.
+    Deactivate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -744,6 +746,8 @@ impl Session {
             return self.fail("server/activate with an unknown activity");
         }
         let first = self.phase == Phase::AwaitActivate;
+        let was_player = self.player_active();
+        let was_playback = self.playback();
         if let Some(roles) = names("active_roles") {
             self.active_roles = roles;
         } else if first {
@@ -753,7 +757,6 @@ impl Session {
             // A removed role's state is discarded.
             self.controller_commands.clear();
         }
-        let was_playback = self.playback();
         self.activities = activities;
         self.activation = Some(self.activities.clone());
         self.phase = Phase::Active;
@@ -768,8 +771,13 @@ impl Session {
                 obj(vec![("reason", "method_not_supported".into())]),
             ))?;
         }
-        if was_playback && !self.playback() && self.stream_active {
+        if was_player && !self.player_active() {
             self.stream_active = false;
+            self.running = false;
+            self.audio.push(Audio::Deactivate);
+        } else if was_playback && !self.playback() && self.stream_active {
+            self.stream_active = false;
+            self.running = false;
             self.audio.push(Audio::End);
         }
         if first {
@@ -932,6 +940,8 @@ impl Session {
     /// a restart only waits for the ALSA queue, so the lead time reported
     /// drops; it goes back up before the next stream starts from idle.
     pub fn set_running(&mut self, running: bool) -> Result<(), Error> {
+        // A queued notification may arrive just after the role was revoked.
+        let running = running && self.playback();
         if self.running == running {
             return Ok(());
         }
