@@ -1,7 +1,7 @@
 # Progress
 
 Short status of the project. Update it with each research PR.
-Last updated 2026-12-23.
+Last updated 2026-12-26.
 
 **Goal** — keep the Revox STUDIOART A100 usable with maintainable,
 open-source software. Start with a [temporary player on stock LS9 Linux](LS9_USERSPACE.md).
@@ -27,12 +27,20 @@ Prove independent recovery before testing a replacement root filesystem.
 | Controller recovery (SWD or bootloader) | ⛔ Not started, needs the board | [Controller safety](CONTROLLER_REQUIREMENTS.md#safety) |
 | Replacement controller firmware | ⬜ Deferred. V44 remains the hardware controller | — |
 
+## Playback review (2026-12-26)
+
+The owner reports several days of stable use. Offline regression tests
+now cover paused takeovers, server replacement, loss of the player role,
+the first audio frame after a timed announcement cut and errors during
+focus handling. The updated player still needs a hardware check.
+
 ## Next steps
 
 1. Measure the A100's own delay after the ALSA output (DSP and the
    Kleernet partner) against another Sendspin speaker and set it as the
-   output delay. Keep the player running for hours to catch the rare
-   Music Assistant disconnect; its cause is now logged.
+   output delay. On the next player trial, check that a touch pause
+   survives a short AirPlay takeover and that reconnecting releases the
+   old claim. Save the disconnect log if Music Assistant drops again.
 2. In parallel, complete the per-unit backups and verify independent LS9
    recovery. Keep one speaker as the stock reference.
 3. Persistent startup and application rollback come after the backups.

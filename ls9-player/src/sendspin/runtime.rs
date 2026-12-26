@@ -98,8 +98,8 @@ impl Default for Options {
 
 enum ToAudio {
     Event(Audio),
-    /// The clock of a newly admitted connection's server.
-    UseFilter(Arc<Mutex<TimeFilter>>),
+    /// Keep the clock and return path specific to the admitted connection.
+    Admit(Arc<Mutex<TimeFilter>>, Sender<FromAudio>),
     /// Delay after the speaker's output changed, ms.
     OutputDelay(u16),
     /// What the speaker reports about its output (LUCI pushes).
@@ -108,7 +108,6 @@ enum ToAudio {
 }
 
 enum FromAudio {
-    VolumeState(u8, bool),
     Leave,
     /// The output started or stopped playing.
     Running(bool),
@@ -306,9 +305,14 @@ fn arbitrate(
     server_id: &str,
     activities: &[String],
     filter: &Arc<Mutex<TimeFilter>>,
+    notes: &Sender<FromAudio>,
 ) -> Verdict {
     let rank = activity_rank(activities);
     let mut admitted = shared.admitted.lock().expect("admitted");
+    // An activation already in flight cannot reclaim a displaced connection.
+    if conn.stop.load(Ordering::SeqCst) {
+        return Verdict::Rejected;
+    }
     let verdict = match admitted.as_mut() {
         Some(current) if Arc::ptr_eq(&current.conn, conn) => {
             current.rank = rank;
@@ -338,7 +342,7 @@ fn arbitrate(
                     .to_audio
                     .lock()
                     .expect("to_audio")
-                    .send(ToAudio::Event(Audio::End));
+                    .send(ToAudio::Event(Audio::Deactivate));
                 Verdict::Admitted
             } else {
                 Verdict::Rejected
@@ -357,9 +361,9 @@ fn arbitrate(
             .to_audio
             .lock()
             .expect("to_audio")
-            .send(ToAudio::UseFilter(Arc::clone(filter)));
+            .send(ToAudio::Admit(Arc::clone(filter), notes.clone()));
     }
-    drop(admitted);
+    // Keep the last-playback update in admission order on rapid reconnects.
     if rank == 2 && !matches!(verdict, Verdict::Rejected) {
         let mut last = shared.last_playback.lock().expect("last playback");
         if last.as_deref() != Some(server_id) {
@@ -531,22 +535,14 @@ where
     };
     let mut responder = mdns::Responder::start(service, log).map_err(|e| format!("mdns: {e}"))?;
 
-    // Replaced by the clock of each admitted connection.
-    let filter = Arc::new(Mutex::new(TimeFilter::default()));
     let (to_audio, audio_rx) = mpsc::channel();
-    let (audio_tx, from_audio) = mpsc::channel();
-    let from_audio = Arc::new(Mutex::new(from_audio));
-    let audio_filter = Arc::clone(&filter);
     let source = options.source;
     let initial_delay = options.config.output_delay_ms;
-    let audio_notes = audio_tx.clone();
     let audio_control = control_tx.clone();
     let audio = thread::spawn(move || {
         audio_thread(
             audio_rx,
-            audio_notes,
             audio_control,
-            audio_filter,
             connect_focus,
             make_output,
             source,
@@ -561,8 +557,8 @@ where
     });
     let volume_state = Arc::new(Mutex::new(volume.state()));
     let control = {
-        let (state, notes) = (Arc::clone(&volume_state), audio_tx);
-        thread::spawn(move || control_thread(control_rx, speaker, volume, state, notes, log))
+        let state = Arc::clone(&volume_state);
+        thread::spawn(move || control_thread(control_rx, speaker, volume, state, log))
     };
 
     let shared = Arc::new(Shared {
@@ -573,16 +569,14 @@ where
         options,
         identity,
         to_audio: Mutex::new(to_audio.clone()),
-        from_audio,
         to_control: Mutex::new(control_tx.clone()),
         volume_state,
         should_stop,
         log,
         admitted: Mutex::new(None),
     });
-    // Every accepted socket gets a thread. One that completes the
-    // WebSocket upgrade replaces the admitted connection; anything else
-    // (probes, plain HTTP) ends on its own without disturbing it.
+    // Every accepted socket gets a thread. Only a winning activation
+    // replaces the admitted connection.
     let mut threads: Vec<(Arc<Conn>, JoinHandle<()>)> = Vec::new();
     while !should_stop() {
         match listener.accept() {
@@ -629,7 +623,6 @@ struct Shared {
     options: Options,
     identity: Identity,
     to_audio: Mutex<Sender<ToAudio>>,
-    from_audio: Arc<Mutex<Receiver<FromAudio>>>,
     to_control: Mutex<Sender<ControlMsg>>,
     /// Latest `(volume, muted)`, for sessions that start later.
     volume_state: Arc<Mutex<Option<(u8, bool)>>>,
@@ -669,6 +662,7 @@ fn flush(
             }
         }
     }
+    let to_audio = shared.to_audio.lock().expect("to_audio");
     if !conn.admitted.load(Ordering::SeqCst) || conn.stop.load(Ordering::SeqCst) {
         // Not (or no longer) the admitted connection: nothing of it may
         // reach the speaker.
@@ -676,7 +670,6 @@ fn flush(
         session.take_commands();
         return Ok(open);
     }
-    let to_audio = shared.to_audio.lock().expect("to_audio");
     for event in session.take_audio() {
         let _ = to_audio.send(ToAudio::Event(event));
     }
@@ -733,6 +726,9 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
         flush(&mut s, &writer, shared, conn).map_err(|e| e.to_string())?;
     }
 
+    // A replacement session must never consume a previous server's
+    // pending controls, even if the old ticker has already exited.
+    let (notes, from_audio) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
     let ticker = {
         let (session, writer, shared, closed, conn) = (
@@ -767,20 +763,13 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
                     let _ = flush(&mut s, &writer, &shared, &conn);
                     break;
                 }
-                // Only the admitted connection speaks for the speaker.
-                let notes: Vec<FromAudio> = if conn.admitted.load(Ordering::SeqCst) {
-                    shared
-                        .from_audio
-                        .lock()
-                        .expect("from_audio")
-                        .try_iter()
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                for note in notes {
+                if conn.admitted.load(Ordering::SeqCst)
+                    && let Some((v, m)) = *shared.volume_state.lock().expect("volume state")
+                {
+                    let _ = s.set_volume_state(v, m);
+                }
+                for note in from_audio.try_iter() {
                     let _ = match note {
-                        FromAudio::VolumeState(v, m) => s.set_volume_state(v, m),
                         FromAudio::Leave => s.leave(),
                         FromAudio::Running(r) => s.set_running(r),
                         FromAudio::SpeakerControl(c) => {
@@ -879,9 +868,10 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
         };
         if let Some(activities) = s.take_activation() {
             let server_id = s.server_id().to_string();
-            match arbitrate(shared, conn, &server_id, &activities, &filter) {
+            match arbitrate(shared, conn, &server_id, &activities, &filter, &notes) {
                 Verdict::Admitted => (shared.log)("sendspin: connection admitted"),
                 Verdict::Updated => {}
+                Verdict::Rejected if conn.stop.load(Ordering::SeqCst) => break Ok(()),
                 Verdict::Rejected => {
                     (shared.log)(
                         "sendspin: activation loses against the admitted server; rejecting",
@@ -920,19 +910,17 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
     }
     // Unless a newer session took over, the stream can't continue without
     // a server.
-    let still_admitted = {
+    {
         let mut admitted = shared.admitted.lock().expect("admitted");
         let ours = admitted
             .as_ref()
             .is_some_and(|a| Arc::ptr_eq(&a.conn, conn));
         if ours {
+            // Queue the reset before another connection can start a stream.
+            let to_audio = shared.to_audio.lock().expect("to_audio");
+            let _ = to_audio.send(ToAudio::Event(Audio::Deactivate));
             *admitted = None;
         }
-        ours
-    };
-    if still_admitted {
-        let to_audio = shared.to_audio.lock().expect("to_audio");
-        let _ = to_audio.send(ToAudio::Event(Audio::End));
     }
     if let Ok(w) = writer.lock() {
         let _ = w.shutdown(Shutdown::Both);
@@ -940,12 +928,9 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn audio_thread<F, O, C, M>(
     rx: Receiver<ToAudio>,
-    tx: Sender<FromAudio>,
     control: Sender<ControlMsg>,
-    mut filter: Arc<Mutex<TimeFilter>>,
     connect_focus: C,
     make_output: M,
     source: u32,
@@ -957,6 +942,9 @@ fn audio_thread<F, O, C, M>(
     C: Fn() -> Result<F, Error>,
     M: Fn() -> O,
 {
+    // No recipient or server clock until the first admission.
+    let (mut tx, _) = mpsc::channel();
+    let mut filter = Arc::<Mutex<TimeFilter>>::default();
     let mut player: Option<Player<F, O>> = None;
     let mut playout = Playout::default();
     let mut streaming = false;
@@ -992,7 +980,11 @@ fn audio_thread<F, O, C, M>(
                     }
                     return;
                 }
-                ToAudio::UseFilter(f) => filter = f,
+                ToAudio::Admit(f, notes) => {
+                    filter = f;
+                    tx = notes;
+                    running = false;
+                }
                 ToAudio::Event(Audio::Start(format)) => {
                     let fresh = !streaming;
                     if fresh {
@@ -1039,13 +1031,19 @@ fn audio_thread<F, O, C, M>(
                         let _ = tx.send(FromAudio::SpeakerControl(Control::Resume));
                     }
                 }
-                ToAudio::Event(Audio::End) => {
+                ToAudio::Event(end @ (Audio::End | Audio::Deactivate)) => {
                     if streaming {
                         log(&format!("audio: stream ends, {:?}", playout.stats));
                     }
                     streaming = false;
                     playout.reset();
-                    if player.as_ref().is_some_and(|p| p.state() == State::Paused) {
+                    if end == Audio::Deactivate {
+                        takeover.clear();
+                        held_since = None;
+                    }
+                    if end == Audio::End
+                        && player.as_ref().is_some_and(|p| p.state() == State::Paused)
+                    {
                         // Paused on the speaker: keep the claim, so its
                         // Resume comes to us and resumes the queue.
                         log("audio: holding the paused claim for the speaker's Resume");
@@ -1063,7 +1061,7 @@ fn audio_thread<F, O, C, M>(
             }
             continue;
         };
-        match p.state() {
+        let served = match p.state() {
             State::Playing => {
                 let delay = i64::from(p.output_delay_frames().unwrap_or(0));
                 let local = now_us() + delay * 1_000_000 / RATE as i64;
@@ -1072,12 +1070,12 @@ fn audio_thread<F, O, C, M>(
                 let play_at = filter.lock().expect("filter").compute_server_time(local) + delay_us;
                 playout.render(BLOCK_FRAMES, play_at, &mut buf);
                 p.write(&buf);
-                let _ = p.focus_mut().serve(0);
+                p.focus_mut().serve(0)
             }
             State::Paused => {
                 // Touch pause: keep the claim, stay silent, keep up with
                 // the timeline so resume is in sync.
-                let _ = p.focus_mut().serve(100);
+                let result = p.focus_mut().serve(100);
                 let now = filter.lock().expect("filter").compute_server_time(now_us());
                 playout.discard_before(now);
                 if held_since.is_some_and(|t| t.elapsed() > HOLD_PAUSED) {
@@ -1085,9 +1083,10 @@ fn audio_thread<F, O, C, M>(
                     held_since = None;
                     p.stop();
                 }
+                result
             }
-            State::Idle => {}
-        }
+            State::Idle => Ok(()),
+        };
         if p.state() == State::Playing && !streaming {
             // Resumed on the speaker; the server should start streaming.
             let since = *held_since.get_or_insert_with(Instant::now);
@@ -1108,17 +1107,22 @@ fn audio_thread<F, O, C, M>(
                     let _ = tx.send(FromAudio::SpeakerControl(*c));
                 }
                 Event::FocusLost => {
-                    // Paused, not left: once the other source is done the
-                    // queue resumes (see Takeover).
                     log("audio: another renderer took the output");
-                    let _ = tx.send(FromAudio::Interrupted);
-                    takeover.started(Instant::now());
+                    // A takeover must never undo a user's pause.
+                    if streaming && p.state() == State::Playing {
+                        let _ = tx.send(FromAudio::Interrupted);
+                        takeover.started(Instant::now());
+                    }
                     streaming = false;
                     playout.reset();
                 }
                 _ => {}
             }
             p.handle(event);
+        }
+        if let Err(e) = served {
+            log(&format!("audio: focus service failed: {e}"));
+            p.handle(Event::Disconnected);
         }
         if playout.stats.underruns > underruns {
             underruns = playout.stats.underruns;
@@ -1196,21 +1200,16 @@ where
 }
 
 /// Owns the speaker connection and the volume/mute state: applies
-/// Music Assistant's commands and reports every change to the sessions.
+/// Music Assistant's commands and publishes the latest state for the ticker.
 fn control_thread(
     rx: Receiver<ControlMsg>,
     mut speaker: Option<Speaker>,
     mut volume: VolumeControl,
     latest: Arc<Mutex<Option<(u8, bool)>>>,
-    notes: Sender<FromAudio>,
     log: fn(&str),
 ) {
     let publish = |volume: &VolumeControl| {
-        let state = volume.state();
-        *latest.lock().expect("volume state") = state;
-        if let Some((v, m)) = state {
-            let _ = notes.send(FromAudio::VolumeState(v, m));
-        }
+        *latest.lock().expect("volume state") = volume.state();
     };
     let apply = |speaker: &Option<Speaker>, value: Option<u8>| {
         if let (Some(speaker), Some(value)) = (speaker, value)
@@ -1257,6 +1256,138 @@ fn control_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binder::{focus_code, listener_code};
+    use crate::fake::{self, Call, FakeOutput};
+    use crate::fake_binder::{FakeBinder, Kernel, Scheduled, When};
+    use crate::sendspin::session::PcmFormat;
+    use crate::transport::BinderFocus;
+
+    const PCM: PcmFormat = PcmFormat {
+        sample_rate: 48_000,
+        channels: 2,
+        bit_depth: 16,
+    };
+
+    fn pause() -> Scheduled {
+        Scheduled {
+            when: When::During(focus_code::UPDATE_PLAYER_STATE),
+            code: listener_code::PLAY_CONTROL,
+            data: b"PAUSE\0\0\0".to_vec(),
+            one_way: false,
+        }
+    }
+
+    fn takeover() -> Scheduled {
+        Scheduled {
+            when: When::Idle { after_waits: 0 },
+            code: listener_code::STOP,
+            data: vec![],
+            one_way: false,
+        }
+    }
+
+    // Queue the second batch during the first claim. The actual audio loop
+    // handles the Binder callbacks between batches, without timing sleeps.
+    fn run_audio(
+        init: impl FnOnce(&mut Kernel),
+        next: Vec<ToAudio>,
+    ) -> (Vec<FromAudio>, fake::Log) {
+        let log = fake::log();
+        let (send, rx) = mpsc::channel();
+        let (tx, notes) = mpsc::channel();
+        let (control, _) = mpsc::channel();
+        let script = std::cell::Cell::new(Some((init, next)));
+        send.send(ToAudio::Admit(Arc::default(), tx)).unwrap();
+        send.send(ToAudio::Event(Audio::Start(PCM))).unwrap();
+        audio_thread(
+            rx,
+            control,
+            || {
+                let (driver, kernel) = FakeBinder::new(true, true);
+                if let Some((init, next)) = script.take() {
+                    init(&mut kernel.borrow_mut());
+                    for message in next {
+                        send.send(message).unwrap();
+                    }
+                    send.send(ToAudio::Shutdown).unwrap();
+                }
+                BinderFocus::connect(driver, 0x42000, None)
+            },
+            || FakeOutput::new(&log),
+            DEFAULT_SOURCE,
+            0,
+            |_| {},
+        );
+        (notes.try_iter().collect(), log)
+    }
+
+    #[test]
+    fn a_takeover_resumes_only_music_that_was_playing() {
+        for paused in [true, false] {
+            let (notes, _) = run_audio(
+                |k| {
+                    if paused {
+                        k.scheduled.push(pause());
+                    }
+                    k.scheduled.push(takeover());
+                },
+                vec![
+                    ToAudio::Speaker(luci::Push::Source(1)),
+                    ToAudio::Speaker(luci::Push::Source(0)),
+                ],
+            );
+            assert_eq!(
+                notes.iter().any(|n| matches!(n, FromAudio::Interrupted)),
+                !paused
+            );
+            assert_eq!(
+                notes
+                    .iter()
+                    .any(|n| matches!(n, FromAudio::SpeakerControl(Control::Resume))),
+                !paused
+            );
+        }
+    }
+
+    #[test]
+    fn a_replacement_server_never_resumes_the_old_queue() {
+        let (new_tx, new_notes) = mpsc::channel();
+        let (old_notes, _) = run_audio(
+            |k| k.scheduled.push(takeover()),
+            vec![
+                ToAudio::Speaker(luci::Push::Source(1)),
+                ToAudio::Event(Audio::Deactivate),
+                ToAudio::Admit(Arc::default(), new_tx),
+                ToAudio::Speaker(luci::Push::Source(0)),
+            ],
+        );
+        assert!(matches!(old_notes.as_slice(), [FromAudio::Interrupted]));
+        assert!(new_notes.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn a_failed_binder_wait_stops_playback() {
+        let (notes, log) = run_audio(|k| k.fail_wait = true, vec![]);
+        assert!(matches!(notes.as_slice(), [FromAudio::SpeakerStopped]));
+        assert_eq!(log.borrow().last(), Some(&Call::Close));
+    }
+
+    #[test]
+    fn a_paused_claim_is_reused_only_by_the_same_player() {
+        for (end, opens) in [(Audio::End, 1), (Audio::Deactivate, 2)] {
+            let (_, log) = run_audio(
+                |k| k.scheduled.push(pause()),
+                vec![ToAudio::Event(end), ToAudio::Event(Audio::Start(PCM))],
+            );
+            assert_eq!(
+                log.borrow()
+                    .iter()
+                    .filter(|c| matches!(c, Call::Open(_)))
+                    .count(),
+                opens
+            );
+        }
+    }
 
     fn entry(name: &str, state: &str, mac: &str) -> (String, String, String) {
         (name.into(), format!("{state}\n"), format!("{mac}\n"))
