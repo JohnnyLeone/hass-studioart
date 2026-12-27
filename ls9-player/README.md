@@ -153,7 +153,7 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 | `selftest` | Scripted handover against in-memory backends |
 | `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover, the stop key, or SIGINT, SIGTERM or SIGHUP, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
 | `play <file.wav> [source]` | LS9 only. Check the file, then play it like `tone`: claim, report playing, wait 1.5 s, stream, report stopped, release. Same stop, pause and takeover handling. Exit 2: unreadable or unsupported file; 3: no Binder or service; 4: denied |
-| `sendspin [--name N] [--port P] [--state DIR] [--source S] [--no-speaker] [--wake-before-play] [--trace-start\|--trace-controls]` | LS9 only. Run a Sendspin player (see [Sendspin](#sendspin)). Defaults: the speaker's own name, port 8928, identity in `/lsync/ls9-player` (persistent; `/tmp/ls9-sendspin` where `/lsync` is missing), source 31, volume and mute through the speaker's control port. `--name` fixes the name, `--no-speaker` drops the control port. Run it under `supervise` |
+| `sendspin [--name N] [--port P] [--state DIR] [--source S] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start\|--trace-controls]` | LS9 only. Run a Sendspin player (see [Sendspin](#sendspin)). Defaults: the speaker's own name, port 8928, identity in `/lsync/ls9-player` (persistent; `/tmp/ls9-sendspin` where `/lsync` is missing), source 31, volume and mute through the speaker's control port. `--name` fixes the name, `--no-speaker` drops the control port. `--lead` (default 1250) and `--held-lead` (900) set the startup leads in ms, `--hold` how long an output stays held after a pause (default 240 s, 0 releases at once). Run it under `supervise` |
 | `clock` | Print Unix time in microseconds for every line of stdin during [startup measurements](#measuring-playback-startup). |
 | `test-clip <out.wav>` | Write a 9 s channel check: 440 Hz left only, 660 Hz right only, then an A major chord on both, each at −24 dBFS. Runs anywhere |
 | `supervise <command> …` | LS9 only. Run `ls9-player <command> …` as a child and pass its output through. Forward SIGINT, SIGTERM and SIGHUP to it as SIGTERM. If the child exits while holding the output and no other process has the PCM open, wait 250 ms, then claim the same source, report stopped and release. Exits with the child's code |
@@ -225,8 +225,10 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   clear) give no sample. A new value is
   reported only after 30 s of samples, a rise after it held 5 s, a drop
   after 60 s, and nothing inside a ±20 % band. `required_lead_time_ms` is
-  2000 from idle (focus claim, controller unmute, ALSA) and 250 while the
-  output plays, so a seek or track jump restarts faster
+  1250 from idle (wake, focus claim, controller unmute, ALSA), 900 while
+  the output is held after a pause (controller unmute only, see
+  [Pause hold](#pause-hold-2026-12-27)) and 250 while the output plays, so
+  a seek or track jump restarts faster
 - **Output delay**: `set_output_delay` is offered and the value is kept in
   `output_delay_ms` next to the identity, so it survives restarts as the
   spec requires. Playback runs that much ahead of the timeline, for
@@ -280,7 +282,8 @@ never reports its power state,
 integration offers optional **Wake** and **Standby now** buttons, but no
 power control on its media player.
 
-The experimental `--wake-before-play` option sends Wake (`0x0233`) over
+Wake before play (on by default since 2026-12-27; `--no-wake-before-play`
+turns it off) sends Wake (`0x0233`) over
 the speaker control port before forwarding a local Play. For starts from
 Music Assistant, the earliest opportunity is playback activation on the
 admitted player connection. A local Wake covers the next activation for
@@ -292,7 +295,8 @@ speaker is already awake. A failed write is logged and Play proceeds.
 After a successful Wake the player buffers incoming audio but waits until
 400 ms after the request to claim the output. This overlaps the existing
 lead time and leaves the server timestamps unchanged. All controller
-Pause commands still reach the normal handler. The option is off by default.
+Pause commands still reach the normal handler. The 1,250 ms idle lead
+relies on it.
 
 Not yet, from a spec and Music Assistant audit (2026-12-23):
 
@@ -506,6 +510,31 @@ about 6 ms before to 7 ms after that estimate. Closing the device uses
 played. Check the last nonzero frame and queued frames at close before
 changing shutdown behavior. These are digital timings, without an
 acoustic measurement.
+
+#### Pause hold, 2026-12-27
+
+A pause in Music Assistant or Home Assistant ends the stream. The player
+used to release the output, so every resume was a cold start: Music
+Assistant's own 0.9–2.1 s before activation, then the full idle lead.
+Now it reports Paused to the focus service and keeps the claim and the
+PCM open for 240 s, less than V44's five-minute inactivity standby. A
+resume reuses the output and reports a 900 ms held lead. A speaker pause
+keeps its separate 600 s hold. Music Assistant removes the playback
+activity before it ends the stream; the held state is kept through that
+and reported when playback returns.
+
+V44 re-runs its unmute after Paused → Playing. One A100, volume 20–37,
+zero output delay, `--trace-start` with the USB timing tool:
+
+| Run | Lead from Music Assistant | A100 radio unmute after resume | Estimated first PCM | Margin |
+|---|---:|---:|---:|---:|
+| Held resumes at the 1,250 ms lead (4, pauses of 2–17 s) | 1,222–1,231 ms | 539–552 ms (704 ms once, V44 in standby) | 1,225–1,230 ms | 523–692 ms |
+| Held resumes at the 900 ms lead (2, pauses of about 30 and 60 s) | 870–880 ms | 538 ms | 883–884 ms | 345–346 ms |
+
+All runs had zero skipped initial frames. In one first-trial pause V44
+entered standby about 9 s after the pause although the output was held.
+Wake before play woke it 222 ms before the stream started. These are
+digital timings without an acoustic measurement.
 
 ### Announcements (TTS)
 

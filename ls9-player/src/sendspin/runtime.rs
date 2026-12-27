@@ -45,6 +45,11 @@ const TOS_LOW_DELAY: u32 = 0xB8;
 /// After the server ends the stream for a pause the speaker asked for, the
 /// claim is held this long so the speaker's Resume still reaches us.
 const HOLD_PAUSED: Duration = Duration::from_secs(600);
+/// After the server ends a stream (a pause in Music Assistant or Home
+/// Assistant), the output stays claimed and paused this long, so a resume
+/// skips the claim and the PCM open. Shorter than V44's five-minute
+/// inactivity standby.
+pub const HOLD_AFTER_PAUSE: Duration = Duration::from_secs(240);
 /// A resumed claim waits this long for the server to start streaming.
 const WAIT_FOR_STREAM: Duration = Duration::from_secs(15);
 // V44 can toggle playback if the new source is claimed during wake.
@@ -77,6 +82,9 @@ pub struct Options {
     pub trace_controls: bool,
     /// Ask the V44 controller to wake before local or server-initiated playback.
     pub wake_before_play: bool,
+    /// Hold the output paused this long after the server ends a stream
+    /// (zero: release at once).
+    pub hold_after_pause: Duration,
     pub port: u16,
     pub path: String,
     /// Where the Curve25519 identity is kept.
@@ -98,7 +106,9 @@ impl Default for Options {
             config: Config::default(),
             trace_start: false,
             trace_controls: false,
-            wake_before_play: false,
+            // Measured: 1,250 ms starts need V44 woken before the claim.
+            wake_before_play: true,
+            hold_after_pause: HOLD_AFTER_PAUSE,
             port: 8928,
             path: "/sendspin".into(),
             identity_path: PathBuf::from("/tmp/ls9-sendspin/identity"),
@@ -127,6 +137,8 @@ enum FromAudio {
     TrialLead(i64),
     /// The output started or stopped playing.
     Running(bool),
+    /// The output is held paused for a quick resume, or not any more.
+    Held(bool),
     /// A play control on the speaker (touch, app) for the server's queue.
     SpeakerControl(Control),
     /// The speaker stopped playback: stop the queue, or leave the group.
@@ -514,11 +526,19 @@ where
     }
     options.config.output_delay_settable = true;
     log(&format!(
-        "sendspin: output delay {} ms, min_buffer {} ms, lead {} ms ({} ms while playing)",
+        "sendspin: output delay {} ms, min_buffer {} ms, lead {} ms ({} ms while playing, \
+         {} ms while held), hold after pause {} s, wake before play {}",
         options.config.output_delay_ms,
         options.config.min_buffer_ms,
         options.config.required_lead_time_ms,
-        options.config.running_lead_time_ms
+        options.config.running_lead_time_ms,
+        options.config.held_lead_time_ms,
+        options.hold_after_pause.as_secs(),
+        if options.wake_before_play {
+            "on"
+        } else {
+            "off"
+        }
     ));
 
     // The speaker's control API: name, volume, and volume commands.
@@ -592,6 +612,7 @@ where
     let (to_audio, audio_rx) = mpsc::channel();
     let source = options.source;
     let initial_delay = options.config.output_delay_ms;
+    let hold_after_pause = options.hold_after_pause;
     let audio_control = control_tx.clone();
     let audio = thread::spawn(move || {
         audio_thread(
@@ -601,6 +622,7 @@ where
             make_output,
             source,
             initial_delay,
+            hold_after_pause,
             log,
         )
     });
@@ -882,6 +904,7 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
                     let _ = match note {
                         FromAudio::Leave => s.leave(),
                         FromAudio::Running(r) => s.set_running(r),
+                        FromAudio::Held(h) => s.set_held(h),
                         FromAudio::TrialLead(ms) => {
                             let result = s.trial_lead(ms);
                             (shared.log)(&format!(
@@ -1070,6 +1093,7 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audio_thread<F, O, C, M>(
     rx: Receiver<ToAudio>,
     control: Sender<ControlMsg>,
@@ -1077,6 +1101,7 @@ fn audio_thread<F, O, C, M>(
     make_output: M,
     source: u32,
     initial_delay: u16,
+    hold_after_pause: Duration,
     log: fn(&str),
 ) where
     F: FocusEvents,
@@ -1099,6 +1124,9 @@ fn audio_thread<F, O, C, M>(
     // Since when a claim is held without a stream (paused, or resumed and
     // waiting for the server).
     let mut held_since: Option<Instant> = None;
+    // How long the current hold may last (a speaker pause or a server's).
+    let mut hold_limit = HOLD_PAUSED;
+    let mut held = false;
     let mut takeover = Takeover::default();
     let mut trace: Option<Startup> = None;
     loop {
@@ -1212,13 +1240,36 @@ fn audio_thread<F, O, C, M>(
                         takeover.clear();
                         held_since = None;
                     }
-                    if end == Audio::End
-                        && player.as_ref().is_some_and(|p| p.state() == State::Paused)
-                    {
+                    let state = player.as_ref().map(Player::state);
+                    if end == Audio::End && state == Some(State::Paused) {
                         // Paused on the speaker: keep the claim, so its
                         // Resume comes to us and resumes the queue.
                         log("audio: holding the paused claim for the speaker's Resume");
                         held_since = Some(Instant::now());
+                        hold_limit = HOLD_PAUSED;
+                        held = true;
+                        let _ = tx.send(FromAudio::Held(true));
+                    } else if end == Audio::End
+                        && state == Some(State::Playing)
+                        && !hold_after_pause.is_zero()
+                        && let Some(p) = player.as_mut()
+                    {
+                        // Paused in the app (the server ended the stream):
+                        // report paused but keep the claim and the PCM, so
+                        // a resume within the hold skips the cold start.
+                        p.handle(Event::Control(Control::Pause));
+                        if p.state() == State::Paused {
+                            log("audio: holding the output paused for a quick resume");
+                            held_since = Some(Instant::now());
+                            hold_limit = hold_after_pause;
+                            // Tell the session now, so the shorter lead goes
+                            // out before the server's next start.
+                            held = true;
+                            let _ = tx.send(FromAudio::Held(true));
+                        } else if let Some(mut p) = player.take() {
+                            p.stop();
+                            conn.claimed.store(false, Ordering::SeqCst);
+                        }
                     } else if let Some(mut p) = player.take() {
                         p.stop();
                         conn.claimed.store(false, Ordering::SeqCst);
@@ -1247,6 +1298,10 @@ fn audio_thread<F, O, C, M>(
                 running = false;
                 let _ = tx.send(FromAudio::Running(false));
             }
+            if held {
+                held = false;
+                let _ = tx.send(FromAudio::Held(false));
+            }
             continue;
         };
         let served = match p.state() {
@@ -1272,7 +1327,7 @@ fn audio_thread<F, O, C, M>(
                 let result = p.focus_mut().serve(100);
                 let now = filter.lock().expect("filter").compute_server_time(now_us());
                 playout.discard_before(now);
-                if held_since.is_some_and(|t| t.elapsed() > HOLD_PAUSED) {
+                if held_since.is_some_and(|t| t.elapsed() > hold_limit) {
                     log("audio: paused too long; releasing the output");
                     held_since = None;
                     p.stop();
@@ -1328,6 +1383,11 @@ fn audio_thread<F, O, C, M>(
             log(&format!(
                 "audio: underrun, the buffer ran dry ({underruns} since start)"
             ));
+        }
+        let now_held = p.state() == State::Paused && held_since.is_some();
+        if now_held != held {
+            held = now_held;
+            let _ = tx.send(FromAudio::Held(held));
         }
         let now_running = p.state() == State::Playing;
         if now_running != running {
@@ -1506,6 +1566,14 @@ mod tests {
         init: impl FnOnce(&mut Kernel),
         next: Vec<ToAudio>,
     ) -> (Vec<FromAudio>, fake::Log) {
+        run_audio_holding(Duration::ZERO, init, next)
+    }
+
+    fn run_audio_holding(
+        hold: Duration,
+        init: impl FnOnce(&mut Kernel),
+        next: Vec<ToAudio>,
+    ) -> (Vec<FromAudio>, fake::Log) {
         let log = fake::log();
         let (send, rx) = mpsc::channel();
         let (tx, notes) = mpsc::channel();
@@ -1531,6 +1599,7 @@ mod tests {
             || FakeOutput::new(&log),
             DEFAULT_SOURCE,
             0,
+            hold,
             |_| {},
         );
         (notes.try_iter().collect(), log)
@@ -1576,6 +1645,7 @@ mod tests {
             || FakeOutput::new(&log),
             DEFAULT_SOURCE,
             0,
+            Duration::ZERO,
             |line| {
                 if line.contains(" signal out_us=") {
                     SIGNAL.set(true);
@@ -1605,6 +1675,7 @@ mod tests {
             || FakeOutput::new(&log),
             DEFAULT_SOURCE,
             0,
+            Duration::ZERO,
             |_| {},
         );
         assert!(log.borrow().is_empty());
@@ -1713,6 +1784,44 @@ mod tests {
                 opens
             );
         }
+    }
+
+    #[test]
+    fn an_app_pause_holds_the_output_for_a_quick_resume() {
+        let opens = |log: &fake::Log| {
+            log.borrow()
+                .iter()
+                .filter(|c| matches!(c, Call::Open(_)))
+                .count()
+        };
+        let closes = |log: &fake::Log| log.borrow().iter().filter(|c| **c == Call::Close).count();
+        // The server ends the stream (an app pause): the output stays open
+        // and paused, and the session hears it is held.
+        let (notes, log) = run_audio_holding(
+            HOLD_AFTER_PAUSE,
+            |_| {},
+            vec![ToAudio::Event(Audio::End, None)],
+        );
+        assert!(notes.iter().any(|n| matches!(n, FromAudio::Held(true))));
+        assert_eq!(
+            log.borrow().last(),
+            Some(&Call::Close),
+            "closed only at shutdown"
+        );
+        assert_eq!(closes(&log), 1);
+        // A resume while held reuses the open output.
+        let pause_resume = || {
+            vec![
+                ToAudio::Event(Audio::End, None),
+                ToAudio::Event(Audio::Start(PCM), None),
+            ]
+        };
+        let (_, log) = run_audio_holding(HOLD_AFTER_PAUSE, |_| {}, pause_resume());
+        assert_eq!((opens(&log), closes(&log)), (1, 1));
+        // No hold: every resume is a cold start.
+        let (notes, log) = run_audio(|_| {}, pause_resume());
+        assert_eq!((opens(&log), closes(&log)), (2, 2));
+        assert!(!notes.iter().any(|n| matches!(n, FromAudio::Held(true))));
     }
 
     fn entry(name: &str, state: &str, mac: &str) -> (String, String, String) {

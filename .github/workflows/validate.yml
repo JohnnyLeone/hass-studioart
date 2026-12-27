@@ -30,6 +30,10 @@ jobs:
       - uses: actions/checkout@v7
       # ruff-action 4.x publishes immutable releases without a moving v4 tag
       - uses: astral-sh/ruff-action@v4.1.0
+        with:
+          # A pinned version skips the "latest" lookup on GitHub, which failed
+          # once with a 503 and broke the job without running Ruff.
+          version: "0.17.8"
       - run: ruff format --check .
 
   tests:
