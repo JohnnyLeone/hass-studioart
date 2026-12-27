@@ -20,6 +20,7 @@ pub mod json;
 pub mod luci;
 pub mod mdns;
 pub mod player;
+pub mod playout;
 pub mod probe;
 #[cfg(feature = "sendspin")]
 pub mod sendspin;

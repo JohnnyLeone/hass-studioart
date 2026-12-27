@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use super::clock::TimeFilter;
 use super::noise::Identity;
-use super::playout::{Playout, RATE};
 use super::session::{Audio, Command, Config, Out, Session};
 use super::timing::Startup;
 use super::volume::VolumeControl;
@@ -26,6 +25,7 @@ use crate::control::Control;
 use crate::luci;
 use crate::mdns;
 use crate::player::{DEFAULT_SOURCE, Error, Event, FocusEvents, Output, Player, State};
+use crate::playout::{Playout, RATE};
 use crate::speaker_api::{Speaker, Update};
 use crate::websocket::{self, Event as WsEvent};
 

@@ -125,18 +125,7 @@ pub enum Out {
 }
 
 /// PCM stream format from `stream/start`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PcmFormat {
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub bit_depth: u16,
-}
-
-impl PcmFormat {
-    pub fn frame_bytes(&self) -> usize {
-        usize::from(self.channels) * usize::from(self.bit_depth / 8)
-    }
-}
+pub use crate::playout::PcmFormat;
 
 /// Events for the audio side.
 #[derive(Clone, Debug, PartialEq, Eq)]
