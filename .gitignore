@@ -13,6 +13,8 @@ __pycache__/
 fw/
 *.img
 *.bin
+# Tables the vendored shairplay embeds (FairPlay), not firmware dumps
+!ls9-player/shairplay/src/crypto/fairplay_data/*.bin
 83_IMAGE_NETWORK*
 .omx/
 
