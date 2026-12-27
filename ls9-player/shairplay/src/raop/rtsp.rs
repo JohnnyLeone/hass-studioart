@@ -293,7 +293,10 @@ fn handle_teardown(
     if let Some(mut rtp) = conn.raop_rtp.take() {
         rtp.stop();
     }
-    if let Some(cmd) = &conn.playout_cmd {
+    for cmd in [conn.playout_cmd.take(), conn.realtime_cmd.take()]
+        .into_iter()
+        .flatten()
+    {
         let _ = cmd.send(crate::raop::buffered_audio::PlayoutCommand::Stop);
     }
     None

@@ -9,6 +9,8 @@ use shairplay::{
     Anchor, AudioFormat, AudioFrame, AudioHandler, AudioSession, FlushRange, PtpClock,
 };
 
+use crate::playout::RATE;
+
 /// Messages from the receiver to the audio loop.
 #[derive(Debug, PartialEq)]
 pub enum ToAudio {
@@ -26,6 +28,14 @@ pub enum ToAudio {
 
 /// Frames held while no anchor is known yet: about 10 s at 48 kHz.
 const MAX_PENDING_FRAMES: usize = 480_000;
+/// Chunks follow each other without gaps: the resampler's chunks vary in
+/// length (e.g. 276-418 frames for 352 source frames), so their RTP times
+/// alone would overlap or leave holes at every packet. The chained
+/// timeline is steered toward the RTP time by at most this much per chunk
+/// (about 2.5 ms/s at 125 chunks/s, far more than clock drift needs)...
+const STEER_US: f64 = 20.0;
+/// ...and starts over from the RTP time after a jump (lost packets, seek).
+const RESYNC_US: f64 = 20_000.0;
 
 /// Creates a [`Session`] per stream and forwards the sender's volume.
 pub struct Handler {
@@ -48,6 +58,7 @@ impl AudioHandler for Handler {
             anchor: None,
             pending: VecDeque::new(),
             pending_frames: 0,
+            next_at: None,
         })
     }
 
@@ -77,39 +88,50 @@ pub struct Session {
     /// Frames received before the first anchor, with their RTP timestamps.
     pending: VecDeque<(u32, Vec<[i32; 2]>)>,
     pending_frames: usize,
+    /// Where the next chunk starts on the chained timeline (Unix µs).
+    next_at: Option<f64>,
 }
 
 impl Session {
     /// Local play time (Unix µs) of the frame at `rtp`.
-    fn play_time(&self, rtp: u32) -> Option<i64> {
+    fn play_time(&self, rtp: u32) -> Option<f64> {
         let anchor = self.anchor?;
         let local_ns = self
             .clock
             .as_ref()?
             .local_time_for(anchor.master_time_of(rtp))?;
-        Some((local_ns / 1000) as i64)
+        Some(local_ns as f64 / 1000.0)
     }
 
-    fn send(&self, rtp: u32, frames: Vec<[i32; 2]>) -> bool {
-        match self.play_time(rtp) {
-            Some(at_us) => {
-                let _ = self.tx.send(ToAudio::Frames { at_us, frames });
-                true
+    /// Start time for a chunk of `len` frames whose RTP time is `target`.
+    fn place(&mut self, target: f64, len: usize) -> i64 {
+        let at = match self.next_at {
+            Some(next) if (target - next).abs() <= RESYNC_US => {
+                next + (target - next).clamp(-STEER_US, STEER_US)
             }
-            None => false,
-        }
+            _ => target,
+        };
+        self.next_at = Some(at + len as f64 * 1_000_000.0 / RATE);
+        at.round() as i64
     }
 
     /// Send held frames, oldest first, while they can be timed.
     fn send_pending(&mut self) {
         while let Some(&(rtp, _)) = self.pending.front() {
-            let Some(at_us) = self.play_time(rtp) else {
+            let Some(target) = self.play_time(rtp) else {
                 break;
             };
             let (_, frames) = self.pending.pop_front().expect("front exists");
             self.pending_frames -= frames.len();
+            let at_us = self.place(target, frames.len());
             let _ = self.tx.send(ToAudio::Frames { at_us, frames });
         }
+    }
+
+    fn restart(&mut self) {
+        self.pending.clear();
+        self.pending_frames = 0;
+        self.next_at = None;
     }
 }
 
@@ -132,10 +154,8 @@ impl AudioSession for Session {
 
     fn audio_frame(&mut self, frame: &AudioFrame<'_>) {
         let frames = to_frames(frame.samples, self.channels);
-        if self.pending.is_empty() && self.send(frame.rtp, frames.clone()) {
-            return;
-        }
-        // No anchor yet (or older frames still waiting): hold, oldest first.
+        // Queue, then send everything that can be timed (all of it once an
+        // anchor is known), oldest first.
         self.pending_frames += frames.len();
         self.pending.push_back((frame.rtp, frames));
         while self.pending_frames > MAX_PENDING_FRAMES {
@@ -151,15 +171,13 @@ impl AudioSession for Session {
         if anchor.is_some() {
             self.send_pending();
         } else {
-            self.pending.clear();
-            self.pending_frames = 0;
+            self.restart();
             let _ = self.tx.send(ToAudio::Paused);
         }
     }
 
     fn audio_flush_range(&mut self, _range: &FlushRange) {
-        self.pending.clear();
-        self.pending_frames = 0;
+        self.restart();
         let _ = self.tx.send(ToAudio::Flushed);
     }
 }
@@ -184,6 +202,7 @@ mod tests {
             anchor: None,
             pending: VecDeque::new(),
             pending_frames: 0,
+            next_at: None,
         };
         (s, rx)
     }
@@ -225,6 +244,8 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // The next chunk follows the first (352 frames at 48 kHz = 7,333 µs),
+        // steered 20 µs toward its RTP time (7,982 µs later).
         s.audio_frame(&AudioFrame {
             samples: &samples,
             rtp: 44_100 + 352,
@@ -233,7 +254,51 @@ mod tests {
         assert!(matches!(
             rx.try_recv().unwrap(),
             ToAudio::Frames {
-                at_us: 2_007_981,
+                at_us: 2_007_353,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn resampled_chunks_follow_each_other_without_gaps() {
+        let (mut s, rx) = session(Some(clock(0)));
+        s.audio_anchor(Some(Anchor {
+            rtp: 0,
+            master_ns: 10_000_000_000,
+            rtp_rate: 44_100,
+        }));
+        // 352 source frames each, resampled into uneven chunks.
+        for (i, len) in [418usize, 286, 383, 400, 366].into_iter().enumerate() {
+            s.audio_frame(&AudioFrame {
+                samples: &vec![0.0; len * 2],
+                rtp: i as u32 * 352,
+                sequence: None,
+            });
+        }
+        let times: Vec<i64> = rx
+            .try_iter()
+            .map(|m| match m {
+                ToAudio::Frames { at_us, .. } => at_us,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        // Each chunk starts where the previous one ended, steered by at
+        // most 20 µs toward its RTP time.
+        for (i, len) in [418, 286, 383, 400].iter().enumerate() {
+            let chained = times[i] as f64 + f64::from(*len) * 1e6 / RATE;
+            assert!((times[i + 1] as f64 - chained).abs() <= 21.0, "{times:?}");
+        }
+        // A jump (lost packets) starts over from the RTP time.
+        s.audio_frame(&AudioFrame {
+            samples: &[0.0; 704],
+            rtp: 44_100,
+            sequence: None,
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ToAudio::Frames {
+                at_us: 11_000_000,
                 ..
             }
         ));

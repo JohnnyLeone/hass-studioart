@@ -555,6 +555,12 @@ pub(crate) async fn run(
             }
             cmd = next_command(commands.as_mut()) => {
                 match cmd {
+                    // TEARDOWN, or the RTSP connection is gone: the stream
+                    // ends and the session is dropped.
+                    Some(PlayoutCommand::Stop) | None => {
+                        info!("Realtime stream stopped");
+                        break;
+                    }
                     Some(cmd) => {
                         if matches!(cmd, PlayoutCommand::FlushRange(_))
                             && let Some(reorder) = rx.reorder.as_mut()
@@ -563,7 +569,6 @@ pub(crate) async fn run(
                         }
                         on_command(cmd, rtp_rate, &mut rx.delivery);
                     }
-                    None => commands = None,
                 }
                 continue;
             }

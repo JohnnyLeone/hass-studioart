@@ -163,6 +163,7 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 | `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover, the stop key, or SIGINT, SIGTERM or SIGHUP, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
 | `play <file.wav> [source]` | LS9 only. Check the file, then play it like `tone`: claim, report playing, wait 1.5 s, stream, report stopped, release. Same stop, pause and takeover handling. Exit 2: unreadable or unsupported file; 3: no Binder or service; 4: denied |
 | `sendspin [--name N] [--port P] [--state DIR] [--source S] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start\|--trace-controls]` | LS9 only. Run a Sendspin player (see [Sendspin](#sendspin)). Defaults: the speaker's own name, port 8928, identity in `/lsync/ls9-player` (persistent; `/tmp/ls9-sendspin` where `/lsync` is missing), source 31, volume and mute through the speaker's control port. `--name` fixes the name, `--no-speaker` drops the control port. `--lead` (default 1250) and `--held-lead` (900) set the startup leads in ms, `--hold` how long an output stays held after a pause (default 240 s, 0 releases at once). Run it under `supervise` |
+| `airplay2 [--name N] [--port P] [--state DIR] [--source S] [--no-speaker] [--hold SECONDS]` | LS9 only, feature `airplay2`. Run an AirPlay 2 receiver (see [AirPlay 2](#airplay-2)). Defaults: the speaker's name plus " (ls9-player)", port 7100, device ID and pairing identity in `/lsync/ls9-player` (`/tmp/ls9-airplay2` where `/lsync` is missing), source 31, volume and wake through the speaker's control port, a pause holds the output for 240 s. Run it under `supervise` |
 | `clock` | Print Unix time in microseconds for every line of stdin during [startup measurements](#measuring-playback-startup). |
 | `test-clip <out.wav>` | Write a 9 s channel check: 440 Hz left only, 660 Hz right only, then an A major chord on both, each at −24 dBFS. Runs anywhere |
 | `supervise <command> …` | LS9 only. Run `ls9-player <command> …` as a child and pass its output through. Forward SIGINT, SIGTERM and SIGHUP to it as SIGTERM. If the child exits while holding the output and no other process has the PCM open, wait 250 ms, then claim the same source, report stopped and release. Exits with the child's code |
@@ -651,6 +652,36 @@ chunks/s, about 10 s ahead):
 | Touch Pause/Resume | Without the controller role: silent in sync, but Music Assistant kept showing playing. With it: `pause` reached Music Assistant 14 ms after the touch, the claim was held, Resume sent `play`, and the stream restarted 0.9 s later |
 | Stop on the speaker | Without the controller role the server kept streaming into silence (fixed by leaving the group). With it: `stop` sent 2 ms after the touch |
 
+## AirPlay 2
+
+`ls9-player airplay2` (build feature `airplay2`, off by default) is an
+AirPlay 2 receiver for iPhones, Macs and Music Assistant. It runs the
+vendored [shairplay](shairplay/NOTICE.md) library (LGPL-3.0, with
+FairPlay, which iPhones require) with timed delivery
+([design](../docs/LS9_SOURCES.md#timed-delivery-design-2026-12-27)):
+
+- The server listens on port 7100; the stock `airplay_v2` keeps 7000 and
+  the speaker's plain name, so this receiver appears as a second device
+  ("<name> (ls9-player)") with its own device ID. The player's mDNS
+  responder publishes its `_airplay._tcp` and `_raop._tcp` records.
+- shairplay follows the sender's PTP clock (iPhones count from boot, Music
+  Assistant uses Unix time) and hands over each decoded frame with its RTP
+  timestamp and the sender's anchor. Each frame gets its local play time
+  from them and goes into the shared playout, which corrects drift as for
+  Sendspin. Realtime streams (iPhone) arrive about 1.75 s ahead, buffered
+  ones (Music Assistant) about 1 s; lost realtime packets are requested
+  again.
+- On the first frames it wakes the speaker, claims the output 400 ms later,
+  and renders until the sender pauses. A pause holds the claim (240 s by
+  default), the end of the stream releases it, and another renderer taking
+  the output ends this stream's playback until the sender pauses or starts
+  again.
+- The sender's volume (dB) moves the speaker's volume: −30 dB to 0 dB maps
+  linearly onto 0–100, mute to 0.
+- It advertises model `RevoxA100` and manufacturer `Revox`; iOS shows a
+  plain speaker icon. The stock receiver's hi-fi icon needs MFi
+  authentication through the speaker's coprocessor, which is not done yet.
+
 ## Rules the state machine keeps
 
 1. Ask for the output first (`PlayMySource`, source 31 by default). Never
@@ -666,20 +697,22 @@ chunks/s, about 10 s ahead):
 4. Record volume callbacks but keep writing full-scale audio. V44 applies
    the volume in the DSP.
 
-## Desktop
+## Tests on the build host
 
 ```sh
 cargo test
+cargo test --features airplay2
+cargo test -p shairplay
 cargo run -- selftest
-cargo run -- probe
 ```
 
-`tone` refuses to run on a desktop.
+The commands that need the speaker refuse to run elsewhere.
 
 ## ARMv7 build for the LS9
 
 ```sh
-./build-armv7.sh
+./build-armv7.sh            # Sendspin
+./build-armv7.sh airplay2   # Sendspin and AirPlay 2
 ```
 
 It builds in an emulated `linux/arm/v7` Alpine 3.25 container with
