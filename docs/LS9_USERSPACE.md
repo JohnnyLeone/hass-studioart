@@ -89,6 +89,9 @@ The [controller emulator](CONTROLLER_REQUIREMENTS.md#verification-in-the-emulato
 runs stock V44 with simulated peripherals. It can supply reference
 traces, but it does not boot Linux or test LS9 recovery.
 
+Further sources, starting with AirPlay 2, and the modular structure they
+need are planned in [Audio sources for the LS9 player](LS9_SOURCES.md).
+
 ## Deployment and failure handling
 
 | Stage | What changes | How to recover | Evidence still needed |
