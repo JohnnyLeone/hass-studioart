@@ -33,6 +33,20 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "selftest" => selftest(),
+        "clock" => {
+            // One timestamp per request on a persistent pipe, excluding SSH setup.
+            use std::io::{BufRead, Write};
+            let mut out = std::io::stdout().lock();
+            for line in std::io::stdin().lock().lines() {
+                if line.is_err()
+                    || writeln!(out, "{}", ls9_player::sendspin::timing::unix_us()).is_err()
+                    || out.flush().is_err()
+                {
+                    return ExitCode::FAILURE;
+                }
+            }
+            ExitCode::SUCCESS
+        }
         "tone" => tone(),
         "supervise" => supervise(),
         "play" => play(),
@@ -44,7 +58,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: ls9-player probe | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] | --version"
+                "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--wake-before-play] [--trace-start|--trace-controls] | --version"
             );
             ExitCode::from(2)
         }
@@ -279,6 +293,12 @@ mod ls9 {
                 "--name" => {
                     options.config.name = value();
                     options.name_from_speaker = false;
+                }
+                "--trace-start" => options.trace_start = true,
+                "--wake-before-play" => options.wake_before_play = true,
+                "--trace-controls" => {
+                    options.trace_start = true;
+                    options.trace_controls = true;
                 }
                 "--no-speaker" => options.speaker_host = None,
                 "--port" => match value().parse() {

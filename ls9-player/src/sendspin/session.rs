@@ -320,6 +320,10 @@ impl Session {
         self.active_roles.iter().any(|r| r == "player@v1")
     }
 
+    pub(super) fn idle_player(&self) -> bool {
+        self.phase == Phase::Active && self.player_active() && !self.stream_active && !self.running
+    }
+
     fn controller_active(&self) -> bool {
         self.active_roles.iter().any(|r| r == "controller@v1")
     }
@@ -950,6 +954,20 @@ impl Session {
             self.send_state()?;
         }
         Ok(())
+    }
+
+    /// Change only this connection's idle lead during a local timing trial.
+    /// Never change the schedule of a stream already in progress.
+    pub fn trial_lead(&mut self, ms: i64) -> Result<bool, Error> {
+        if !self.idle_player()
+            || !self.state_sent
+            || !(self.config.running_lead_time_ms..=2000).contains(&ms)
+        {
+            return Ok(false);
+        }
+        self.config.required_lead_time_ms = ms;
+        self.send_state()?;
+        Ok(true)
     }
 
     /// Current `min_buffer_ms` report.

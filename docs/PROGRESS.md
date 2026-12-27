@@ -1,7 +1,7 @@
 # Progress
 
 Short status of the project. Update it with each research PR.
-Last updated 2026-12-26.
+Last updated 2026-12-27.
 
 **Goal** — keep the Revox STUDIOART A100 usable with maintainable,
 open-source software. Start with a [temporary player on stock LS9 Linux](LS9_USERSPACE.md).
@@ -32,18 +32,51 @@ Prove independent recovery before testing a replacement root filesystem.
 The owner reports several days of stable use. Offline regression tests
 now cover paused takeovers, server replacement, loss of the player role,
 the first audio frame after a timed announcement cut and errors during
-focus handling. The updated player still needs a hardware check.
+focus handling. The startup trial covered playback and controller pauses.
+Touch pause followed by AirPlay and reconnect while paused remain untested
+on the speaker.
+
+## Playback timing (2026-12-26 and 2026-12-27)
+
+[Three live starts with aligned LS9 and USB logs](../ls9-player/README.md#measuring-playback-startup)
+showed zero skipped initial frames. Play to activation varied from 949 to
+2,079 ms. Output followed the A100 radio unmute by an estimated 1,226 to
+1,264 ms. The original binary was restored after the trial.
+
+The [34-start lead trial](../ls9-player/README.md#a100-startup-lead-trials-2026-12-27)
+found a separate wake delay. Play alone from confirmed standby put PCM
+973 ms ahead of the final radio unmute even at the 2,000 ms default.
+All five Wake-before-Play trials had positive margins. A Wake sent after
+stream start coincided with a controller Pause before PCM. The next Play
+resumed cleanly. At 1,250 ms, the three standby speech runs had 170–322 ms
+of margin. At 1,100 ms one repeat missed by 32 ms. Keep 1,250 ms
+experimental. The original player and default lead were restored.
+
+The [wake-before-play follow-up](../ls9-player/README.md#wake-before-play-at-1250-ms-2026-12-27)
+reproduced an unexpected controller Pause on direct Music Assistant Play
+from standby. [V44 replay](CONTROLLER_REQUIREMENTS.md#wake-ordering-with-the-temporary-ls9-player)
+also produced Pause without a touch gesture. The optional
+`--wake-before-play` now buffers audio while giving V44 400 ms from Wake
+before requesting the output. At 1,250 ms, all nine revised starts had
+zero skipped initial frames and 111–517 ms of estimated margin after
+radio unmute. The four standalone speech clips across both builds each
+drained once after the final chunk. No mid-speech refill occurred.
+The original player resumed the queue at volume 22 with its 2,000 ms lead.
 
 ## Next steps
 
-1. Measure the A100's own delay after the ALSA output (DSP and the
+1. Repeat direct starts at 1,250 ms under load, with a positive output
+   delay and with rapid seeks before changing the default. Check whether
+   the last nonzero speech frame leaves ALSA before the output closes.
+   Trace the separate delay before playback activation in Music Assistant.
+2. Measure the A100's own delay after the ALSA output (DSP and the
    Kleernet partner) against another Sendspin speaker and set it as the
    output delay. On the next player trial, check that a touch pause
    survives a short AirPlay takeover and that reconnecting releases the
    old claim. Save the disconnect log if Music Assistant drops again.
-2. In parallel, complete the per-unit backups and verify independent LS9
+3. In parallel, complete the per-unit backups and verify independent LS9
    recovery. Keep one speaker as the stock reference.
-3. Persistent startup and application rollback come after the backups.
+4. Persistent startup and application rollback come after the backups.
 
 A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
 the kernel included, is encrypted and carries a signing header; only the

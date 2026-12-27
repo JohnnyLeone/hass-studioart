@@ -797,6 +797,34 @@ def test_local_controller_radio(local_board):
         assert board.uc.mem_read(partner + offset, 1) == b"\x00"
 
 
+@pytest.mark.parametrize(
+    ("wake_offset_ms", "expected"), [(-60, b"RESUME"), (150, b"PAUSE")]
+)
+def test_local_controller_wake_order(local_board, wake_offset_ms, expected):
+    """V44 can issue Pause without a touch gesture if Play beats Wake."""
+    board = local_board
+    peer = board.ls9
+    board.run(11_000)
+    peer.send(peer.frame(2, 0x70, bytes.fromhex("00 04 00 02 4D 00")))
+    board.run(5000)
+    assert board.uc.mem_read(0x20000151, 1) == b"\x04"
+    first = len(peer.received)
+    wake = peer.frame(2, 0x70, bytes.fromhex("00 03 00 02 33"))
+    if wake_offset_ms < 0:
+        peer.send(wake)
+        board.run(-wake_offset_ms)
+        peer.request_playback(31)
+    else:
+        peer.request_playback(31)
+        board.run(wake_offset_ms)
+        peer.send(wake)
+    board.run(3500)
+    frames = peer.received[first:]
+    assert (2, 0x0B, b"1") in frames
+    assert [p for k, i, p in frames if k == 2 and i == 0x28] == [expected]
+    assert board.uc.mem_read(0x20000151, 1) == b"\x03"
+
+
 def test_local_controller_playback(local_board):
     board = local_board
     states = {}
