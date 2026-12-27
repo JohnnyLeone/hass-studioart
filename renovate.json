@@ -1,0 +1,65 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "timezone": "Europe/Berlin",
+  "schedule": ["before 7am"],
+  "prConcurrentLimit": 5,
+  "minimumReleaseAge": "3 days",
+  "automerge": true,
+  "automergeType": "pr",
+  "platformAutomerge": false,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true,
+    "schedule": ["before 7am on monday"]
+  },
+  "packageRules": [
+    {
+      "description": "Major updates need a review",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "labels": ["dependencies", "major"]
+    },
+    {
+      "description": "Group the Rust crates of each project",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Rust crates"
+    },
+    {
+      "description": "Group GitHub Actions",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "GitHub Actions"
+    },
+    {
+      "description": "shairplay is pre-1.0 and breaks its API in minor versions",
+      "matchPackageNames": ["shairplay"],
+      "automerge": false,
+      "groupName": null
+    },
+    {
+      "description": "CI does not run the ARMv7 Docker build: a new Alpine brings an untested Rust",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["alpine"],
+      "automerge": false
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Alpine image of the ARMv7 build",
+      "managerFilePatterns": ["/(^|/)build-armv7\\.sh$/"],
+      "matchStrings": ["(?<depName>alpine):(?<currentValue>\\d+\\.\\d+)"],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Ruff version pinned for ruff-action",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "matchStrings": ["version: \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\"\\s*\\n\\s*- run: ruff"],
+      "depNameTemplate": "ruff",
+      "datasourceTemplate": "pypi"
+    }
+  ]
+}
