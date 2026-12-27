@@ -24,3 +24,6 @@ cpal = { version = "0.18", optional = true }
 
 [features]
 play = ["dep:cpal"]
+# Timed delivery checks. Needs a shairplay with the timed-frame API, which is
+# not released yet: build against a local copy (README.md).
+timed = []

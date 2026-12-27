@@ -81,7 +81,10 @@ The original player resumed the queue at volume 22 with its 2,000 ms lead.
 4. Persistent startup and application rollback come after the backups.
 5. AirPlay 2 for the player: evaluate the `shairplay` crate on the desktop,
    then as an opt-in second target, behind a modular source interface
-   ([plan](LS9_SOURCES.md)).
+   ([plan](LS9_SOURCES.md)). Timed delivery (PTP clock, timed frames,
+   realtime resend) works in a local shairplay copy: iPhone audio plays
+   clean on the desktop. Next: Music Assistant check, then the player's
+   `airplay2` feature.
 
 A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
 the kernel included, is encrypted and carries a signing header; only the
