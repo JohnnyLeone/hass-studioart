@@ -23,4 +23,5 @@ fw/
 
 # Rust build output
 ls9-player/target/
+tools/airplay2-eval/target/
 ls9-player/ls9-player-armv7

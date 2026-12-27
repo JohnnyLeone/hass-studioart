@@ -32,8 +32,8 @@ is a pure Rust AirPlay receiver (AirPlay 1 and 2), checked on 2026-12-27:
 | Topic | Finding | For us |
 |---|---|---|
 | AirPlay 2 | HomeKit pairing (transient, PIN 3939, or persistent with a pluggable store), encrypted RTSP, PTP timing inside the library, buffered AAC (type 103, symphonia), realtime ALAC (type 96, own decoder) | Covers the protocol. Persist the pairing store and the hardware address in `/lsync`, or every restart looks like a new device |
-| Features | `ap2` (implies `resample`), `fairplay` (default), `video`, `hls` | Build with `default-features = false, features = ["ap2"]` |
-| License | LGPL-3.0-or-later. The `fairplay` code is a restructured port of GPL-3.0 `playfair`, by its author "not a clean-room implementation" | LGPL in our MIT binary is fine while its source stays published. Leave out `fairplay`: AirPlay 2 senders do not need it |
+| Features | `ap2` (implies `resample`), `fairplay` (default), `video`, `hls` | Build with `ap2` and `fairplay`: iPhones need the FairPlay handshake (phase 1 results) |
+| License | LGPL-3.0-or-later. The `fairplay` code is a restructured port of GPL-3.0 `playfair`, by its author "not a clean-room implementation" | LGPL in our MIT binary is fine while its source stays published. `fairplay` is accepted for this project: iPhones need it |
 | Stack | tokio, `mdns-sd` on Linux (no Avahi), `#![forbid(unsafe_code)]`, Rust 1.94+ | Builds with our toolchain. tokio stays inside the AirPlay module on its own runtime thread |
 | Audio interface | `AudioHandler::audio_init(AudioFormat)` returns an `AudioSession`; `audio_process(&[f32])` delivers interleaved f32 PCM, `audio_flush()` on seek. Volume in dB (`on_volume`), metadata, cover art, progress in 44.1 kHz RTP units | **No presentation time.** The library keeps PTP timing internal; we cannot place samples on the AirPlay timeline as the Sendspin playout does |
 | Limits | Pre-1.0 (pin the minor version). Like every third-party AirPlay 2 receiver it cannot send play, pause or skip back to an iPhone; AirPlay 1 DACP works | The speaker's touch controls can pause locally, not the sender's queue |
@@ -77,9 +77,9 @@ previous one is paused (with the
 
 **Build features**: `sendspin` (default), `airplay2` (opt-in, pulls in
 shairplay and tokio), later `spotify` (librespot) and `local` (WAV clips).
-shairplay's `fairplay` feature stays off by default: AirPlay 2 audio does
-not use it. It matters only for older AirPlay 1 senders that expect it and
-for screen mirroring, and can be switched on as its own feature if wanted.
+It includes shairplay's `fairplay` feature: AirPlay 2 audio keys come from
+pairing, but iPhones refuse to stream without the FairPlay handshake
+(phase 1 results).
 A build without `airplay2` stays small and std-only apart from today's
 crypto crates.
 
@@ -117,6 +117,45 @@ workspace only if the features stop being enough.
    timestamped interface for grouping.
 5. **Replacement userland.** The receiver takes the speaker's name and
    device ID once `airplay_v2` is gone.
+
+## Phase 1 results (2026-12-27)
+
+[`tools/airplay2-eval`](../tools/airplay2-eval/) runs shairplay 0.13.0 as
+a receiver on a Mac (48 kHz output, fixed hardware address, transient
+pairing) and logs every callback plus, once a second, how the PCM is
+paced against the wall clock. It can play the audio and write a WAV file.
+
+| Sender | Result |
+|---|---|
+| Music Assistant (AirPlay 2) | Paired, played realtime ALAC (type 96), **audibly stuttering**. Median 47,959 frames/s; single seconds from 823 to 58,830 |
+| iPhone, without `fairplay` | **No playback.** After pairing iOS sends `POST /fp-setup`; the build without FairPlay cannot answer and iOS reports an error and retries |
+| iPhone, with `fairplay` | Plays realtime ALAC (type 96, 44.1 kHz resampled to 48 kHz) plus the remote-control channel (type 130). Seek works. Median 47,885 frames/s, single seconds down to 1,294, 1.57 s behind real time after about two minutes |
+| Volume | Arrives in dB for every step (`on_volume`), from both senders, every 100–200 ms while sliding. The application applies it: with the harness applying it as a gain, iPhone volume worked audibly while the stream still stuttered |
+
+Findings for the player:
+
+- **FairPlay is required for iPhones.** The audio keys come from pairing,
+  but iOS runs the FairPlay handshake first. The `airplay2` feature
+  therefore includes shairplay's `fairplay` feature (licence accepted for
+  this project).
+- **Realtime audio (type 96) needs a jitter buffer.** shairplay passes
+  each UDP packet on as it arrives ("realtime = no playout buffer"): no
+  reordering, no retransmission requests, no timing. Over Wi-Fi lost and
+  late packets become gaps, and the stream falls behind. Both senders used
+  type 96 in these runs.
+- **Buffered audio (type 103) ignores the sender's timeline.** Its
+  delivery thread anchors the earliest buffered frame 100 ms from local now
+  and discards the PTP anchor time from `SETRATEANCHORTI`. Fine for one
+  speaker, not for a group. Not exercised in these runs.
+- **Pairing, setup, metadata, volume and seek work.** The protocol side
+  is usable as it is.
+
+Next: keep shairplay for the protocol and take the audio before it is
+handed on, with its RTP timestamps, into our own playout (jitter buffer,
+retransmission requests, PTP-anchored scheduling). That needs an API in
+shairplay that delivers decoded frames with their RTP time and the
+anchor (an upstream contribution), or a fork. The player's Sendspin
+playout already schedules timestamped frames and corrects drift.
 
 ## Open questions
 
