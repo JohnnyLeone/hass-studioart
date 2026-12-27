@@ -201,6 +201,72 @@ time corresponds to the iPhone's uptime, as iOS counts PTP time from boot.
 The clock is the host's wall clock (`SystemTime`), so an NTP step would
 shift it; a monotonic base is a later refinement.
 
+**Step 2 status (2026-12-27).** Implemented in the same working copy,
+behind `RaopServerBuilder::timed_delivery(true)`. `AudioSession` gains three
+provided methods whose defaults keep the old behaviour: `audio_frame`
+(samples, RTP timestamp, sequence number), `audio_anchor` (RTP timestamp ↔
+PTP master time, or `None` while paused or after a flush) and
+`audio_flush_range`. Buffered streams hand frames over as decoded and pass
+`SETRATEANCHORTI` and `FLUSHBUFFERED` through. Realtime streams keep the
+control port open; the sender's sync packets give the anchor and FLUSH
+reaches the session.
+
+The realtime sync packet (`0x80 0xD7`), checked live against an iPhone:
+
+| Bytes | Content |
+|---|---|
+| 4..8 | RTP timestamp that plays at the master time below |
+| 8..16 | PTP master time, nanoseconds |
+| 16..20 | RTP timestamp being sent at that moment |
+| 20..28 | Master clock ID |
+
+The two timestamps are always 77175 frames apart: the iPhone schedules
+realtime audio 1.75 s ahead. The master time matched the followed
+`PtpClock`'s "now" within a few milliseconds, and every frame arrived 1.5 to
+1.8 s before its play time. The eval harness (`timed` feature) starts
+playout at the anchored time and places frames by RTP position; with that,
+the audio was clear.
+
+**Step 3 status (2026-12-27).** The remaining stutter was packet loss:
+about 20 % of the iPhone's realtime packets never reached the Mac, while
+its socket dropped none and decryption and decoding never failed. The Mac's
+peer-to-peer Wi-Fi (AWDL) was active, which is known to cause such loss.
+Timed realtime streams now request missing sequence numbers on the
+control port (`0x80 0xD5`, first and count; once more after 200 ms), take
+the resent packets (`0x80 0xD6` plus the original packet), and hold a
+gap for at most 500 ms in a reorder buffer before skipping it. With that the
+iPhone stream played without dropouts. The library logs received, lost,
+recovered and skipped packets every ten seconds.
+
+**Music Assistant (2026-12-27).** Music Assistant's sender chose buffered
+streaming (type 103) with ALAC this time. shairplay's buffered path knew only
+AAC and picked the decoder from the packet's SSRC, which Music Assistant
+sets to `0x12000000`, none of Apple's markers: nothing was decoded, without
+an error. The working copy now takes the codec from a known SSRC marker,
+else from the SETUP `audioFormat`, and decodes ALAC there too. With that it
+played clean. Music Assistant runs its own PTP master on Unix time (5 ms
+from the Mac's clock), which shairplay follows; it sends at real-time pace
+about 1.37 s ahead, and frames reach the session 1.01 s before their play
+time. Its first anchor lies about 340 ms in the past, so the first frames
+arrive late; a player that has to stay in sync drops them instead of
+starting late.
+
+### Device icon (2026-12-27)
+
+shairplay advertised the model `AppleTV2,1`, so iOS showed an Apple TV. A
+non-Apple model (new builder option `model`) gives the plain speaker icon.
+The stock STUDIOART receiver shows a hi-fi speaker instead. Its TXT record
+has `model=RevoxA100`, `manufacturer=Revox`, a serial number and no Apple
+OS fields, but those do not decide the icon (tested with the new
+`txt_record` and `without_txt_record` options): the MFi authentication
+feature bit (26) does. With it set, iOS shows the hi-fi icon, then sends
+`/auth-setup` for the MFi challenge and gives up when it is not answered.
+The stock `airplay_v2` opens `/dev/i2c-0` and carries the MFi strings
+(`MFiSAP-ECDH`, `MFiAuthToken`): the A100's network module has Apple's
+authentication coprocessor. Answering `/auth-setup` with that chip is the
+only way to the hi-fi icon, and possible only on the speaker; until then the
+player uses the plain speaker icon.
+
 Upstream contributions to shairplay are made under its contribution
 licence (CLA). The work starts in a local working copy; whether it goes
 upstream is a separate decision.
