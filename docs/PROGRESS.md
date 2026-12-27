@@ -12,7 +12,7 @@ Prove independent recovery before testing a replacement root filesystem.
 |---|---|---|
 | Home Assistant integration | ✅ Released (v0.20.2) | [README](../README.md) |
 | Network protocol (ports 50007, 7777) | ✅ Mostly mapped | [PROTOCOL.md](PROTOCOL.md) |
-| LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust player with Binder transport, ALSA output and a `tone` command. Ran on the chief A100 from `/tmp`: granted, tone heard on both speakers, touch pause/resume and volume callbacks work, hands over to AirPlay, released cleanly. A supervisor clears the controller's stale source after a crash. Plays local 48 kHz WAV clips, left/right correct on the pair. **Sendspin player plays Music Assistant's stream** (own mDNS, Noise-encrypted 1.0.0-rc2, timed PCM) with native volume and mute; Music Assistant keeps it as a player of its own next to the AirPlay one, whose single Sendspin slot its AirPlay bridge holds; power stays with the speaker (the controller never reports it); measures its network timing and adapts `min_buffer_ms` (170 ms on the office Wi-Fi instead of 300), keeps a settable output delay, detects dead connections, and sends the speaker's own pause, resume, next, previous and stop to Music Assistant's queue (controller role), admits server connections by the spec's multiple-server rules (a probe no longer disconnects Music Assistant), and passes Music Assistant's mixed-in announcements; pairing and measuring the speaker's own output delay pending | [ls9-player](../ls9-player/README.md) · [First implementation](LS9_USERSPACE.md#first-implementation) |
+| LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust player with Binder transport, ALSA output and a `tone` command. Ran on the chief A100 from `/tmp`: granted, tone heard on both speakers, touch pause/resume and volume callbacks work, hands over to AirPlay, released cleanly. A supervisor clears the controller's stale source after a crash. Plays local 48 kHz WAV clips, left/right correct on the pair. **Sendspin player plays Music Assistant's stream** (own mDNS, Noise-encrypted 1.0.0-rc2, timed PCM) with native volume and mute; Music Assistant keeps it as a player of its own next to the AirPlay one, whose single Sendspin slot its AirPlay bridge holds; power stays with the speaker (the controller never reports it); measures its network timing and adapts `min_buffer_ms` (170 ms on the office Wi-Fi instead of 300), keeps a settable output delay, detects dead connections, and sends the speaker's own pause, resume, next, previous and stop to Music Assistant's queue (controller role), admits server connections by the spec's multiple-server rules (a probe no longer disconnects Music Assistant), and passes Music Assistant's mixed-in announcements. **AirPlay 2 receiver** (opt-in `airplay2`) plays iPhone and Music Assistant streams on the sender's timeline, with the speaker's controls and volume going back to the sender; pairing and measuring the speaker's own output delay pending | [ls9-player](../ls9-player/README.md) · [First implementation](LS9_USERSPACE.md#first-implementation) |
 | LS9 backup | 🟡 Nine files verified against existing checksums. Five live partition copies missing | [Inventory](LS9_USERSPACE.md#backup-inventory) |
 | LS9 recovery | ⛔ Independent boot and restore unproven on A100. No verified rootfs rollback | [Recovery checklist](LS9_USERSPACE.md#before-any-flash-trial) |
 | LS9 ↔ controller link | ✅ Reconstructed, partly verified live. Normal SET acknowledgement path traced in build 3957 | [UART replies](HARDWARE.md#traffic-observed-on-the-link) |
@@ -82,9 +82,12 @@ The original player resumed the queue at volume 22 with its 2,000 ms lead.
 5. AirPlay 2 for the player: evaluate the `shairplay` crate on the desktop,
    then as an opt-in second target, behind a modular source interface
    ([plan](LS9_SOURCES.md)). Timed delivery (PTP clock, timed frames,
-   realtime resend, buffered ALAC) works in a local shairplay copy: iPhone
-   and Music Assistant audio play clean on the desktop. Next: the player's
-   `airplay2` feature.
+   realtime resend, buffered ALAC) is in a vendored, trimmed shairplay, and
+   the opt-in `airplay2` source plays iPhone and Music Assistant streams
+   clean on the speaker, with the speaker's pause, resume and volume going
+   back to the sender (DACP) ([results](LS9_SOURCES.md#on-the-speaker-2026-12-28)).
+   Next: MFi authentication through the speaker's coprocessor for the
+   hi-fi icon.
 
 A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
 the kernel included, is encrypted and carries a signing header; only the

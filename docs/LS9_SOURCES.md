@@ -272,6 +272,40 @@ Upstream contributions to shairplay are made under its contribution
 licence (CLA). The work starts in a local working copy; whether it goes
 upstream is a separate decision.
 
+## On the speaker (2026-12-28)
+
+shairplay is vendored and trimmed in
+[`ls9-player/shairplay`](../ls9-player/shairplay/NOTICE.md) (Linux and
+AirPlay 2 audio only, no own mDNS) and runs as the opt-in `airplay2`
+source ([README](../ls9-player/README.md#airplay-2)): its own name and
+device ID next to the stock receiver, port 7100, records published by the
+player's responder, frames timed by the sender's anchor through the shared
+playout, the speaker's volume, wake and output claim.
+
+Results with an iPhone and Music Assistant:
+
+- **Sound.** The first build distorted: the resampler's chunks vary in
+  length (276–418 frames for 352 source frames), so timing each by its RTP
+  timestamp overlapped or left holes at every packet (about 25 % silence).
+  Chunks now follow each other, steered at most 20 µs per chunk toward the
+  RTP time and restarted after a jump. Both senders play clean.
+- **Stream end.** shairplay's TEARDOWN stopped buffered streams only; a
+  realtime stream now ends on TEARDOWN or when its connection closes, and
+  the output is released.
+- **Speaker controls and volume.** The sender's `DACP-ID` and
+  `Active-Remote` come with SETUP; the player finds its control server
+  (`iTunes_Ctrl_<id>._dacp._tcp`) with an mDNS SRV query and sends the
+  speaker's pause, play, next and previous, and its volume as
+  `dmcp.device-volume`. Pause, resume and volume work both ways with the
+  iPhone and with Music Assistant.
+- **CPU.** On the LS9 (Linux 3.8, static 32-bit musl) the standard
+  library's timed waits return at once and spin: one 300 ms
+  `recv_timeout` used 60 ms of CPU. The idle loops of Sendspin and AirPlay
+  used a third to half a core each. A sleep-based wait uses none; idle CPU
+  went from about 85 % to about 0 %.
+- **Size.** The binary with Sendspin and AirPlay 2 is 1.9 MB (Sendspin
+  alone about 0.6 MB).
+
 ## Open questions
 
 - Does shairplay pace `audio_process` at playback time or as fast as it

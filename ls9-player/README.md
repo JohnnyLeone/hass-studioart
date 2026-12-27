@@ -678,6 +678,11 @@ FairPlay, which iPhones require) with timed delivery
   again.
 - The sender's volume (dB) moves the speaker's volume: −30 dB to 0 dB maps
   linearly onto 0–100, mute to 0.
+- The speaker's controls reach the sender over DACP: the sender's control
+  server comes from its RTSP headers and an mDNS SRV lookup, and the
+  speaker's pause, resume, next, previous and volume changes go there.
+  A pause on the speaker stays until the speaker resumes. Tested with an
+  iPhone and Music Assistant.
 - It advertises model `RevoxA100` and manufacturer `Revox`; iOS shows a
   plain speaker icon. The stock receiver's hi-fi icon needs MFi
   authentication through the speaker's coprocessor, which is not done yet.
@@ -722,13 +727,17 @@ clippy, the tests, `selftest` and `probe` there, checks that `tone`,
 the binary to `ls9-player-armv7`. `.cargo/config.toml` makes Cargo pick
 dependency versions that build with that Rust, and `Cargo.lock` is
 committed. The binary is a static, non-PIE musl executable (ARMv7, EABI5,
-hard-float, about 550 KB with Sendspin):
+hard-float, about 600 KB with Sendspin, 1.9 MB with AirPlay 2 too):
 
 - static musl avoids the LS9's glibc 2.27 and its library set
 - non-PIE: QEMU's user-mode emulation crashed the static-PIE test binary
   that Alpine builds by default
 - Rust's standard library supports the LS9's Linux 3.8.13 kernel (minimum
   3.2)
+- but its timed waits (`recv_timeout`, `Condvar::wait_timeout`) return at
+  once on that kernel and spin until the deadline; use
+  `time::recv_timeout`, which sleeps between checks (`probe` reports both
+  as `timed_wait_cpu_ms` and `poll_wait_cpu_ms`)
 
 The probe values from the container describe the emulator, not the
 speaker.
