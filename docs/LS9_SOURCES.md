@@ -157,6 +157,54 @@ shairplay that delivers decoded frames with their RTP time and the
 anchor (an upstream contribution), or a fork. The player's Sendspin
 playout already schedules timestamped frames and corrects drift.
 
+## Timed delivery design (2026-12-27)
+
+What shairplay 0.13.0 has and lacks for playback on the sender's timeline,
+from its source:
+
+| Part | State |
+|---|---|
+| PTP | `spawn_ptp_sink` binds 319/320 only so iOS connects quickly, and logs the packets. `PtpClock` (local → master offset), `OffsetSmoother` and `PtpAnchor` exist in `net/ptp.rs` but nothing uses them: the sender's clock is not followed |
+| Buffered audio (type 103) | Decoded frames wait in a `BTreeMap` keyed by RTP timestamp. `SETRATEANCHORTI` brings `anchor_rtp` and `anchor_time_ns` (PTP master time); the anchor time is discarded and delivery is paced from local now |
+| Realtime audio (type 96) | One UDP data socket; each packet is decrypted, decoded and delivered at once. No RTP sequence or timestamp is passed on, and no control port is opened, so lost packets cannot be requested again |
+
+The change, in steps that each stand alone:
+
+1. **Follow the sender's PTP clock.** Match each Sync's local receive time
+   with its Follow_Up's precise origin timestamp (same sequence ID), smooth
+   the offset with the existing `OffsetSmoother`, keep it in a shared
+   `PtpClock` and expose that clock. Without a delay request, as `nqptp`
+   does for shairport-sync: the path delay is a constant offset, the same
+   for every receiver of the group.
+2. **Timed frames (opt-in).** A builder option turns on a provided
+   `AudioSession` method that receives each decoded frame with its RTP
+   timestamp and, once anchored, its PTP master playout time
+   (`anchor_time_ns + (rtp - anchor_rtp) / rate`). Frames arrive as soon as
+   they are decoded; the application schedules them. The default path,
+   `audio_process` paced by the library, stays as it is.
+3. **Realtime robustness.** Pass the RTP sequence number with each realtime
+   frame, open the control port, request retransmission of missing
+   sequence numbers, and keep a short reorder window.
+
+The player then treats PTP master time like Sendspin's server time: the
+`PtpClock` offset maps it to local time, and the existing playout buffers,
+schedules and corrects drift.
+
+**Step 1 status (2026-12-27).** Implemented in a local working copy of
+shairplay: `PtpFollower` pairs Sync and Follow_Up by sequence ID, feeds the
+existing `OffsetSmoother` and a shared `PtpClock`, which the server exposes
+as `RaopServer::ptp_clock()` with `local_time_for(master_ns)`. Three unit
+tests cover a matched pair, a mismatched sequence and a change of master;
+the library's 171 tests pass. Live with an iPhone, the receiver locked onto
+the iPhone's master clock before the stream started; the resulting master
+time corresponds to the iPhone's uptime, as iOS counts PTP time from boot.
+The clock is the host's wall clock (`SystemTime`), so an NTP step would
+shift it; a monotonic base is a later refinement.
+
+Upstream contributions to shairplay are made under its contribution
+licence (CLA). The work starts in a local working copy; whether it goes
+upstream is a separate decision.
+
 ## Open questions
 
 - Does shairplay pace `audio_process` at playback time or as fast as it
