@@ -55,7 +55,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           # Home Assistant 2026.12 needs Python 3.14.2 or newer
-          python-version: "3.14"
+          python-version: "3.15"
       - run: pip install pytest-homeassistant-custom-component
       # The test package pins Home Assistant but not habluetooth; install the
       # version Home Assistant's Bluetooth integration names, which the
