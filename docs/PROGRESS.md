@@ -65,8 +65,10 @@ The original player resumed the queue at volume 22 with its 2,000 ms lead.
 
 ## Next steps
 
-1. Repeat direct starts at 1,250 ms under load, with a positive output
-   delay and with rapid seeks before changing the default. Check whether
+1. The defaults are now a 1,250 ms idle lead with wake before play, and a
+   240 s pause hold with a 900 ms held lead
+   ([pause hold](../ls9-player/README.md#pause-hold-2026-12-27)). Repeat
+   starts under load, with a positive output delay and with rapid seeks. Check whether
    the last nonzero speech frame leaves ALSA before the output closes.
    Trace the separate delay before playback activation in Music Assistant.
 2. Measure the A100's own delay after the ALSA output (DSP and the

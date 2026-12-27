@@ -58,7 +58,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--wake-before-play] [--trace-start|--trace-controls] | --version"
+                "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start|--trace-controls] | --version"
             );
             ExitCode::from(2)
         }
@@ -295,7 +295,23 @@ mod ls9 {
                     options.name_from_speaker = false;
                 }
                 "--trace-start" => options.trace_start = true,
+                // On by default now; the flag stays accepted.
                 "--wake-before-play" => options.wake_before_play = true,
+                "--no-wake-before-play" => options.wake_before_play = false,
+                "--lead" => match value().parse::<i64>() {
+                    Ok(ms @ 250..=2000) => options.config.required_lead_time_ms = ms,
+                    _ => return usage_error("sendspin", "--lead needs 250-2000 ms"),
+                },
+                "--held-lead" => match value().parse::<i64>() {
+                    Ok(ms @ 250..=2000) => options.config.held_lead_time_ms = ms,
+                    _ => return usage_error("sendspin", "--held-lead needs 250-2000 ms"),
+                },
+                "--hold" => match value().parse::<u64>() {
+                    Ok(secs @ 0..=600) => {
+                        options.hold_after_pause = std::time::Duration::from_secs(secs)
+                    }
+                    _ => return usage_error("sendspin", "--hold needs 0-600 seconds"),
+                },
                 "--trace-controls" => {
                     options.trace_start = true;
                     options.trace_controls = true;

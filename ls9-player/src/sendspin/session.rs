@@ -51,6 +51,10 @@ pub struct Config {
     /// Lead it needs while its output runs: a `stream/clear` then only
     /// waits for the ALSA queue.
     pub running_lead_time_ms: i64,
+    /// Lead it needs while it holds a paused output (claimed, PCM open):
+    /// a resume skips the claim and only waits for the controller to
+    /// unmute.
+    pub held_lead_time_ms: i64,
     /// `min_buffer_ms` until the arrival delays have been measured.
     pub min_buffer_ms: i64,
     /// Lowest `min_buffer_ms` ever reported.
@@ -80,11 +84,16 @@ impl Default for Config {
             software_version: format!("ls9-player {}", env!("CARGO_PKG_VERSION")),
             // About 10 s of 24-bit stereo at 48 kHz.
             buffer_capacity: 3_000_000,
-            // Focus claim, PCM open (up to 0.5 s seen), controller unmute
-            // (0.6-0.9 s) and the ALSA buffer: 1.5 s cut first words.
-            required_lead_time_ms: 2000,
+            // Focus claim, PCM open and the controller's unmute. With the
+            // wake sent 400 ms before the claim, 1,250 ms left 111-517 ms
+            // of margin in every A100 start (ls9-player/README.md).
+            required_lead_time_ms: 1250,
             // ALSA queue (4 x 1024 frames, 85 ms), a block, scheduling.
             running_lead_time_ms: 250,
+            // V44 re-runs its unmute after Paused -> Playing: the A100 radio
+            // unmuted 539-552 ms after a held resume, 704 ms when V44 had
+            // dropped into standby (ls9-player/README.md, 2026-12-27).
+            held_lead_time_ms: 900,
             min_buffer_ms: 300,
             min_buffer_floor_ms: 150,
             pipeline_ms: 110,
@@ -215,6 +224,8 @@ pub struct Session {
     buffer: BufferPolicy,
     /// The output is claimed and playing (lower lead time).
     running: bool,
+    /// The output is claimed but paused (held after a pause).
+    held: bool,
     /// Controller commands the server accepts from us (latest
     /// `server/state`), empty while the controller role is inactive.
     controller_commands: Vec<String>,
@@ -272,6 +283,7 @@ impl Session {
             stats: LinkStats::default(),
             buffer,
             running: false,
+            held: false,
             controller_commands: Vec::new(),
             activation: None,
             steady_from: 0,
@@ -956,6 +968,23 @@ impl Session {
         Ok(())
     }
 
+    /// The output is held paused (claimed, PCM open) for a quick resume, or
+    /// not any more. While held, the lead covers only the controller's
+    /// unmute.
+    pub fn set_held(&mut self, held: bool) -> Result<(), Error> {
+        // Not tied to the playback activity: Music Assistant removes it on a
+        // pause before it ends the stream, and the output stays held anyway.
+        // The state goes out with the next report once playback returns.
+        if self.held == held {
+            return Ok(());
+        }
+        self.held = held;
+        if self.state_sent && self.player_active() {
+            self.send_state()?;
+        }
+        Ok(())
+    }
+
     /// Change only this connection's idle lead during a local timing trial.
     /// Never change the schedule of a stream already in progress.
     pub fn trial_lead(&mut self, ms: i64) -> Result<bool, Error> {
@@ -1022,12 +1051,13 @@ impl Session {
     }
 
     fn lead_time_ms(&self) -> i64 {
+        let idle = self.config.required_lead_time_ms;
         if self.running {
-            self.config
-                .running_lead_time_ms
-                .min(self.config.required_lead_time_ms)
+            self.config.running_lead_time_ms.min(idle)
+        } else if self.held {
+            self.config.held_lead_time_ms.min(idle)
         } else {
-            self.config.required_lead_time_ms
+            idle
         }
     }
 

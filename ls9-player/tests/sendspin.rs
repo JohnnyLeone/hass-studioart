@@ -640,7 +640,7 @@ fn experimental_lead_requires_idle_and_is_connection_local() {
     assert!(s.session.trial_lead(1500).unwrap());
     assert_eq!(lead(&s.receive()), Some(1500));
     let (mut fresh, _) = Server::connect();
-    assert_eq!(lead(&fresh.activate_and_sync()), Some(2000));
+    assert_eq!(lead(&fresh.activate_and_sync()), Some(1250));
 }
 
 #[test]
@@ -648,7 +648,7 @@ fn lead_time_drops_while_the_output_runs_and_returns_after() {
     let (mut s, _) = Server::connect();
     let state = player_state(&s.activate_and_sync());
     let lead = |v: &Value| v.get("required_lead_time_ms").and_then(Value::as_i64);
-    assert_eq!(lead(&state), Some(2000));
+    assert_eq!(lead(&state), Some(1250));
     assert_eq!(
         state.get("min_buffer_ms").and_then(Value::as_i64),
         Some(300)
@@ -659,7 +659,7 @@ fn lead_time_drops_while_the_output_runs_and_returns_after() {
     s.session.set_running(true).unwrap();
     assert!(s.receive().is_empty());
     s.session.set_running(false).unwrap();
-    assert_eq!(lead(&player_state(&s.receive())), Some(2000));
+    assert_eq!(lead(&player_state(&s.receive())), Some(1250));
 }
 
 #[test]
@@ -889,7 +889,7 @@ fn removing_the_player_role_forgets_the_stream_and_its_running_state() {
     let state = player_state(&s.receive());
     assert_eq!(
         state.get("required_lead_time_ms").and_then(Value::as_i64),
-        Some(2000)
+        Some(1250)
     );
     // Audio from the old stream cannot play before a new stream/start.
     s.send_raw(4, &chunk(3_500_000, &[1; 4]), 2_000_100)
@@ -911,7 +911,7 @@ fn stream_end_raises_the_lead_time_before_the_next_start() {
     let state = player_state(&s.receive());
     assert_eq!(
         state.get("required_lead_time_ms").and_then(Value::as_i64),
-        Some(2000)
+        Some(1250)
     );
 }
 
@@ -990,4 +990,57 @@ fn chunks_sent_faster_than_real_time_give_no_delay_samples() {
     )
     .unwrap();
     assert_eq!(s.session.stats.delay.len(), 6);
+}
+
+#[test]
+fn a_held_output_reports_the_held_lead() {
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    let lead = |sent: &[Value]| {
+        player_state(sent)
+            .get("required_lead_time_ms")
+            .and_then(Value::as_i64)
+    };
+    s.session.set_held(true).unwrap();
+    assert_eq!(lead(&s.receive()), Some(900), "held: only the unmute");
+    s.session.set_running(true).unwrap();
+    assert_eq!(lead(&s.receive()), Some(250), "running wins");
+    s.session.set_running(false).unwrap();
+    assert_eq!(lead(&s.receive()), Some(900), "still held");
+    s.session.set_held(false).unwrap();
+    assert_eq!(lead(&s.receive()), Some(1250), "released: idle lead");
+    // The held lead never exceeds the idle lead.
+    assert!(s.session.trial_lead(900).unwrap());
+    s.receive();
+    s.session.set_held(true).unwrap();
+    assert_eq!(lead(&s.receive()), Some(900));
+}
+
+#[test]
+fn a_hold_during_a_pause_without_playback_is_reported_when_playback_returns() {
+    // Music Assistant's pause: playback is removed, then the stream ends,
+    // then the audio thread reports the held output.
+    let (mut s, _) = Server::connect();
+    s.activate_and_sync();
+    s.send(START_16, 1_400_000);
+    s.session.set_running(true).unwrap();
+    s.receive();
+    activate_controller(&mut s, r#"["player@v1","controller@v1"]"#);
+    s.send(
+        r#"{"type":"server/activate","payload":{"activities":[]}}"#,
+        2_000_000,
+    );
+    s.session.set_running(false).unwrap();
+    s.session.set_held(true).unwrap();
+    s.receive();
+    // Resume: playback returns, and the fresh state carries the held lead.
+    s.send(
+        r#"{"type":"server/activate","payload":{"activities":["playback"]}}"#,
+        3_000_000,
+    );
+    let state = player_state(&s.receive());
+    assert_eq!(
+        state.get("required_lead_time_ms").and_then(Value::as_i64),
+        Some(900)
+    );
 }
