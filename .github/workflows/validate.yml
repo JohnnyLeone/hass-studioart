@@ -80,4 +80,8 @@ jobs:
       # The /dev/binder and ALSA code builds only for 32-bit Linux
       - run: cargo clippy --target armv7-unknown-linux-musleabihf -- -D warnings
       - run: cargo test
+      # Audio sources are features: the core must build and pass without them
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy --target armv7-unknown-linux-musleabihf --no-default-features -- -D warnings
+      - run: cargo test --no-default-features
       - run: cargo run --quiet -- selftest

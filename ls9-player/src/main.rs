@@ -39,7 +39,7 @@ fn main() -> ExitCode {
             let mut out = std::io::stdout().lock();
             for line in std::io::stdin().lock().lines() {
                 if line.is_err()
-                    || writeln!(out, "{}", ls9_player::sendspin::timing::unix_us()).is_err()
+                    || writeln!(out, "{}", ls9_player::time::unix_us()).is_err()
                     || out.flush().is_err()
                 {
                     return ExitCode::FAILURE;
@@ -106,8 +106,10 @@ fn selftest() -> ExitCode {
     }
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "32", feature = "sendspin"))]
+use ls9::sendspin;
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
-use ls9::{play, sendspin, supervise, tone};
+use ls9::{play, supervise, tone};
 
 /// Commands that talk to the speaker: `/dev/binder` and `/dev/snd`.
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
@@ -273,8 +275,11 @@ mod ls9 {
     }
 
     /// Run the Sendspin player until SIGINT, SIGTERM or SIGHUP.
+    #[cfg(feature = "sendspin")]
     pub fn sendspin() -> ExitCode {
-        use ls9_player::sendspin::runtime::{self, Options};
+        use ls9_player::sendspin::SendspinSource;
+        use ls9_player::sendspin::runtime::Options;
+        use ls9_player::source::{Host, Source, run_sources};
         sys::catch_stop_signals();
         let mut options = Options {
             // The speaker's own control API, for its name and volume.
@@ -340,7 +345,11 @@ mod ls9 {
             options.port,
             options.identity_path.display()
         ));
-        match runtime::run(options, connect, AlsaOutput::new, sys::stop_requested, log) {
+        // Sendspin runs as a source on the host's core services; more
+        // sources join this list as features (docs/LS9_SOURCES.md).
+        let host = Host::new(connect, AlsaOutput::new, sys::stop_requested, log);
+        let sources: Vec<Box<dyn Source<_, _>>> = vec![Box::new(SendspinSource::new(options))];
+        match run_sources(sources, host) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 log(&format!("error: {error}"));
@@ -480,8 +489,17 @@ fn test_clip() -> ExitCode {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
+#[cfg(all(
+    not(all(target_os = "linux", target_pointer_width = "32")),
+    feature = "sendspin"
+))]
 fn sendspin() -> ExitCode {
     eprintln!("ls9-player sendspin: needs the LS9 (32-bit Linux with /dev/binder)");
+    ExitCode::from(2)
+}
+
+#[cfg(not(feature = "sendspin"))]
+fn sendspin() -> ExitCode {
+    eprintln!("ls9-player sendspin: this build has no Sendspin (feature `sendspin`)");
     ExitCode::from(2)
 }

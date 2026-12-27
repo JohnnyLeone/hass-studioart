@@ -77,13 +77,27 @@ previous one is paused (with the
 
 **Build features**: `sendspin` (default), `airplay2` (opt-in, pulls in
 shairplay and tokio), later `spotify` (librespot) and `local` (WAV clips).
+shairplay's `fairplay` feature stays off by default: AirPlay 2 audio does
+not use it. It matters only for older AirPlay 1 senders that expect it and
+for screen mirroring, and can be switched on as its own feature if wanted.
 A build without `airplay2` stays small and std-only apart from today's
 crypto crates.
 
-The first step is an internal refactor: move Sendspin behind the source
-interface without changing its behaviour, with the existing tests as the
-guard. Turn the crate into a Cargo workspace only when a second source
-needs it.
+**Step 1 (done, 2026-12-27).** `src/source.rs` defines `Source`, the
+`Host` with the core services (output arbiter, PCM output, stop request,
+log) and `run_sources`, which runs every enabled source on its own
+thread. Sendspin runs as `SendspinSource` with unchanged options, state
+paths and behaviour. The `sendspin` feature (default) gates its module,
+the WebSocket code and the crypto crates; CI also builds, lints and tests
+without it. The shared wall clock moved to `src/time.rs`.
+
+**Step 2, with the second source.** Today each source still opens its
+own connections to the speaker's control and event ports, which the
+speaker allows. A shared speaker service (one connection, fanned out to
+the sources) and a shared mDNS responder follow when AirPlay 2 lands. The
+audio thread's playout stays Sendspin's; the paced path for sources
+without timestamps is added next to it. Turn the crate into a Cargo
+workspace only if the features stop being enough.
 
 ## Phases
 

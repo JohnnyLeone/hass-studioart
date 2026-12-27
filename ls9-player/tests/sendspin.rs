@@ -1,3 +1,4 @@
+#![cfg(feature = "sendspin")]
 //! The Sendspin session against a simulated server that speaks the real
 //! wire protocol: cleartext init, Noise KKpsk2 as initiator, encrypted
 //! JSON and binary messages.

@@ -2,18 +2,12 @@
 //! comparison with USB. All durations use the player's monotonic clock.
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::clock::TimeFilter;
 use super::playout::{Playout, RATE};
 use super::runtime::now_us;
 
-pub fn unix_us() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as i64
-}
+pub use crate::time::unix_us;
 
 pub(super) struct Startup {
     id: i64,
