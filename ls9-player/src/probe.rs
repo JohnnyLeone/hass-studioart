@@ -38,7 +38,40 @@ pub fn report() -> Vec<(&'static str, String)> {
         ("mem_free", mem_free),
         ("binder_device", exists("/dev/binder")),
         ("pcm_device", exists(crate::alsa::PLAYBACK_DEVICE)),
+        // CPU used while waiting 300 ms on an empty channel: the standard
+        // library's timed wait, then the sleep-based one the player uses.
+        (
+            "timed_wait_cpu_ms",
+            wait_cpu_ms(|rx| {
+                let _ = rx.recv_timeout(WAIT);
+            }),
+        ),
+        (
+            "poll_wait_cpu_ms",
+            wait_cpu_ms(|rx| {
+                let _ = crate::time::recv_timeout(rx, WAIT);
+            }),
+        ),
     ]
+}
+
+const WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Process CPU time (user + system) in ms used by `wait`, from /proc.
+fn wait_cpu_ms(wait: impl FnOnce(&std::sync::mpsc::Receiver<()>)) -> String {
+    let ticks = || -> Option<u64> {
+        let stat = fs::read_to_string("/proc/self/stat").ok()?;
+        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
+    };
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let before = ticks();
+    wait(&rx);
+    match (before, ticks()) {
+        // Clock ticks are 10 ms on the LS9 and common Linux builds.
+        (Some(a), Some(b)) => ((b - a) * 10).to_string(),
+        _ => "unknown".into(),
+    }
 }
 
 fn exists(path: &str) -> String {
@@ -72,7 +105,9 @@ mod tests {
                 "vm_hwm",
                 "mem_free",
                 "binder_device",
-                "pcm_device"
+                "pcm_device",
+                "timed_wait_cpu_ms",
+                "poll_wait_cpu_ms"
             ]
         );
     }

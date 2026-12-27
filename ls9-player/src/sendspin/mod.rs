@@ -4,7 +4,6 @@
 
 pub mod clock;
 pub mod noise;
-pub mod playout;
 pub mod runtime;
 pub mod session;
 pub mod stats;

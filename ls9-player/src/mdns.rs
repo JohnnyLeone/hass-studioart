@@ -256,6 +256,75 @@ pub fn concerns(s: &Service, q: &Question) -> bool {
         || is(&s.host, &[TYPE_A])
 }
 
+/// A legacy unicast query for `name` (source port not 5353, so responders
+/// answer this socket directly, RFC 6762 §6.7).
+pub fn legacy_query(name: &str, qtype: u16) -> Vec<u8> {
+    let mut out = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    put_name(&mut out, name);
+    put_u16(&mut out, qtype);
+    put_u16(&mut out, CLASS_IN);
+    out
+}
+
+/// The port of the SRV record for `name` in a response, if any.
+pub fn srv_port(packet: &[u8], name: &str) -> Option<u16> {
+    if packet.len() < 12 || packet[2] & 0x80 == 0 {
+        return None;
+    }
+    let count = |i: usize| usize::from(u16::from_be_bytes([packet[i], packet[i + 1]]));
+    let mut at = 12;
+    for _ in 0..count(4) {
+        at = read_name(packet, at)?.1 + 4;
+    }
+    let want = name.trim_end_matches('.').to_lowercase();
+    for _ in 0..count(6) + count(8) + count(10) {
+        let (rname, after) = read_name(packet, at)?;
+        let rtype = u16::from_be_bytes([*packet.get(after)?, *packet.get(after + 1)?]);
+        let len = usize::from(u16::from_be_bytes([
+            *packet.get(after + 8)?,
+            *packet.get(after + 9)?,
+        ]));
+        let data = after + 10;
+        if rtype == TYPE_SRV && rname == want && len >= 6 {
+            return Some(u16::from_be_bytes([
+                *packet.get(data + 4)?,
+                *packet.get(data + 5)?,
+            ]));
+        }
+        at = data + len;
+    }
+    None
+}
+
+/// Ask the network for the SRV record of `name` and return its port.
+pub fn resolve_srv(name: &str, timeout: Duration) -> io::Result<Option<u16>> {
+    let address = local_ipv4()?;
+    let socket = {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_multicast_if_v4(&address)?;
+        socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())?;
+        UdpSocket::from(socket)
+    };
+    socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let packet = legacy_query(name, TYPE_SRV);
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 9000];
+    let mut next_send = Instant::now();
+    while Instant::now() < deadline {
+        if Instant::now() >= next_send {
+            socket.send_to(&packet, SocketAddrV4::new(MDNS_GROUP, MDNS_PORT))?;
+            next_send = Instant::now() + Duration::from_secs(1);
+        }
+        if let Ok((n, _)) = socket.recv_from(&mut buf)
+            && let Some(port) = srv_port(&buf[..n], name)
+        {
+            return Ok(Some(port));
+        }
+    }
+    Ok(None)
+}
+
 /// Our IPv4 address on the interface that routes multicast.
 pub fn local_ipv4() -> io::Result<Ipv4Addr> {
     let probe = UdpSocket::bind("0.0.0.0:0")?;
@@ -269,11 +338,9 @@ pub fn local_ipv4() -> io::Result<Ipv4Addr> {
 fn bind(address: Ipv4Addr) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    // Linux 3.8 predates SO_REUSEPORT; SO_REUSEADDR shares the port with
+    // the speaker's own mdnsd.
     socket.set_reuse_address(true)?;
-    // SO_REUSEPORT is what other responders use on BSD and macOS. Linux
-    // 3.8 predates it, and SO_REUSEADDR is enough there.
-    #[cfg(not(target_os = "linux"))]
-    socket.set_reuse_port(true)?;
     let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT);
     socket.bind(&any.into())?;
     socket.join_multicast_v4(&MDNS_GROUP, &address)?;
@@ -362,6 +429,31 @@ fn run(socket: UdpSocket, service: Service, stop: Arc<AtomicBool>, log: fn(&str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srv_port_reads_our_own_answer() {
+        let service = Service {
+            instance: "iTunes_Ctrl_ABCDEF".into(),
+            service: "_dacp._tcp.local".into(),
+            host: "ma.local".into(),
+            port: 41234,
+            txt: vec![],
+            address: Ipv4Addr::new(192, 0, 2, 1),
+        };
+        let packet = response(&service, false);
+        assert_eq!(
+            srv_port(&packet, "iTunes_Ctrl_ABCDEF._dacp._tcp.local"),
+            Some(41234)
+        );
+        assert_eq!(
+            srv_port(&packet, "iTunes_Ctrl_OTHER._dacp._tcp.local"),
+            None
+        );
+        assert_eq!(
+            srv_port(&legacy_query("x.local", TYPE_SRV), "x.local"),
+            None
+        );
+    }
 
     fn service() -> Service {
         Service {

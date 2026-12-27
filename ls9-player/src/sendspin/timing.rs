@@ -4,8 +4,8 @@
 use std::fmt;
 
 use super::clock::TimeFilter;
-use super::playout::{Playout, RATE};
 use super::runtime::now_us;
+use crate::playout::{Playout, RATE};
 
 pub use crate::time::unix_us;
 
@@ -172,7 +172,7 @@ impl Startup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sendspin::playout::Playout;
+    use crate::playout::Playout;
     use crate::sendspin::session::PcmFormat;
     use std::cell::RefCell;
 

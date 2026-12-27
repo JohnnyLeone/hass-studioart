@@ -1,4 +1,4 @@
-//! Timed playout of Sendspin audio chunks.
+//! Timed playout of audio chunks, shared by the sources.
 //!
 //! Chunks are converted to the LS9 output format (stereo `S32_LE`, 48 kHz)
 //! on arrival and kept in timestamp order. `render` produces the frames
@@ -14,7 +14,19 @@
 
 use std::collections::VecDeque;
 
-use super::session::PcmFormat;
+/// Little-endian PCM layout of incoming audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bit_depth: u16,
+}
+
+impl PcmFormat {
+    pub fn frame_bytes(&self) -> usize {
+        usize::from(self.channels) * usize::from(self.bit_depth / 8)
+    }
+}
 
 pub const RATE: f64 = 48_000.0;
 const US_PER_FRAME: f64 = 1_000_000.0 / RATE;
@@ -73,8 +85,8 @@ pub struct Playout {
     starved: bool,
     /// Frame offsets in the latest render. A refill and a new drain can
     /// occur in the same block if a late chunk is short.
-    pub(super) dry_at: Option<usize>,
-    pub(super) refill_at: Option<usize>,
+    pub(crate) dry_at: Option<usize>,
+    pub(crate) refill_at: Option<usize>,
     pub stats: Stats,
 }
 
@@ -105,10 +117,13 @@ pub fn convert(format: PcmFormat, data: &[u8]) -> Vec<[i32; 2]> {
 impl Playout {
     /// Queue a chunk. Chunks are kept sorted by timestamp.
     pub fn push(&mut self, timestamp: i64, format: PcmFormat, data: &[u8]) {
-        let chunk = Chunk {
-            timestamp,
-            frames: convert(format, data),
-        };
+        self.push_frames(timestamp, convert(format, data));
+    }
+
+    /// Queue stereo frames (full-scale i32) whose first frame plays at
+    /// `timestamp` on the playout's timeline.
+    pub fn push_frames(&mut self, timestamp: i64, frames: Vec<[i32; 2]>) {
+        let chunk = Chunk { timestamp, frames };
         if self.cursor.is_some_and(|c| chunk.end() <= c) {
             self.stats.late_chunks += 1;
             return;

@@ -47,18 +47,15 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "tone" => tone(),
-        "supervise" => supervise(),
-        "play" => play(),
+        "tone" | "supervise" | "play" | "sendspin" | "airplay2" => speaker_command(&command),
         "test-clip" => test_clip(),
-        "sendspin" => sendspin(),
         "--version" | "-V" => {
             println!("ls9-player {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         _ => {
             eprintln!(
-                "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start|--trace-controls] | --version"
+                "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start|--trace-controls] | airplay2 [--name N] [--port P] [--state DIR] [--no-speaker] [--hold SECONDS] | --version"
             );
             ExitCode::from(2)
         }
@@ -106,10 +103,30 @@ fn selftest() -> ExitCode {
     }
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "32", feature = "sendspin"))]
-use ls9::sendspin;
+/// Commands that run on the speaker: `/dev/binder` and `/dev/snd`.
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
-use ls9::{play, supervise, tone};
+fn speaker_command(command: &str) -> ExitCode {
+    match command {
+        "tone" => ls9::tone(),
+        "supervise" => ls9::supervise(),
+        "play" => ls9::play(),
+        #[cfg(feature = "sendspin")]
+        "sendspin" => ls9::sendspin(),
+        #[cfg(feature = "airplay2")]
+        "airplay2" => ls9::airplay2(),
+        _ => {
+            eprintln!("ls9-player {command}: not in this build");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Elsewhere (the build host runs the tests) these commands only explain.
+#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
+fn speaker_command(command: &str) -> ExitCode {
+    eprintln!("ls9-player {command}: runs on the LS9 only (32-bit Linux with /dev/binder)");
+    ExitCode::from(2)
+}
 
 /// Commands that talk to the speaker: `/dev/binder` and `/dev/snd`.
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
@@ -358,6 +375,55 @@ mod ls9 {
         }
     }
 
+    /// Run the AirPlay 2 receiver until SIGINT, SIGTERM or SIGHUP.
+    #[cfg(feature = "airplay2")]
+    pub fn airplay2() -> ExitCode {
+        use ls9_player::airplay2::{Airplay2Source, Options};
+        use ls9_player::source::{Host, Source, run_sources};
+        sys::catch_stop_signals();
+        let mut options = Options {
+            speaker_host: Some("127.0.0.1".into()),
+            ..Options::default()
+        };
+        // Keep the device ID and pairing identity on the persistent partition.
+        if std::path::Path::new("/lsync").is_dir() {
+            options.state_dir = "/lsync/ls9-player".into();
+        }
+        let mut args = std::env::args().skip(2);
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().unwrap_or_default();
+            match arg.as_str() {
+                "--name" => options.name = Some(value()),
+                "--port" => match value().parse() {
+                    Ok(port) => options.port = port,
+                    Err(_) => return usage_error("airplay2", "--port needs a number"),
+                },
+                "--state" => options.state_dir = value().into(),
+                "--no-speaker" => options.speaker_host = None,
+                "--hold" => match value().parse::<u64>() {
+                    Ok(secs @ 0..=600) => {
+                        options.hold_after_pause = std::time::Duration::from_secs(secs)
+                    }
+                    _ => return usage_error("airplay2", "--hold needs 0-600 seconds"),
+                },
+                "--source" => match value().parse() {
+                    Ok(source) => options.source = source,
+                    Err(_) => return usage_error("airplay2", "--source needs a number"),
+                },
+                other => return usage_error("airplay2", &format!("unknown option {other}")),
+            }
+        }
+        let host = Host::new(connect, AlsaOutput::new, sys::stop_requested, log);
+        let sources: Vec<Box<dyn Source<_, _>>> = vec![Box::new(Airplay2Source::new(options))];
+        match run_sources(sources, host) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                log(&format!("error: {error}"));
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     /// Run `ls9-player <command> …` as a child, pass its output through,
     /// forward stop signals to it, and clear the controller's stale source
     /// if it exits while holding the output.
@@ -451,24 +517,6 @@ mod ls9 {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
-fn tone() -> ExitCode {
-    eprintln!("ls9-player tone: needs the LS9 (32-bit Linux with /dev/binder)");
-    ExitCode::from(2)
-}
-
-#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
-fn supervise() -> ExitCode {
-    eprintln!("ls9-player supervise: needs the LS9 (32-bit Linux with /dev/binder)");
-    ExitCode::from(2)
-}
-
-#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
-fn play() -> ExitCode {
-    eprintln!("ls9-player play: needs the LS9 (32-bit Linux with /dev/binder)");
-    ExitCode::from(2)
-}
-
 /// Write the left/right channel check as a 16-bit stereo WAV.
 fn test_clip() -> ExitCode {
     let Some(path) = std::env::args().nth(2) else {
@@ -487,19 +535,4 @@ fn test_clip() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-#[cfg(all(
-    not(all(target_os = "linux", target_pointer_width = "32")),
-    feature = "sendspin"
-))]
-fn sendspin() -> ExitCode {
-    eprintln!("ls9-player sendspin: needs the LS9 (32-bit Linux with /dev/binder)");
-    ExitCode::from(2)
-}
-
-#[cfg(not(feature = "sendspin"))]
-fn sendspin() -> ExitCode {
-    eprintln!("ls9-player sendspin: this build has no Sendspin (feature `sendspin`)");
-    ExitCode::from(2)
 }

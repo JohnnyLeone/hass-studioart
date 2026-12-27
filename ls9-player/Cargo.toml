@@ -7,6 +7,12 @@ license = "MIT"
 description = "Temporary audio player for the Libre LS9 module in the Revox STUDIOART A100"
 publish = false
 
+# The vendored AirPlay 2 library (LGPL-3.0, see shairplay/NOTICE.md) is a
+# member so its tests run with `cargo test -p shairplay`; plain cargo
+# commands here still build and lint only the player.
+[workspace]
+members = [".", "shairplay"]
+
 # Standard library only, except for Sendspin's cryptography and sockets:
 # pure-Rust crates with no C code. Checked against the LS9's environment
 # (Linux 3.8.13, static musl, 32 MiB /tmp): getrandom falls back to
@@ -17,6 +23,9 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "use-c
 # SHA-256 for Sendspin PSK ids, SHA-1 for the WebSocket accept key.
 sha2 = { version = "0.11", optional = true }
 sha1 = { version = "0.11", optional = true }
+# AirPlay 2: the vendored library and the async runtime its server needs.
+shairplay = { path = "shairplay", optional = true }
+tokio = { version = "1.54.1", features = ["rt-multi-thread"], optional = true }
 # SO_REUSEADDR and multicast membership for the mDNS responder.
 socket2 = { version = "0.6", features = ["all"] }
 
@@ -25,6 +34,9 @@ socket2 = { version = "0.6", features = ["all"] }
 [features]
 default = ["sendspin"]
 sendspin = ["dep:snow", "dep:sha1", "dep:sha2"]
+# AirPlay 2 receiver, opt-in (docs/LS9_SOURCES.md). Brings LGPL-3.0 code
+# and FairPlay (see shairplay/NOTICE.md).
+airplay2 = ["dep:shairplay", "dep:tokio"]
 
 [profile.release]
 opt-level = "s"

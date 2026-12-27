@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use super::clock::TimeFilter;
 use super::noise::Identity;
-use super::playout::{Playout, RATE};
 use super::session::{Audio, Command, Config, Out, Session};
 use super::timing::Startup;
 use super::volume::VolumeControl;
@@ -26,6 +25,7 @@ use crate::control::Control;
 use crate::luci;
 use crate::mdns;
 use crate::player::{DEFAULT_SOURCE, Error, Event, FocusEvents, Output, Player, State};
+use crate::playout::{Playout, RATE};
 use crate::speaker_api::{Speaker, Update};
 use crate::websocket::{self, Event as WsEvent};
 
@@ -559,7 +559,7 @@ where
         let mut named = false;
         while !named || volume.state().is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
-            match control_rx.recv_timeout(left) {
+            match crate::time::recv_timeout(&control_rx, left) {
                 Ok(ControlMsg::Speaker(Update::Name(name))) => {
                     if options.name_from_speaker && name.len() <= 63 {
                         options.config.name = name;
@@ -1141,7 +1141,7 @@ fn audio_thread<F, O, C, M>(
             } else {
                 Duration::from_millis(100)
             };
-            match rx.recv_timeout(timeout) {
+            match crate::time::recv_timeout(&rx, timeout) {
                 Ok(m) => {
                     messages.push(m);
                     messages.extend(rx.try_iter());
