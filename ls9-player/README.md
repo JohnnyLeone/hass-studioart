@@ -10,6 +10,15 @@ cryptography and socket options: pure-Rust crates
 
 So far it contains:
 
+- **audio sources** behind one interface (`src/source.rs`): a `Source`
+  runs on the `Host`'s core services (connecting to the output arbiter,
+  opening the PCM output, the stop request, the log), and `run_sources`
+  runs every enabled source in one process. Sources are build features:
+  `sendspin` (default) gates the Sendspin module, the WebSocket code and
+  its crypto crates. `cargo build --no-default-features` builds the core
+  alone (tone, WAV clips, probe, supervisor, `clock`). The plan for
+  AirPlay 2 and further sources is in
+  [Audio sources for the LS9 player](../docs/LS9_SOURCES.md)
 - the **player state machine** (`src/player.rs`), separate from the audio
   focus service and the PCM output, which plug in through the `Focus` and
   `Output` traits

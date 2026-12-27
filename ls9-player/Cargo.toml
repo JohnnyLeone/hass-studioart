@@ -13,12 +13,18 @@ publish = false
 # /dev/urandom where the getrandom syscall (Linux 3.17) is missing.
 [dependencies]
 # Noise_KKpsk2_25519_ChaChaPoly_SHA256 for Sendspin sessions.
-snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"], optional = true }
 # SHA-256 for Sendspin PSK ids, SHA-1 for the WebSocket accept key.
-sha2 = "0.11"
-sha1 = "0.11"
+sha2 = { version = "0.11", optional = true }
+sha1 = { version = "0.11", optional = true }
 # SO_REUSEADDR and multicast membership for the mDNS responder.
 socket2 = { version = "0.6", features = ["all"] }
+
+# Audio sources are build features (docs/LS9_SOURCES.md). A build without
+# any source still has the core: tone, WAV clips, probe and the supervisor.
+[features]
+default = ["sendspin"]
+sendspin = ["dep:snow", "dep:sha1", "dep:sha2"]
 
 [profile.release]
 opt-level = "s"
