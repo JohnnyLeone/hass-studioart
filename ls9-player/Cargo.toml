@@ -7,6 +7,12 @@ license = "MIT"
 description = "Temporary audio player for the Libre LS9 module in the Revox STUDIOART A100"
 publish = false
 
+# The vendored AirPlay 2 library (LGPL-3.0, see shairplay/NOTICE.md) is a
+# member so its tests run with `cargo test -p shairplay`; plain cargo
+# commands here still build and lint only the player.
+[workspace]
+members = [".", "shairplay"]
+
 # Standard library only, except for Sendspin's cryptography and sockets:
 # pure-Rust crates with no C code. Checked against the LS9's environment
 # (Linux 3.8.13, static musl, 32 MiB /tmp): getrandom falls back to
