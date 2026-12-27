@@ -7,4 +7,5 @@ pub mod playout;
 pub mod runtime;
 pub mod session;
 pub mod stats;
+pub mod timing;
 pub mod volume;

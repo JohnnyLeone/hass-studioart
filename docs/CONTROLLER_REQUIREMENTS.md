@@ -245,6 +245,24 @@ or `PAUSE`. It resets the position on track changes. The test verifies
 the controller's commands and state transitions. It does not run Spotify,
 decode audio or establish how a real renderer handles `STOP`.
 
+### Wake ordering with the temporary LS9 player
+
+`test_local_controller_wake_order` boots the private V44 image, sends
+Standby now and waits five seconds. The mock LS9 requests source 31.
+There is no panel input. The offsets below are relative to that request.
+
+| Wake input | V44 console | LUCI Play Control sent by V44 |
+|---|---|---|
+| −1,250 ms (additional replay) | Wakeup from 1 | RESUME at −948 ms |
+| −60 ms | Wakeup from 1 | RESUME at +242 ms |
+| +150 ms | Wakeup from 4 | PAUSE at +612 ms |
+
+This reproduces a Pause without a user gesture. The mock reports the
+requested source, but the selected-source byte at `0x20001355` stayed
+at 19 in these runs. The timings are model observations. On hardware
+even a Wake received just before stream start can overlap the output
+claim. Do not discard Pause callbacks based on timing alone.
+
 ### Automatic radio and lost acknowledgements
 
 Run the failure and recovery scenario with the same private image.

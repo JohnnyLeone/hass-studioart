@@ -71,6 +71,10 @@ pub struct Playout {
     started: bool,
     /// Rendering silence because the buffer ran dry.
     starved: bool,
+    /// Frame offsets in the latest render. A refill and a new drain can
+    /// occur in the same block if a late chunk is short.
+    pub(super) dry_at: Option<usize>,
+    pub(super) refill_at: Option<usize>,
     pub stats: Stats,
 }
 
@@ -163,8 +167,18 @@ impl Playout {
 
     /// Render `frames` frames whose first frame plays at `play_at` (server
     /// time, µs). Returns interleaved `S32_LE` stereo bytes.
-    pub fn render(&mut self, frames: usize, play_at: i64, out: &mut Vec<u8>) {
+    /// On the first block containing source PCM, return its offset in the
+    /// output block, the chunk's timestamp and the source frame index.
+    pub fn render(
+        &mut self,
+        frames: usize,
+        play_at: i64,
+        out: &mut Vec<u8>,
+    ) -> Option<(usize, i64, usize)> {
         out.clear();
+        self.dry_at = None;
+        self.refill_at = None;
+        let mut first = None;
         let target = play_at as f64;
         let mut cursor = match self.cursor {
             Some(c) if (c - target).abs() <= SNAP_US => c,
@@ -217,16 +231,24 @@ impl Playout {
             let frame = match self.queue.front() {
                 Some(c) if c.timestamp as f64 - half <= cursor => {
                     let index = ((cursor - c.timestamp as f64) / US_PER_FRAME + 0.5).floor();
+                    let index = (index.max(0.0) as usize).min(c.frames.len() - 1);
                     self.stats.audio_frames += 1;
-                    self.started = true;
-                    self.starved = false;
-                    c.frames[(index.max(0.0) as usize).min(c.frames.len() - 1)]
+                    if !self.started {
+                        self.started = true;
+                        first = Some((written, c.timestamp, index));
+                    }
+                    if self.starved {
+                        self.refill_at = Some(written);
+                        self.starved = false;
+                    }
+                    c.frames[index]
                 }
                 front => {
                     // Nothing buffered at all once audio has played: an
                     // underrun, counted once per gap.
                     if front.is_none() && self.started && !self.starved {
                         self.starved = true;
+                        self.dry_at = Some(written);
                         self.stats.underruns += 1;
                     }
                     self.stats.silent_frames += 1;
@@ -244,6 +266,7 @@ impl Playout {
             }
         }
         self.cursor = Some(cursor);
+        first
     }
 }
 
@@ -473,11 +496,14 @@ mod tests {
         p.push(us(10.0), S16, &ramp(1, 10));
         p.render(30, 0, &mut out);
         assert_eq!(p.stats.underruns, 1, "ran dry after frame 20");
+        assert_eq!((p.dry_at, p.refill_at), (Some(20), None));
         p.render(10, us(30.0), &mut out);
+        assert_eq!((p.dry_at, p.refill_at), (None, None));
         assert_eq!(p.stats.underruns, 1, "still the same gap");
         p.push(us(40.0), S16, &ramp(1, 10));
         p.render(20, us(40.0), &mut out);
         assert_eq!(p.stats.underruns, 2);
+        assert_eq!((p.dry_at, p.refill_at), (Some(10), Some(0)));
         p.reset();
         p.render(10, 0, &mut out);
         assert_eq!(p.stats.underruns, 2, "nothing played since the reset");

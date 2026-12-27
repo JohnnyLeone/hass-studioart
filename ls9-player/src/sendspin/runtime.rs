@@ -20,6 +20,7 @@ use super::clock::TimeFilter;
 use super::noise::Identity;
 use super::playout::{Playout, RATE};
 use super::session::{Audio, Command, Config, Out, Session};
+use super::timing::Startup;
 use super::volume::VolumeControl;
 use crate::control::Control;
 use crate::luci;
@@ -46,6 +47,9 @@ const TOS_LOW_DELAY: u32 = 0xB8;
 const HOLD_PAUSED: Duration = Duration::from_secs(600);
 /// A resumed claim waits this long for the server to start streaming.
 const WAIT_FOR_STREAM: Duration = Duration::from_secs(15);
+// V44 can toggle playback if the new source is claimed during wake.
+// The measured DSP wake cycle took ~300 ms. Buffer during this window.
+const WAKE_SETTLE_US: i64 = 400_000;
 /// After another source took the output, the queue is resumed when the
 /// speaker is free again within this time; a longer takeover (someone
 /// listening to AirPlay) leaves it paused.
@@ -67,6 +71,12 @@ pub fn now_us() -> i64 {
 
 pub struct Options {
     pub config: Config,
+    /// Log startup milestones with a common clock for USB correlation.
+    pub trace_start: bool,
+    /// Accept local play/pause and idle lead requests during a timing trial.
+    pub trace_controls: bool,
+    /// Ask the V44 controller to wake before local or server-initiated playback.
+    pub wake_before_play: bool,
     pub port: u16,
     pub path: String,
     /// Where the Curve25519 identity is kept.
@@ -86,6 +96,9 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             config: Config::default(),
+            trace_start: false,
+            trace_controls: false,
+            wake_before_play: false,
             port: 8928,
             path: "/sendspin".into(),
             identity_path: PathBuf::from("/tmp/ls9-sendspin/identity"),
@@ -97,9 +110,11 @@ impl Default for Options {
 }
 
 enum ToAudio {
-    Event(Audio),
+    /// Local timer tick while the controller wakes.
+    WakeTimer,
+    Event(Audio, Option<i64>),
     /// Keep the clock and return path specific to the admitted connection.
-    Admit(Arc<Mutex<TimeFilter>>, Sender<FromAudio>),
+    Admit(Arc<Mutex<TimeFilter>>, Sender<FromAudio>, Arc<Conn>),
     /// Delay after the speaker's output changed, ms.
     OutputDelay(u16),
     /// What the speaker reports about its output (LUCI pushes).
@@ -109,6 +124,7 @@ enum ToAudio {
 
 enum FromAudio {
     Leave,
+    TrialLead(i64),
     /// The output started or stopped playing.
     Running(bool),
     /// A play control on the speaker (touch, app) for the server's queue.
@@ -284,10 +300,39 @@ struct Conn {
     /// Admitted (won its first activation); only then does it reach the
     /// audio thread and the speaker.
     admitted: AtomicBool,
+    /// A successful local Wake also covers its subsequent playback activation.
+    play_wake_until: AtomicI64,
+    claim_after: AtomicI64,
+    /// Includes a held pause. Wake on such a claim can generate another Resume.
+    claimed: AtomicBool,
+}
+
+impl Conn {
+    fn wake(&self, activation: bool, now: i64, send: impl FnOnce() -> bool) {
+        if !self.admitted.load(Ordering::SeqCst)
+            || self.stop.load(Ordering::SeqCst)
+            || self.claimed.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let until = self.play_wake_until.swap(0, Ordering::Relaxed);
+        if activation && now < until {
+            return;
+        }
+        if send() {
+            self.claim_after
+                .store(now + WAKE_SETTLE_US, Ordering::SeqCst);
+            if !activation {
+                self.play_wake_until
+                    .store(now + 5_000_000, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 struct Admitted {
     conn: Arc<Conn>,
+    notes: Sender<FromAudio>,
     server_id: String,
     rank: u8,
 }
@@ -342,7 +387,7 @@ fn arbitrate(
                     .to_audio
                     .lock()
                     .expect("to_audio")
-                    .send(ToAudio::Event(Audio::Deactivate));
+                    .send(ToAudio::Event(Audio::Deactivate, None));
                 Verdict::Admitted
             } else {
                 Verdict::Rejected
@@ -354,6 +399,7 @@ fn arbitrate(
         conn.admitted.store(true, Ordering::SeqCst);
         *admitted = Some(Admitted {
             conn: Arc::clone(conn),
+            notes: notes.clone(),
             server_id: server_id.to_string(),
             rank,
         });
@@ -361,7 +407,11 @@ fn arbitrate(
             .to_audio
             .lock()
             .expect("to_audio")
-            .send(ToAudio::Admit(Arc::clone(filter), notes.clone()));
+            .send(ToAudio::Admit(
+                Arc::clone(filter),
+                notes.clone(),
+                Arc::clone(conn),
+            ));
     }
     // Keep the last-playback update in admission order on rapid reconnects.
     if rank == 2 && !matches!(verdict, Verdict::Rejected) {
@@ -476,7 +526,11 @@ where
     let mut volume = VolumeControl::default();
     let speaker = options.speaker_host.clone().map(|host| {
         let tx = control_tx.clone();
-        Speaker::start(&host, move |u| drop(tx.send(ControlMsg::Speaker(u))), log)
+        Arc::new(Speaker::start(
+            &host,
+            move |u| drop(tx.send(ControlMsg::Speaker(u))),
+            log,
+        ))
     });
     if speaker.is_some() {
         // Wait briefly for the first status: it names the speaker and
@@ -556,12 +610,18 @@ where
         luci::Events::start(&host, move |p| drop(tx.send(ToAudio::Speaker(p))), log)
     });
     let volume_state = Arc::new(Mutex::new(volume.state()));
+    let wake_speaker = if options.wake_before_play {
+        speaker.clone()
+    } else {
+        None
+    };
     let control = {
         let state = Arc::clone(&volume_state);
         thread::spawn(move || control_thread(control_rx, speaker, volume, state, log))
     };
 
     let shared = Arc::new(Shared {
+        wake_speaker,
         last_playback: Mutex::new(last_playback),
         last_playback_path,
         output_delay: AtomicU16::new(initial_delay),
@@ -575,6 +635,28 @@ where
         log,
         admitted: Mutex::new(None),
     });
+    if shared.options.trace_controls {
+        // Use the same supported controller commands as touch events.
+        // A request belongs to the current session only.
+        let weak = Arc::downgrade(&shared);
+        thread::spawn(move || {
+            for line in io::stdin().lines().map_while(Result::ok) {
+                let Some(shared) = weak.upgrade() else { break };
+                let note = match line.trim() {
+                    "play" => FromAudio::SpeakerControl(Control::Resume),
+                    "pause" => FromAudio::SpeakerControl(Control::Pause),
+                    s if let Some(value) = s.strip_prefix("lead ") => {
+                        let Ok(ms) = value.parse() else { continue };
+                        FromAudio::TrialLead(ms)
+                    }
+                    _ => continue,
+                };
+                if let Some(active) = &*shared.admitted.lock().expect("admitted") {
+                    let _ = active.notes.send(note);
+                }
+            }
+        });
+    }
     // Every accepted socket gets a thread. Only a winning activation
     // replaces the admitted connection.
     let mut threads: Vec<(Arc<Conn>, JoinHandle<()>)> = Vec::new();
@@ -620,6 +702,7 @@ where
 }
 
 struct Shared {
+    wake_speaker: Option<Arc<Speaker>>,
     options: Options,
     identity: Identity,
     to_audio: Mutex<Sender<ToAudio>>,
@@ -638,6 +721,32 @@ struct Shared {
     delay_path: PathBuf,
 }
 
+impl Shared {
+    /// Called with the connection's session locked, before flushing the
+    /// command or opening the output. A failed Wake must not swallow Play.
+    fn wake(&self, conn: &Conn, activation: bool) {
+        let Some(speaker) = &self.wake_speaker else {
+            return;
+        };
+        conn.wake(activation, now_us(), || {
+            let result = speaker.wake();
+            if self.options.trace_start {
+                let trigger = if activation { "activation" } else { "play" };
+                (self.log)(&format!(
+                    "startup_wake unix_us={} trigger={trigger} sent={}",
+                    super::timing::unix_us(),
+                    result.is_ok()
+                ));
+            }
+            if let Err(e) = result {
+                (self.log)(&format!("speaker: wake failed: {e}"));
+                return false;
+            }
+            true
+        });
+    }
+}
+
 /// Send what the session produced: frames to the socket, audio events to
 /// the audio thread. Returns false once the session closed.
 fn flush(
@@ -645,6 +754,7 @@ fn flush(
     writer: &Mutex<TcpStream>,
     shared: &Shared,
     conn: &Conn,
+    received: Option<i64>,
 ) -> io::Result<bool> {
     let mut open = true;
     {
@@ -671,7 +781,7 @@ fn flush(
         return Ok(open);
     }
     for event in session.take_audio() {
-        let _ = to_audio.send(ToAudio::Event(event));
+        let _ = to_audio.send(ToAudio::Event(event, received));
     }
     let to_control = shared.to_control.lock().expect("to_control");
     for command in session.take_commands() {
@@ -723,7 +833,7 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
             let _ = s.set_volume_state(v, m);
         }
         s.start();
-        flush(&mut s, &writer, shared, conn).map_err(|e| e.to_string())?;
+        flush(&mut s, &writer, shared, conn, None).map_err(|e| e.to_string())?;
     }
 
     // A replacement session must never consume a previous server's
@@ -750,7 +860,7 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
                     } else {
                         s.goodbye("another_server");
                     }
-                    let _ = flush(&mut s, &writer, &shared, &conn);
+                    let _ = flush(&mut s, &writer, &shared, &conn, None);
                     break;
                 }
                 if !conn.admitted.load(Ordering::SeqCst)
@@ -760,7 +870,7 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
                         "sendspin: no server/activate within 30 s; dropping the connection",
                     );
                     s.close_quietly();
-                    let _ = flush(&mut s, &writer, &shared, &conn);
+                    let _ = flush(&mut s, &writer, &shared, &conn, None);
                     break;
                 }
                 if conn.admitted.load(Ordering::SeqCst)
@@ -772,6 +882,15 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
                     let _ = match note {
                         FromAudio::Leave => s.leave(),
                         FromAudio::Running(r) => s.set_running(r),
+                        FromAudio::TrialLead(ms) => {
+                            let result = s.trial_lead(ms);
+                            (shared.log)(&format!(
+                                "startup_lead unix_us={} ms={ms} accepted={}",
+                                super::timing::unix_us(),
+                                matches!(result, Ok(true))
+                            ));
+                            result.map(drop)
+                        }
                         FromAudio::SpeakerControl(c) => {
                             let command = match c {
                                 Control::Pause => "pause",
@@ -781,6 +900,15 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
                                 Control::Previous => "previous",
                             };
                             let sent = s.controller_command(command);
+                            if command == "play" && matches!(sent, Ok(true)) && s.idle_player() {
+                                shared.wake(&conn, false);
+                            }
+                            if shared.options.trace_start && matches!(sent, Ok(true)) {
+                                (shared.log)(&format!(
+                                    "startup_cmd unix_us={} command={command}",
+                                    super::timing::unix_us()
+                                ));
+                            }
                             (shared.log)(&format!(
                                 "control: speaker {c:?} -> server {command}{}",
                                 if matches!(sent, Ok(true)) {
@@ -820,7 +948,7 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
                     };
                 }
                 let _ = s.tick(now_us());
-                match flush(&mut s, &writer, &shared, &conn) {
+                match flush(&mut s, &writer, &shared, &conn, None) {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(e) => {
@@ -838,6 +966,7 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
     };
 
     let mut reader = websocket::Reader::new(BufReader::with_capacity(READ_BUFFER, stream));
+    let mut was_playback = false;
     let result = loop {
         let event = match reader.read_event() {
             Ok(event) => event,
@@ -869,8 +998,15 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
         if let Some(activities) = s.take_activation() {
             let server_id = s.server_id().to_string();
             match arbitrate(shared, conn, &server_id, &activities, &filter, &notes) {
-                Verdict::Admitted => (shared.log)("sendspin: connection admitted"),
-                Verdict::Updated => {}
+                verdict @ (Verdict::Admitted | Verdict::Updated) => {
+                    if matches!(verdict, Verdict::Admitted) {
+                        (shared.log)("sendspin: connection admitted");
+                    }
+                    if handled.is_ok() && !was_playback && s.playback() && s.idle_player() {
+                        shared.wake(conn, true);
+                    }
+                    was_playback = s.playback();
+                }
                 Verdict::Rejected if conn.stop.load(Ordering::SeqCst) => break Ok(()),
                 Verdict::Rejected => {
                     (shared.log)(
@@ -880,7 +1016,13 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
                 }
             }
         }
-        let open = flush(&mut s, &writer, shared, conn);
+        let open = flush(
+            &mut s,
+            &writer,
+            shared,
+            conn,
+            shared.options.trace_start.then_some(now),
+        );
         if let Err(e) = handled {
             break Err(e);
         }
@@ -918,7 +1060,7 @@ fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> 
         if ours {
             // Queue the reset before another connection can start a stream.
             let to_audio = shared.to_audio.lock().expect("to_audio");
-            let _ = to_audio.send(ToAudio::Event(Audio::Deactivate));
+            let _ = to_audio.send(ToAudio::Event(Audio::Deactivate, None));
             *admitted = None;
         }
     }
@@ -945,6 +1087,7 @@ fn audio_thread<F, O, C, M>(
     // No recipient or server clock until the first admission.
     let (mut tx, _) = mpsc::channel();
     let mut filter = Arc::<Mutex<TimeFilter>>::default();
+    let mut conn = Arc::<Conn>::default();
     let mut player: Option<Player<F, O>> = None;
     let mut playout = Playout::default();
     let mut streaming = false;
@@ -957,16 +1100,26 @@ fn audio_thread<F, O, C, M>(
     // waiting for the server).
     let mut held_since: Option<Instant> = None;
     let mut takeover = Takeover::default();
+    let mut trace: Option<Startup> = None;
     loop {
         let playing = player.as_ref().is_some_and(|p| p.state() == State::Playing);
         let mut messages = Vec::new();
         if playing {
             messages.extend(rx.try_iter());
         } else {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            let timeout = if streaming && player.is_none() {
+                let left = conn.claim_after.load(Ordering::SeqCst) - now_us();
+                Duration::from_micros(left.clamp(0, 100_000) as u64)
+            } else {
+                Duration::from_millis(100)
+            };
+            match rx.recv_timeout(timeout) {
                 Ok(m) => {
                     messages.push(m);
                     messages.extend(rx.try_iter());
+                }
+                Err(RecvTimeoutError::Timeout) if streaming && player.is_none() => {
+                    messages.push(ToAudio::WakeTimer);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -974,20 +1127,26 @@ fn audio_thread<F, O, C, M>(
         }
         for message in messages {
             match message {
+                ToAudio::WakeTimer => {}
                 ToAudio::Shutdown => {
                     if let Some(mut p) = player.take() {
                         p.stop();
                     }
                     return;
                 }
-                ToAudio::Admit(f, notes) => {
+                ToAudio::Admit(f, notes, active) => {
+                    conn = active;
                     filter = f;
                     tx = notes;
                     running = false;
                 }
-                ToAudio::Event(Audio::Start(format)) => {
+                ToAudio::Event(Audio::Start(format), received) => {
                     let fresh = !streaming;
                     if fresh {
+                        trace = received.map(|at| {
+                            let mode = if player.is_some() { "resume" } else { "idle" };
+                            Startup::new(at, mode, log)
+                        });
                         playout.reset();
                         log(&format!("audio: stream starts, {} bit", format.bit_depth));
                     }
@@ -1000,29 +1159,38 @@ fn audio_thread<F, O, C, M>(
                     if fresh && let Some(p) = player.as_mut().filter(|p| p.state() == State::Paused)
                     {
                         p.resume();
-                    }
-                    if player.as_ref().is_none_or(|p| p.state() == State::Idle) {
-                        player = claim(&connect_focus, &make_output, source, log);
-                        if player.is_none() {
-                            // Without the output the stream would pile up
-                            // unheard while the server thinks we play.
-                            log("audio: cannot claim the output; leaving the group");
-                            let _ = tx.send(FromAudio::Leave);
-                            streaming = false;
-                            playout.reset();
+                        if let Some(t) = &trace {
+                            t.mark("resume");
                         }
                     }
                 }
-                ToAudio::Event(Audio::Chunk {
-                    timestamp,
-                    format,
-                    data,
-                }) => {
+                ToAudio::Event(
+                    Audio::Chunk {
+                        timestamp,
+                        format,
+                        data,
+                    },
+                    received,
+                ) => {
                     if streaming {
+                        if !data.is_empty()
+                            && let (Some(t), Some(at)) = (&mut trace, received)
+                            && t.received_chunk(at)
+                        {
+                            t.chunk(at, timestamp, &filter.lock().expect("filter"), delay_us);
+                        }
                         playout.push(timestamp, format, &data);
                     }
                 }
-                ToAudio::Event(Audio::Clear { from }) => playout.clear(from),
+                ToAudio::Event(Audio::Clear { from }, received) => {
+                    if from.is_none() && streaming {
+                        if let Some(t) = trace.take() {
+                            t.mark("cleared");
+                        }
+                        trace = received.map(|at| Startup::new(at, "clear", log));
+                    }
+                    playout.clear(from);
+                }
                 ToAudio::OutputDelay(ms) => delay_us = i64::from(ms) * 1000,
                 ToAudio::Speaker(push) => {
                     let idle = player.is_none() && !streaming;
@@ -1031,7 +1199,10 @@ fn audio_thread<F, O, C, M>(
                         let _ = tx.send(FromAudio::SpeakerControl(Control::Resume));
                     }
                 }
-                ToAudio::Event(end @ (Audio::End | Audio::Deactivate)) => {
+                ToAudio::Event(end @ (Audio::End | Audio::Deactivate), received) => {
+                    if let Some(t) = trace.take() {
+                        t.end(received);
+                    }
                     if streaming {
                         log(&format!("audio: stream ends, {:?}", playout.stats));
                     }
@@ -1050,7 +1221,24 @@ fn audio_thread<F, O, C, M>(
                         held_since = Some(Instant::now());
                     } else if let Some(mut p) = player.take() {
                         p.stop();
+                        conn.claimed.store(false, Ordering::SeqCst);
                     }
+                }
+            }
+            // Keep accepting chunks, cancellations and replacement connections
+            // during wake. The server's playout timestamps never move.
+            if streaming && player.is_none() && now_us() >= conn.claim_after.load(Ordering::SeqCst)
+            {
+                player = claim(&connect_focus, &make_output, source, log, trace.as_ref());
+                conn.claimed.store(player.is_some(), Ordering::SeqCst);
+                if player.is_none() {
+                    if let Some(t) = trace.take() {
+                        t.mark("denied");
+                    }
+                    log("audio: cannot claim the output; leaving the group");
+                    let _ = tx.send(FromAudio::Leave);
+                    streaming = false;
+                    playout.reset();
                 }
             }
         }
@@ -1068,8 +1256,14 @@ fn audio_thread<F, O, C, M>(
                 // Audio leaves the speaker `delay_us` before whatever comes
                 // after it plays: play that much further along the timeline.
                 let play_at = filter.lock().expect("filter").compute_server_time(local) + delay_us;
-                playout.render(BLOCK_FRAMES, play_at, &mut buf);
-                p.write(&buf);
+                let first = playout.render(BLOCK_FRAMES, play_at, &mut buf);
+                let written = p.write(&buf);
+                if let Some(t) = &mut trace {
+                    if !t.onset_done {
+                        t.onset_done = t.written(first, local, delay, &buf, written);
+                    }
+                    t.buffer(&playout, local);
+                }
                 p.focus_mut().serve(0)
             }
             State::Paused => {
@@ -1104,6 +1298,11 @@ fn audio_thread<F, O, C, M>(
                 // The speaker's play controls also steer the server's
                 // queue (stop is handled below, once the claim is gone).
                 Event::Control(c) if *c != Control::Stop => {
+                    if *c == Control::Pause
+                        && let Some(t) = &trace
+                    {
+                        t.mark("controller_pause");
+                    }
                     let _ = tx.send(FromAudio::SpeakerControl(*c));
                 }
                 Event::FocusLost => {
@@ -1133,11 +1332,18 @@ fn audio_thread<F, O, C, M>(
         let now_running = p.state() == State::Playing;
         if now_running != running {
             running = now_running;
+            if running && let Some(t) = &trace {
+                t.mark("running");
+            }
             let _ = tx.send(FromAudio::Running(running));
         }
         if p.state() == State::Idle {
             log(&format!("audio: playback ended ({:?})", p.last_end()));
             player = None;
+            conn.claimed.store(false, Ordering::SeqCst);
+            if let Some(t) = trace.take() {
+                t.mark("stopped");
+            }
             held_since = None;
             if streaming {
                 // The speaker stopped us (touch, app, standby): stop the
@@ -1165,6 +1371,7 @@ fn claim<F, O, C, M>(
     make_output: &M,
     source: u32,
     log: fn(&str),
+    trace: Option<&Startup>,
 ) -> Option<Player<F, O>>
 where
     F: FocusEvents,
@@ -1180,8 +1387,18 @@ where
         }
     };
     let mut player = Player::new(focus, make_output()).with_source(source);
-    match player.start() {
+    if let Some(t) = trace {
+        t.mark("request");
+    }
+    match player.start_with(|_| {
+        if let Some(t) = trace {
+            t.mark("reported");
+        }
+    }) {
         Ok(()) if player.state() == State::Playing => {
+            if let Some(t) = trace {
+                t.mark("opened");
+            }
             log("audio: output claimed");
             Some(player)
         }
@@ -1203,7 +1420,7 @@ where
 /// Music Assistant's commands and publishes the latest state for the ticker.
 fn control_thread(
     rx: Receiver<ControlMsg>,
-    mut speaker: Option<Speaker>,
+    speaker: Option<Arc<Speaker>>,
     mut volume: VolumeControl,
     latest: Arc<Mutex<Option<(u8, bool)>>>,
     log: fn(&str),
@@ -1211,7 +1428,7 @@ fn control_thread(
     let publish = |volume: &VolumeControl| {
         *latest.lock().expect("volume state") = volume.state();
     };
-    let apply = |speaker: &Option<Speaker>, value: Option<u8>| {
+    let apply = |speaker: &Option<Arc<Speaker>>, value: Option<u8>| {
         if let (Some(speaker), Some(value)) = (speaker, value)
             && let Err(e) = speaker.set_volume(value)
         {
@@ -1247,9 +1464,6 @@ fn control_thread(
             }
             ControlMsg::Shutdown => break,
         }
-    }
-    if let Some(mut speaker) = speaker.take() {
-        speaker.stop();
     }
 }
 
@@ -1297,8 +1511,9 @@ mod tests {
         let (tx, notes) = mpsc::channel();
         let (control, _) = mpsc::channel();
         let script = std::cell::Cell::new(Some((init, next)));
-        send.send(ToAudio::Admit(Arc::default(), tx)).unwrap();
-        send.send(ToAudio::Event(Audio::Start(PCM))).unwrap();
+        send.send(ToAudio::Admit(Arc::default(), tx, Arc::default()))
+            .unwrap();
+        send.send(ToAudio::Event(Audio::Start(PCM), None)).unwrap();
         audio_thread(
             rx,
             control,
@@ -1319,6 +1534,114 @@ mod tests {
             |_| {},
         );
         (notes.try_iter().collect(), log)
+    }
+
+    #[test]
+    fn a_fully_buffered_clip_starts_without_another_packet_after_wake() {
+        thread_local! {
+            static SIGNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let log = fake::log();
+        let (send, rx) = mpsc::channel();
+        let (tx, notes) = mpsc::channel();
+        let (control, _) = mpsc::channel();
+        let conn = Arc::<Conn>::default();
+        let start = now_us();
+        let deadline = start + 10_000;
+        conn.claim_after.store(deadline, Ordering::SeqCst);
+        send.send(ToAudio::Admit(Arc::default(), tx, conn)).unwrap();
+        let clip = Audio::Chunk {
+            timestamp: deadline,
+            format: PCM,
+            data: vec![1; 48_000 * 4],
+        };
+        for event in [Audio::Start(PCM), clip] {
+            send.send(ToAudio::Event(event, Some(start))).unwrap();
+        }
+        // No other input should be needed to trigger the claim. Bound the
+        // test even if the timer breaks and the player never reports running.
+        let stop = thread::spawn(move || {
+            let running = notes.recv_timeout(Duration::from_secs(2));
+            let _ = send.send(ToAudio::Shutdown);
+            assert!(matches!(running, Ok(FromAudio::Running(true))));
+        });
+        audio_thread(
+            rx,
+            control,
+            || {
+                assert!(now_us() >= deadline);
+                let (driver, _) = FakeBinder::new(true, true);
+                BinderFocus::connect(driver, 0x42000, None)
+            },
+            || FakeOutput::new(&log),
+            DEFAULT_SOURCE,
+            0,
+            |line| {
+                if line.contains(" signal out_us=") {
+                    SIGNAL.set(true);
+                }
+            },
+        );
+        stop.join().unwrap();
+        assert!(SIGNAL.take());
+    }
+
+    #[test]
+    fn ending_a_stream_while_waking_never_claims_the_output() {
+        let log = fake::log();
+        let (send, rx) = mpsc::channel();
+        let (tx, _) = mpsc::channel();
+        let (control, _) = mpsc::channel();
+        let conn = Arc::<Conn>::default();
+        conn.claim_after.store(i64::MAX, Ordering::SeqCst);
+        send.send(ToAudio::Admit(Arc::default(), tx, conn)).unwrap();
+        send.send(ToAudio::Event(Audio::Start(PCM), None)).unwrap();
+        send.send(ToAudio::Event(Audio::End, None)).unwrap();
+        send.send(ToAudio::Shutdown).unwrap();
+        audio_thread(
+            rx,
+            control,
+            || -> Result<BinderFocus<FakeBinder>, Error> { panic!("premature focus claim") },
+            || FakeOutput::new(&log),
+            DEFAULT_SOURCE,
+            0,
+            |_| {},
+        );
+        assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn wake_covers_one_activation_of_the_admitted_server_only() {
+        let conn = Conn::default();
+        conn.wake(false, 1, || panic!("unadmitted connection"));
+        conn.admitted.store(true, Ordering::SeqCst);
+        let mut sends = 0;
+        conn.wake(false, 10, || {
+            sends += 1;
+            true
+        });
+        assert_eq!(conn.claim_after.load(Ordering::SeqCst), 10 + WAKE_SETTLE_US);
+        conn.wake(true, 1_000_010, || panic!("duplicate wake"));
+        conn.wake(true, 2_000_010, || {
+            sends += 1;
+            true
+        });
+        conn.wake(false, 3_000_010, || false);
+        conn.wake(true, 3_100_010, || {
+            sends += 1;
+            true
+        });
+        conn.wake(false, 4_000_010, || true);
+        conn.wake(true, 10_000_010, || {
+            sends += 1;
+            true
+        });
+        conn.claimed.store(true, Ordering::SeqCst);
+        conn.wake(false, 10_500_010, || panic!("wake while paused"));
+        conn.claimed.store(false, Ordering::SeqCst);
+        conn.stop.store(true, Ordering::SeqCst);
+        conn.wake(true, 11_000_010, || panic!("displaced connection"));
+        assert_eq!(sends, 4);
     }
 
     #[test]
@@ -1356,8 +1679,8 @@ mod tests {
             |k| k.scheduled.push(takeover()),
             vec![
                 ToAudio::Speaker(luci::Push::Source(1)),
-                ToAudio::Event(Audio::Deactivate),
-                ToAudio::Admit(Arc::default(), new_tx),
+                ToAudio::Event(Audio::Deactivate, None),
+                ToAudio::Admit(Arc::default(), new_tx, Arc::default()),
                 ToAudio::Speaker(luci::Push::Source(0)),
             ],
         );
@@ -1377,7 +1700,10 @@ mod tests {
         for (end, opens) in [(Audio::End, 1), (Audio::Deactivate, 2)] {
             let (_, log) = run_audio(
                 |k| k.scheduled.push(pause()),
-                vec![ToAudio::Event(end), ToAudio::Event(Audio::Start(PCM))],
+                vec![
+                    ToAudio::Event(end, None),
+                    ToAudio::Event(Audio::Start(PCM), None),
+                ],
             );
             assert_eq!(
                 log.borrow()

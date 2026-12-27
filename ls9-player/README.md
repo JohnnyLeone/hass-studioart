@@ -153,7 +153,8 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 | `selftest` | Scripted handover against in-memory backends |
 | `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover, the stop key, or SIGINT, SIGTERM or SIGHUP, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
 | `play <file.wav> [source]` | LS9 only. Check the file, then play it like `tone`: claim, report playing, wait 1.5 s, stream, report stopped, release. Same stop, pause and takeover handling. Exit 2: unreadable or unsupported file; 3: no Binder or service; 4: denied |
-| `sendspin [--name N] [--port P] [--state DIR] [--source S] [--no-speaker]` | LS9 only. Run a Sendspin player (see [Sendspin](#sendspin)). Defaults: the speaker's own name, port 8928, identity in `/lsync/ls9-player` (persistent; `/tmp/ls9-sendspin` where `/lsync` is missing), source 31, volume and mute through the speaker's control port. `--name` fixes the name, `--no-speaker` drops the control port. Run it under `supervise` |
+| `sendspin [--name N] [--port P] [--state DIR] [--source S] [--no-speaker] [--wake-before-play] [--trace-start\|--trace-controls]` | LS9 only. Run a Sendspin player (see [Sendspin](#sendspin)). Defaults: the speaker's own name, port 8928, identity in `/lsync/ls9-player` (persistent; `/tmp/ls9-sendspin` where `/lsync` is missing), source 31, volume and mute through the speaker's control port. `--name` fixes the name, `--no-speaker` drops the control port. Run it under `supervise` |
+| `clock` | Print Unix time in microseconds for every line of stdin during [startup measurements](#measuring-playback-startup). |
 | `test-clip <out.wav>` | Write a 9 s channel check: 440 Hz left only, 660 Hz right only, then an A major chord on both, each at −24 dBFS. Runs anywhere |
 | `supervise <command> …` | LS9 only. Run `ls9-player <command> …` as a child and pass its output through. Forward SIGINT, SIGTERM and SIGHUP to it as SIGTERM. If the child exits while holding the output and no other process has the PCM open, wait 250 ms, then claim the same source, report stopped and release. Exits with the child's code |
 
@@ -279,6 +280,20 @@ never reports its power state,
 integration offers optional **Wake** and **Standby now** buttons, but no
 power control on its media player.
 
+The experimental `--wake-before-play` option sends Wake (`0x0233`) over
+the speaker control port before forwarding a local Play. For starts from
+Music Assistant, the earliest opportunity is playback activation on the
+admitted player connection. A local Wake covers the next activation for
+five seconds. A held output, including a local pause, skips Wake.
+V44 has no power readback, so an idle player also sends Wake when the
+speaker is already awake. A failed write is logged and Play proceeds.
+`--no-speaker` disables the feature.
+
+After a successful Wake the player buffers incoming audio but waits until
+400 ms after the request to claim the output. This overlaps the existing
+lead time and leaves the server timestamps unchanged. All controller
+Pause commands still reach the normal handler. The option is off by default.
+
 Not yet, from a spec and Music Assistant audit (2026-12-23):
 
 - **Pairing** (the pairing PSK method is a client MUST) and re-handshake
@@ -289,6 +304,208 @@ Not yet, from a spec and Music Assistant audit (2026-12-23):
   partner), for sync with other Sendspin speakers
 - **Address changes**: the mDNS record keeps the address from startup
 - Start at boot
+
+### Measuring playback startup
+
+Run `supervise sendspin --trace-start` on the LS9 and save its stdout.
+This keeps the normal scheduling and buffer settings. For a supervised
+trial, `--trace-controls` also accepts `play`, `pause` and `lead 1750` lines
+on stdin. It opens no network control port. The optional `startup_cmd` timestamp measures
+when the player queued the command for its server. Restarting the process
+can leave the Music Assistant queue stopped even after it reconnects.
+
+Set the lead only on a synced, idle player. Wait for `startup_lead` with
+`accepted=true` before Play. The trial accepts 250–2,000 ms with the
+standard settings. The running lead stays at 250 ms and a new connection
+starts with the configured idle lead. Check `chunk due_us` and `pcm out_us`
+to verify the actual schedule. A positive acknowledgment only records the
+local request.
+
+On the USB host, use the same instrumented executable as a separate
+clock responder over an existing SSH connection. For example, with SSH
+alias `a100` and a temporary binary at `/tmp/ls9-player`:
+
+```sh
+python3.15 tools/playback_timing.py capture /dev/cu.usbserial-DEVICE \
+  --seconds 90 --clock ssh -T a100 /tmp/ls9-player clock > /tmp/usb.log
+python3.15 tools/playback_timing.py report /tmp/player.log /tmp/usb.log
+```
+
+Run the commands from the repository root. Start playback after the first
+`sync` line and finish before the last.
+Copy the player's log to the USB host as `/tmp/player.log` before the
+report step. Include the timestamped `sendspin: activated` lines to split
+the request-to-stream delay at playback activation. The USB reader uses
+115200 8N1, never writes to the port and records only mute, unmute,
+numerical volume, standby, wake and play/pause markers. To stop early, pass
+`--stop-file /tmp/done` before `--clock` and create that file to request
+one last sync. Keep raw
+logs outside Git. Each sync uses the shortest of seven round trips.
+The report interpolates between sync points, rejects clock jumps and
+reports half the largest selected round trip. USB batching, controller
+logging and ALSA scheduling add uncertainty beyond this figure.
+
+Each `startup` ID is the LS9's estimated Unix time in microseconds at
+receipt of the start or full clear. Relative times use a monotonic clock.
+The markers separate dispatch, focus request, playing report, PCM open,
+first device write (often silence), first received chunk, first submitted
+source PCM and first nonzero sample. `pcm out_us` estimates when the
+first source frame leaves ALSA from the queued frames before the write.
+`skipped_frames` compares the first received timestamp with the first
+rendered source frame, assuming ordered contiguous PCM. A partial write
+ends the trace as incomplete. A full clear starts a new timing window.
+
+`startup_wake` records the trigger and socket write result. A
+`controller_pause` marker distinguishes an incoming callback from a local
+test command. For each buffer gap, `dryN` estimates when the first empty
+frame leaves ALSA and `refillN` records the next source frame, if any.
+Compare the chunk counts at `dryN` and `ended` to identify a final drain.
+The existing underrun counter includes these drains.
+
+Compare `pcm out_us` with the amplifier, DSP and radio unmute events.
+A positive difference means the controller logged the event before the
+estimated output. These markers cannot prove acoustic onset or that a
+volume ramp has finished. Preserve the idle lead until repeated starts,
+including announcements and wake from standby, show adequate margin.
+
+#### A100 startup measurements, 2026-12-26
+
+The temporary ARMv7 build played the existing Music Assistant queue at
+volume 22, 24-bit stereo, 48 kHz, with zero output delay configured.
+Each controller pause ended the stream and released the output. All
+three starts therefore used the idle lead of 2,000 ms. The largest
+selected half round trip was 2.51 ms.
+
+| Elapsed time in ms | Initial play | After 3 s pause | After 1 s pause |
+|---|---:|---:|---:|
+| Play request → playback activation | 1,107 | 949 | 2,079 |
+| Activation → stream start | 59 | 50 | 59 |
+| Stream start → first chunk received | 15 | 2 | 19 |
+| Stream start → output opened | 59 | 19 | 30 |
+| Stream start → amplifier unmute | 552 | 514 | 525 |
+| Stream start → A100 radio unmute and volume 22 | 756 | 719 | 732 |
+| Stream start → estimated first source PCM | 1,983 | 1,983 | 1,987 |
+| A100 radio unmute → estimated first source PCM | 1,226 | 1,264 | 1,255 |
+| **Play request → estimated first source PCM** | **3,149** | **2,982** | **4,125** |
+
+The first nonzero sample coincided with the first source frame each time.
+All three traces reported zero skipped initial frames. The output was
+already marked running after 20–60 ms while writing silence, well before
+the radio unmuted. A rapid seek during this interval needs separate testing.
+
+The largest variation occurred before activation. Compare the Music
+Assistant queue and provider timestamps with the play request to locate
+that delay. Earlier 1,500 ms starts lost first words, so the follow-up
+also tested announcements and wake from standby.
+
+#### A100 startup lead trials, 2026-12-27
+
+The temporary player recorded 34 starts on one A100 with zero output
+delay. Music Assistant used the existing queue and local Piper speech
+without a chime. The requested volume was 14. USB showed 15 during
+announcements and 14 afterward. The largest selected clock half round
+trip was 13.15 ms. The original player was restored.
+
+The table gives **milliseconds from final A100 radio unmute to estimated
+first source PCM**. A negative margin means PCM was already leaving ALSA.
+Ranges include repeats. The amplifier unmuted before the final radio
+unmute. Dashes indicate untested combinations.
+
+| Idle lead (ms) | Awake music | Awake speech | Wake then Play | Speech from standby |
+|---:|---:|---:|---:|---:|
+| 1,750 | 994 | 996 | 995 | 724 |
+| 1,500 | 709 | 669 | 702 | 463 |
+| 1,250 | 461–462 | 430 | 462 | 170–322 |
+| 1,150 | – | – | – | 165 |
+| 1,100 | – | – | – | −32 to 98 |
+| 1,000 | 249 | 172 | 265 | – |
+| 950 | – | 245 | – | – |
+| 900 | 109–138 | 132–192 | 119 | – |
+| 850 | 64–93 | – | – | – |
+
+**Music from standby needs an earlier wake.** With Play alone at
+2,000 ms, USB confirmed standby, a brief radio unmute with the amplifier
+muted, then wake at +2,016 ms and a second unmute at +2,947 ms. PCM
+preceded that final unmute by 973 ms. The initial 1,750 ms start showed
+the same sequence with a 1,266 ms deficit. Its standby entry preceded
+the capture. The report follows mute changes up to 1.5 s after PCM,
+bounded by the next start or pause, to catch this second cycle.
+
+Sending Wake before Play put the wake marker 1,276–1,742 ms before
+stream start in all five trials. In a separate trial Wake arrived
+206 ms **after** stream start. A controller Pause callback followed,
+the player sent Pause at +772 ms and the stream ended before PCM.
+The held output resumed on the next Play and released on pause. This
+one observation does not establish what caused the callback.
+
+**Speech sets the tighter limit.** The 1,100 ms repeat with a −32 ms
+margin contained about 34.5 ms of initial silence. Its first nonzero
+sample followed the radio unmute by only 2.4 ms, within measurement
+uncertainty. One 1,150 ms run and all three 1,250 ms runs had positive
+standby speech margins. Each of the 15 standalone announcements added
+one playout underrun. The counter can increment after the final chunk
+and does not locate the gap. A separate announcement over playing music
+kept the same stream open. Its speech onset was not measured.
+
+All 33 starts that reached PCM reported zero skipped initial frames,
+including the 900 ms restart after a one-second pause. This cannot prove
+the first word was audible. Keep the 2,000 ms default while addressing
+wake ordering. **1,250 ms is a candidate for a longer trial** with early
+wake. Its three music starts took 2,327–2,524 ms from Play to estimated
+PCM, including Music Assistant's delay before the stream.
+
+#### Wake before Play at 1,250 ms, 2026-12-27
+
+We tested two temporary builds on one A100 at volume 22 and zero output
+delay. Both used `supervise sendspin --wake-before-play --trace-controls`
+and accepted `lead 1250` on stdin. The largest clock half round trip was
+7.16 ms. The original player and queue were restored after the trial.
+
+**Wake alone still allowed an unexpected Pause.** In the first five
+starts, a local Play from standby left 501 ms of margin. Direct Play in
+Music Assistant from standby sent Wake much later. USB saw it 61 ms before
+stream start, the player requested the source at +1 ms and the controller
+sent Pause at +581 ms. The stream ended at +607 ms before any source PCM.
+[V44 replay](../docs/CONTROLLER_REQUIREMENTS.md#wake-ordering-with-the-temporary-ls9-player)
+also produced Pause without a touch gesture when Play preceded Wake.
+The two observations point to an overlap during wake. The replay does
+not reproduce the exact hardware timing.
+
+**With the 400 ms wait before claiming the output**, all nine starts
+reached PCM with zero skipped initial frames and no controller Pause.
+The table gives milliseconds from final A100 radio unmute to estimated
+first source PCM. Local Play used the player's own controller command.
+
+| Start | Runs | Margin (ms) |
+|---|---:|---:|
+| Music Assistant Play from standby | 3 | 141, 151, 178 |
+| Music Assistant restart while awake | 1 | 111 |
+| Local Play from standby | 1 | 496 |
+| Local Play while awake, followed by speech over music | 1 | 517 |
+| Standalone speech from standby | 2 | 164, 186 |
+| Standalone speech while awake | 1 | 155 |
+
+The local standby Play took 2,159 ms from request to estimated PCM.
+The player cannot timestamp the Music Assistant button press. Across
+all nine runs, estimated PCM began 1,224–1,251 ms after stream start.
+The smallest margin leaves little room for a positive output delay or
+slower wake. Keep the 2,000 ms idle default pending tests under load.
+
+**The four standalone Piper clips across both builds each drained once.**
+All 74 chunks of each clip arrived within 152 ms of stream start, well
+before the first PCM. Each buffer ran out of source frames around 3.08 s
+with no later chunks or refill. Neither of the two announcements mixed
+over music opened a new stream or added a gap. These traces show no
+mid-speech starvation.
+
+The player received each standalone stream end about 10–15 ms before
+the estimated end of the queued audio. The audio thread handled it later.
+The `UpdatePlayerState(Stopped)` reply just before ALSA close ranged from
+about 6 ms before to 7 ms after that estimate. Closing the device uses
+`IOCTL_DROP`, so the logs cannot establish whether the last samples
+played. Check the last nonzero frame and queued frames at close before
+changing shutdown behavior. These are digital timings, without an
+acoustic measurement.
 
 ### Announcements (TTS)
 

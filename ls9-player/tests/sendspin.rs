@@ -613,6 +613,37 @@ fn output_delay_is_not_offered_unless_it_can_be_kept() {
 }
 
 #[test]
+fn experimental_lead_requires_idle_and_is_connection_local() {
+    let (mut s, _) = Server::connect();
+    assert!(!s.session.trial_lead(1750).unwrap());
+    s.activate_and_sync();
+    let lead = |v: &[Value]| {
+        player_state(v)
+            .get("required_lead_time_ms")
+            .and_then(Value::as_i64)
+    };
+    for bad in [-1, 0, 249, 2001] {
+        assert!(!s.session.trial_lead(bad).unwrap());
+    }
+    assert!(s.receive().is_empty());
+    assert!(s.session.trial_lead(1750).unwrap());
+    assert_eq!(lead(&s.receive()), Some(1750));
+    s.send(START_16, 1_400_000);
+    assert!(!s.session.trial_lead(1500).unwrap());
+    s.session.set_running(true).unwrap();
+    assert_eq!(lead(&s.receive()), Some(250));
+    s.send(
+        r#"{"type":"stream/end","payload":{"roles":["player"]}}"#,
+        2_000_000,
+    );
+    assert_eq!(lead(&s.receive()), Some(1750));
+    assert!(s.session.trial_lead(1500).unwrap());
+    assert_eq!(lead(&s.receive()), Some(1500));
+    let (mut fresh, _) = Server::connect();
+    assert_eq!(lead(&fresh.activate_and_sync()), Some(2000));
+}
+
+#[test]
 fn lead_time_drops_while_the_output_runs_and_returns_after() {
     let (mut s, _) = Server::connect();
     let state = player_state(&s.activate_and_sync());

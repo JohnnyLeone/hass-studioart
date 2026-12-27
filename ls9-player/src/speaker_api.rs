@@ -21,6 +21,7 @@ const GROUP: u16 = 2;
 /// Volume push and the ack of a volume set: one byte, 0-100.
 const VOLUME_PUSH: u8 = 0x29;
 const VOLUME_SET: u8 = 0x2A;
+const WAKE: u8 = 0x33;
 const STATUS_GET: u8 = 0x37;
 /// Device status JSON: `Name`, `volume`, `STBY`, ...
 const STATUS_REPLY: u8 = 0x38;
@@ -155,6 +156,11 @@ impl Speaker {
         self.send(&frame(GROUP, VOLUME_SET, &[volume.min(100)]))
     }
 
+    /// V44 takes an empty wake frame. There is no reply or power readback.
+    pub fn wake(&self) -> io::Result<()> {
+        self.send(&frame(GROUP, WAKE, &[]))
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(stream) = self.writer.lock().expect("writer").take() {
@@ -194,6 +200,8 @@ fn run(
         };
         announced = false;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        // A local control write must not stall a pending Play indefinitely.
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
         let _ = stream.set_nodelay(true);
         let Ok(mut reader) = stream.try_clone() else {
             thread::sleep(RECONNECT_DELAY);
@@ -256,6 +264,7 @@ mod tests {
         // group 2, set 0x2A, volume 37: what the app and Home Assistant send.
         assert_eq!(frame(2, 0x2A, &[37]), [0, 4, 0, 2, 0x2A, 37]);
         assert_eq!(frame(2, 0x37, &[]), [0, 3, 0, 2, 0x37]);
+        assert_eq!(frame(GROUP, WAKE, &[]), [0, 3, 0, 2, 0x33]);
     }
 
     #[test]
