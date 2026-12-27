@@ -80,6 +80,10 @@ jobs:
       # The /dev/binder and ALSA code builds only for 32-bit Linux
       - run: cargo clippy --target armv7-unknown-linux-musleabihf -- -D warnings
       - run: cargo test
+      # The opt-in AirPlay 2 receiver
+      - run: cargo clippy --all-targets --features airplay2 -- -D warnings
+      - run: cargo clippy --target armv7-unknown-linux-musleabihf --features airplay2 -- -D warnings
+      - run: cargo test --features airplay2
       # The vendored AirPlay 2 library, with and without FairPlay.
       - run: cargo test -p shairplay
       - run: cargo test -p shairplay --no-default-features

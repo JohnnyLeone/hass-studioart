@@ -504,11 +504,11 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
     // Legacy mode: bind a standalone NTP timing socket and return its port.
     // The iPhone needs NTP sync before it sends the stream SETUP.
     // RaopRtp is created later in the stream SETUP with real ALAC parameters.
-    let timing_port: u16 = 0;
+    let timing_port: u64 = 0;
 
     resp_dict.insert(
         "timingPort".into(),
-        plist::Value::Integer((timing_port as u64).into()),
+        plist::Value::Integer(timing_port.into()),
     );
 
     Some(resp_dict)

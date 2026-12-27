@@ -23,6 +23,9 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "use-c
 # SHA-256 for Sendspin PSK ids, SHA-1 for the WebSocket accept key.
 sha2 = { version = "0.11", optional = true }
 sha1 = { version = "0.11", optional = true }
+# AirPlay 2: the vendored library and the async runtime its server needs.
+shairplay = { path = "shairplay", optional = true }
+tokio = { version = "1.54.1", features = ["rt-multi-thread"], optional = true }
 # SO_REUSEADDR and multicast membership for the mDNS responder.
 socket2 = { version = "0.6", features = ["all"] }
 
@@ -31,6 +34,9 @@ socket2 = { version = "0.6", features = ["all"] }
 [features]
 default = ["sendspin"]
 sendspin = ["dep:snow", "dep:sha1", "dep:sha2"]
+# AirPlay 2 receiver, opt-in (docs/LS9_SOURCES.md). Brings LGPL-3.0 code
+# and FairPlay (see shairplay/NOTICE.md).
+airplay2 = ["dep:shairplay", "dep:tokio"]
 
 [profile.release]
 opt-level = "s"

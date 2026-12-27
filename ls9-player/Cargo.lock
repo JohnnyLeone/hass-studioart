@@ -667,8 +667,10 @@ version = "0.1.0"
 dependencies = [
  "sha1 0.11.0",
  "sha2",
+ "shairplay",
  "snow",
  "socket2",
+ "tokio",
 ]
 
 [[package]]

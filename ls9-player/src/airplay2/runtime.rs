@@ -1,0 +1,541 @@
+//! The AirPlay 2 receiver on the speaker: the shairplay server on a small
+//! tokio runtime, its mDNS records on the player's responder, and an audio
+//! loop that claims the output and plays the timed frames.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use shairplay::RaopServer;
+
+use super::identity::{FileStore, hardware_address};
+use super::session::{Handler, ToAudio};
+use crate::control::Control;
+use crate::mdns;
+use crate::player::{DEFAULT_SOURCE, Error, Event, FocusEvents, Output, Player, State};
+use crate::playout::{Playout, RATE};
+use crate::speaker_api::{Speaker, Update};
+use crate::time::unix_us;
+
+const BLOCK_FRAMES: usize = 1024;
+/// How long a sender's pause keeps the output claimed, as Sendspin's hold.
+pub const HOLD_AFTER_PAUSE: Duration = Duration::from_secs(240);
+/// Wake the speaker this long before claiming the output (measured for
+/// Sendspin's starts: the controller needs it to unmute in time).
+const WAKE_SETTLE: Duration = Duration::from_millis(400);
+
+pub struct Options {
+    /// Name shown to senders. `None`: the speaker's own name plus
+    /// `name_suffix`, as the stock receiver already uses the plain name.
+    pub name: Option<String>,
+    pub name_suffix: String,
+    /// RTSP port. The stock receiver holds 7000.
+    pub port: u16,
+    /// Where the hardware address and pairing identity are kept.
+    pub state_dir: PathBuf,
+    /// Libre source number to claim.
+    pub source: u32,
+    /// Host of the speaker's control API (port 50007), for its name,
+    /// volume and wake.
+    pub speaker_host: Option<String>,
+    /// Hardware model and manufacturer advertised to senders.
+    pub model: String,
+    pub manufacturer: String,
+    pub hold_after_pause: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            name: None,
+            name_suffix: " (ls9-player)".into(),
+            port: 7100,
+            state_dir: PathBuf::from("/tmp/ls9-airplay2"),
+            source: DEFAULT_SOURCE,
+            speaker_host: None,
+            model: "RevoxA100".into(),
+            manufacturer: "Revox".into(),
+            hold_after_pause: HOLD_AFTER_PAUSE,
+        }
+    }
+}
+
+/// AirPlay volume (dB: 0 max, -30 lowest step, -144 mute) on the speaker's
+/// 0-100 scale. Senders move linearly in dB across their slider.
+pub fn speaker_volume(db: f32) -> u8 {
+    if db <= -100.0 {
+        0
+    } else {
+        ((db + 30.0) / 30.0 * 100.0).round().clamp(0.0, 100.0) as u8
+    }
+}
+
+/// The speaker's name from its control API, waiting up to `wait`.
+fn speaker_name(updates: &Receiver<Update>, wait: Duration) -> Option<String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match updates.recv_timeout(left) {
+            Ok(Update::Name(name)) => return Some(name),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+fn mdns_service(
+    instance: &str,
+    service: &str,
+    host: &str,
+    port: u16,
+    txt: &[(String, String)],
+    address: std::net::Ipv4Addr,
+) -> mdns::Service {
+    mdns::Service {
+        instance: instance.into(),
+        service: service.into(),
+        host: host.into(),
+        port,
+        txt: txt.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+        address,
+    }
+}
+
+pub fn run<F, O, C, M>(
+    options: Options,
+    connect_focus: C,
+    make_output: M,
+    should_stop: fn() -> bool,
+    log: fn(&str),
+) -> Result<(), String>
+where
+    F: FocusEvents,
+    O: Output,
+    C: Fn() -> Result<F, Error>,
+    M: Fn() -> O,
+{
+    let address = mdns::local_ipv4().map_err(|e| format!("network: {e}"))?;
+    let (update_tx, updates) = mpsc::channel();
+    let speaker = options.speaker_host.as_deref().map(|host| {
+        let tx = update_tx.clone();
+        Speaker::start(host, move |u| drop(tx.send(u)), log)
+    });
+    let name = match (&options.name, &speaker) {
+        (Some(name), _) => name.clone(),
+        (None, Some(_)) => speaker_name(&updates, Duration::from_secs(3)).map_or_else(
+            || "LS9 AirPlay".into(),
+            |n| format!("{n}{}", options.name_suffix),
+        ),
+        (None, None) => "LS9 AirPlay".into(),
+    };
+    if name.is_empty() || name.len() > 50 {
+        return Err(format!("name must be 1-50 bytes: {name:?}"));
+    }
+
+    let mac = hardware_address(&options.state_dir.join("airplay_hwaddr"))
+        .map_err(|e| format!("hardware address: {e}"))?;
+    let store = Arc::new(FileStore::new(options.state_dir.join("airplay_identity")));
+    let (tx, audio_rx) = mpsc::channel();
+    let clock = Arc::new(OnceLock::new());
+    let handler = Arc::new(Handler {
+        tx,
+        clock: Arc::clone(&clock),
+        log,
+    });
+    let mut server = RaopServer::builder()
+        .name(name.clone())
+        .hwaddr(mac.to_vec())
+        .port(options.port)
+        .pairing_store(store)
+        .output_sample_rate(RATE as u32)
+        .output_max_channels(2)
+        .timed_delivery(true)
+        .model(options.model.clone())
+        .txt_record("manufacturer", options.manufacturer.clone())
+        // Apple OS fields would make senders treat it as an Apple device.
+        .without_txt_record("osvers")
+        .without_txt_record("ov")
+        .without_txt_record("vv")
+        .without_txt_record("igl")
+        .without_txt_record("btaddr")
+        .build(handler)
+        .map_err(|e| format!("airplay2: {e}"))?;
+    let _ = clock.set(server.ptp_clock());
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("airplay2")
+        .enable_all()
+        .build()
+        .map_err(|e| format!("airplay2 runtime: {e}"))?;
+    runtime
+        .block_on(server.start())
+        .map_err(|e| format!("airplay2: {e}"))?;
+
+    let info = server.service_info();
+    let host = format!(
+        "ls9-airplay-{:02x}{:02x}{:02x}.local",
+        mac[3], mac[4], mac[5]
+    );
+    let responders = [
+        mdns_service(
+            &info.raop_name,
+            "_raop._tcp.local",
+            &host,
+            info.port,
+            &info.raop_txt,
+            address,
+        ),
+        mdns_service(
+            &info.airplay_name,
+            "_airplay._tcp.local",
+            &host,
+            info.port,
+            &info.airplay_txt,
+            address,
+        ),
+    ]
+    .into_iter()
+    .map(|s| mdns::Responder::start(s, log))
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| format!("mdns: {e}"))?;
+    log(&format!(
+        "airplay2: \"{name}\" on port {}, state {}",
+        info.port,
+        options.state_dir.display()
+    ));
+
+    audio_loop(
+        &audio_rx,
+        &connect_focus,
+        &make_output,
+        speaker.as_ref(),
+        options.source,
+        options.hold_after_pause,
+        should_stop,
+        log,
+    );
+
+    drop(responders);
+    runtime.block_on(server.stop());
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    log("airplay2: stopped");
+    Ok(())
+}
+
+/// Claim the output and open the PCM.
+fn claim<F, O, C, M>(
+    connect_focus: &C,
+    make_output: &M,
+    source: u32,
+    log: fn(&str),
+) -> Option<Player<F, O>>
+where
+    F: FocusEvents,
+    O: Output,
+    C: Fn() -> Result<F, Error>,
+    M: Fn() -> O,
+{
+    let focus = match connect_focus() {
+        Ok(focus) => focus,
+        Err(e) => {
+            log(&format!("airplay2: focus service unavailable: {e}"));
+            return None;
+        }
+    };
+    let mut player = Player::new(focus, make_output()).with_source(source);
+    match player.start() {
+        Ok(()) if player.state() == State::Playing => {
+            log("airplay2: output claimed");
+            Some(player)
+        }
+        Ok(()) => {
+            log(&format!(
+                "airplay2: output not granted ({:?})",
+                player.last_end()
+            ));
+            None
+        }
+        Err(e) => {
+            log(&format!("airplay2: cannot start output: {e}"));
+            None
+        }
+    }
+}
+
+/// Plays the timed frames until the process stops.
+#[allow(clippy::too_many_arguments)]
+fn audio_loop<F, O, C, M>(
+    rx: &Receiver<ToAudio>,
+    connect_focus: &C,
+    make_output: &M,
+    speaker: Option<&Speaker>,
+    source: u32,
+    hold_after_pause: Duration,
+    should_stop: fn() -> bool,
+    log: fn(&str),
+) where
+    F: FocusEvents,
+    O: Output,
+    C: Fn() -> Result<F, Error>,
+    M: Fn() -> O,
+{
+    let mut player: Option<Player<F, O>> = None;
+    let mut playout = Playout::default();
+    let mut buf = Vec::with_capacity(BLOCK_FRAMES * 8);
+    // Receiving a stream since the last pause or end.
+    let mut streaming = false;
+    // Claim once the speaker had time to wake.
+    let mut claim_at: Option<Instant> = None;
+    let mut paused_since: Option<Instant> = None;
+    // Another renderer took the output: ignore this stream's frames until
+    // the sender pauses, flushes or ends.
+    let mut yielded = false;
+    let mut underruns = 0;
+    let mut last_stats = Instant::now();
+    while !should_stop() {
+        let playing = player.as_ref().is_some_and(|p| p.state() == State::Playing);
+        let mut messages: Vec<ToAudio> = Vec::new();
+        if playing {
+            messages.extend(rx.try_iter());
+        } else {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(m) => {
+                    messages.push(m);
+                    messages.extend(rx.try_iter());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        for message in messages {
+            match message {
+                ToAudio::Frames { at_us, frames } => {
+                    if yielded {
+                        continue;
+                    }
+                    playout.push_frames(at_us, frames);
+                    paused_since = None;
+                    if !streaming {
+                        streaming = true;
+                        log(&format!(
+                            "airplay2: audio starts, {} ms ahead",
+                            (at_us - unix_us()) / 1000
+                        ));
+                    }
+                    match player.as_mut() {
+                        None if claim_at.is_none() => {
+                            if let Some(s) = speaker {
+                                let _ = s.wake();
+                            }
+                            claim_at = Some(
+                                Instant::now()
+                                    + if speaker.is_some() {
+                                        WAKE_SETTLE
+                                    } else {
+                                        Duration::ZERO
+                                    },
+                            );
+                        }
+                        Some(p) if p.state() == State::Paused => p.resume(),
+                        _ => {}
+                    }
+                }
+                ToAudio::Paused => {
+                    playout.reset();
+                    yielded = false;
+                    claim_at = None;
+                    if streaming {
+                        log("airplay2: sender paused");
+                    }
+                    streaming = false;
+                    if let Some(p) = player.as_mut().filter(|p| p.state() == State::Playing) {
+                        p.handle(Event::Control(Control::Pause));
+                        paused_since = Some(Instant::now());
+                    }
+                }
+                ToAudio::Flushed => playout.reset(),
+                ToAudio::Ended => {
+                    playout.reset();
+                    yielded = false;
+                    claim_at = None;
+                    streaming = false;
+                    paused_since = None;
+                    if let Some(mut p) = player.take() {
+                        log("airplay2: stream ended; releasing the output");
+                        p.stop();
+                    }
+                }
+                ToAudio::Volume(db) => {
+                    let volume = speaker_volume(db);
+                    log(&format!("airplay2: volume {db:.1} dB -> {volume}"));
+                    if let Some(s) = speaker {
+                        let _ = s.set_volume(volume);
+                    }
+                }
+            }
+        }
+        if player.is_none() && streaming && claim_at.is_some_and(|t| Instant::now() >= t) {
+            claim_at = None;
+            player = claim(connect_focus, make_output, source, log);
+            if player.is_none() {
+                log("airplay2: cannot claim the output; ignoring this stream");
+                yielded = true;
+                streaming = false;
+                playout.reset();
+            }
+        }
+        let Some(p) = player.as_mut() else {
+            continue;
+        };
+        let served = match p.state() {
+            State::Playing => {
+                let delay = i64::from(p.output_delay_frames().unwrap_or(0));
+                let play_at = unix_us() + delay * 1_000_000 / RATE as i64;
+                playout.render(BLOCK_FRAMES, play_at, &mut buf);
+                p.write(&buf);
+                p.focus_mut().serve(0)
+            }
+            State::Paused => {
+                let result = p.focus_mut().serve(100);
+                playout.discard_before(unix_us());
+                if paused_since.is_some_and(|t| t.elapsed() > hold_after_pause) {
+                    log("airplay2: paused too long; releasing the output");
+                    paused_since = None;
+                    p.stop();
+                }
+                result
+            }
+            State::Idle => Ok(()),
+        };
+        for event in p.focus_mut().take_events() {
+            if event == Event::FocusLost {
+                log("airplay2: another renderer took the output");
+                yielded = streaming;
+                streaming = false;
+                playout.reset();
+            }
+            p.handle(event);
+        }
+        if let Err(e) = served {
+            log(&format!("airplay2: focus service failed: {e}"));
+            p.handle(Event::Disconnected);
+        }
+        if playout.stats.underruns > underruns {
+            underruns = playout.stats.underruns;
+            log(&format!("airplay2: underrun ({underruns} since start)"));
+        }
+        if p.state() == State::Idle {
+            log(&format!("airplay2: playback ended ({:?})", p.last_end()));
+            player = None;
+            paused_since = None;
+        }
+        if streaming && last_stats.elapsed() > Duration::from_secs(10) {
+            log(&format!(
+                "airplay2: buffered {} ms, {:?}",
+                playout.queued_frames() * 1000 / RATE as usize,
+                playout.stats
+            ));
+            last_stats = Instant::now();
+        }
+    }
+    if let Some(mut p) = player.take() {
+        p.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{self, FakeFocus, FakeOutput};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn volume_maps_the_sender_slider_onto_0_to_100() {
+        assert_eq!(speaker_volume(0.0), 100);
+        assert_eq!(speaker_volume(-15.0), 50);
+        assert_eq!(speaker_volume(-30.0), 0);
+        assert_eq!(speaker_volume(-144.0), 0);
+        assert_eq!(speaker_volume(-21.6), 28);
+    }
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+    fn stop_requested() -> bool {
+        STOP.load(Ordering::SeqCst)
+    }
+    fn quiet(_: &str) {}
+
+    /// The fake focus with callbacks: none arrive; `serve` paces the loop
+    /// like a blocking ALSA write would.
+    struct Serving(FakeFocus);
+
+    impl crate::player::Focus for Serving {
+        fn request(&mut self, source: u32) -> Result<bool, Error> {
+            self.0.request(source)
+        }
+        fn report(&mut self, state: crate::player::Reported) -> Result<(), Error> {
+            self.0.report(state)
+        }
+        fn release(&mut self) {
+            self.0.release();
+        }
+        fn notify_stopped(&mut self) {
+            self.0.notify_stopped();
+        }
+    }
+
+    impl FocusEvents for Serving {
+        fn serve(&mut self, _timeout_ms: i32) -> Result<(), Error> {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        }
+        fn take_events(&mut self) -> Vec<Event> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn plays_timed_frames_pauses_and_releases_on_end() {
+        let log = fake::log();
+        let (tx, rx) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            tx.send(ToAudio::Frames {
+                at_us: unix_us() + 50_000,
+                frames: vec![[1, 1]; 4800],
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            tx.send(ToAudio::Paused).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            tx.send(ToAudio::Ended).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            STOP.store(true, Ordering::SeqCst);
+        });
+        let l = log.clone();
+        let connect = move || Ok(Serving(FakeFocus::granting(&l)));
+        let l = log.clone();
+        let output = move || FakeOutput::new(&l);
+        audio_loop(
+            &rx,
+            &connect,
+            &output,
+            None,
+            DEFAULT_SOURCE,
+            HOLD_AFTER_PAUSE,
+            stop_requested,
+            quiet,
+        );
+        sender.join().unwrap();
+        let calls = log.borrow().clone();
+        use crate::fake::Call;
+        use crate::player::Reported;
+        assert!(calls.contains(&Call::Request(DEFAULT_SOURCE)), "{calls:?}");
+        assert!(
+            calls.iter().any(|c| matches!(c, Call::Write(_))),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&Call::Report(Reported::Paused)), "{calls:?}");
+        assert!(calls.contains(&Call::Release), "{calls:?}");
+    }
+}

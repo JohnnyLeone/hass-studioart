@@ -10,6 +10,8 @@
 //! `/dev/snd` and is built only for 32-bit Linux, where those layouts match
 //! the LS9's kernel.
 
+#[cfg(feature = "airplay2")]
+pub mod airplay2;
 pub mod alsa;
 pub mod b64;
 pub mod binder;

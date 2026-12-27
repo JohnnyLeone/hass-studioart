@@ -47,7 +47,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "tone" | "supervise" | "play" | "sendspin" => speaker_command(&command),
+        "tone" | "supervise" | "play" | "sendspin" | "airplay2" => speaker_command(&command),
         "test-clip" => test_clip(),
         "--version" | "-V" => {
             println!("ls9-player {}", env!("CARGO_PKG_VERSION"));
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start|--trace-controls] | --version"
+                "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start|--trace-controls] | airplay2 [--name N] [--port P] [--state DIR] [--no-speaker] [--hold SECONDS] | --version"
             );
             ExitCode::from(2)
         }
@@ -112,6 +112,8 @@ fn speaker_command(command: &str) -> ExitCode {
         "play" => ls9::play(),
         #[cfg(feature = "sendspin")]
         "sendspin" => ls9::sendspin(),
+        #[cfg(feature = "airplay2")]
+        "airplay2" => ls9::airplay2(),
         _ => {
             eprintln!("ls9-player {command}: not in this build");
             ExitCode::from(2)
@@ -364,6 +366,55 @@ mod ls9 {
         // sources join this list as features (docs/LS9_SOURCES.md).
         let host = Host::new(connect, AlsaOutput::new, sys::stop_requested, log);
         let sources: Vec<Box<dyn Source<_, _>>> = vec![Box::new(SendspinSource::new(options))];
+        match run_sources(sources, host) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                log(&format!("error: {error}"));
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    /// Run the AirPlay 2 receiver until SIGINT, SIGTERM or SIGHUP.
+    #[cfg(feature = "airplay2")]
+    pub fn airplay2() -> ExitCode {
+        use ls9_player::airplay2::{Airplay2Source, Options};
+        use ls9_player::source::{Host, Source, run_sources};
+        sys::catch_stop_signals();
+        let mut options = Options {
+            speaker_host: Some("127.0.0.1".into()),
+            ..Options::default()
+        };
+        // Keep the device ID and pairing identity on the persistent partition.
+        if std::path::Path::new("/lsync").is_dir() {
+            options.state_dir = "/lsync/ls9-player".into();
+        }
+        let mut args = std::env::args().skip(2);
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().unwrap_or_default();
+            match arg.as_str() {
+                "--name" => options.name = Some(value()),
+                "--port" => match value().parse() {
+                    Ok(port) => options.port = port,
+                    Err(_) => return usage_error("airplay2", "--port needs a number"),
+                },
+                "--state" => options.state_dir = value().into(),
+                "--no-speaker" => options.speaker_host = None,
+                "--hold" => match value().parse::<u64>() {
+                    Ok(secs @ 0..=600) => {
+                        options.hold_after_pause = std::time::Duration::from_secs(secs)
+                    }
+                    _ => return usage_error("airplay2", "--hold needs 0-600 seconds"),
+                },
+                "--source" => match value().parse() {
+                    Ok(source) => options.source = source,
+                    Err(_) => return usage_error("airplay2", "--source needs a number"),
+                },
+                other => return usage_error("airplay2", &format!("unknown option {other}")),
+            }
+        }
+        let host = Host::new(connect, AlsaOutput::new, sys::stop_requested, log);
+        let sources: Vec<Box<dyn Source<_, _>>> = vec![Box::new(Airplay2Source::new(options))];
         match run_sources(sources, host) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
