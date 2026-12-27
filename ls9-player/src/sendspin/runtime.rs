@@ -559,7 +559,7 @@ where
         let mut named = false;
         while !named || volume.state().is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
-            match control_rx.recv_timeout(left) {
+            match crate::time::recv_timeout(&control_rx, left) {
                 Ok(ControlMsg::Speaker(Update::Name(name))) => {
                     if options.name_from_speaker && name.len() <= 63 {
                         options.config.name = name;
@@ -1141,7 +1141,7 @@ fn audio_thread<F, O, C, M>(
             } else {
                 Duration::from_millis(100)
             };
-            match rx.recv_timeout(timeout) {
+            match crate::time::recv_timeout(&rx, timeout) {
                 Ok(m) => {
                     messages.push(m);
                     messages.extend(rx.try_iter());

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use shairplay::RaopServer;
 
+use super::dacp::{self, Command, Msg};
 use super::identity::{FileStore, hardware_address};
 use super::session::{Handler, ToAudio};
 use crate::control::Control;
@@ -76,7 +77,7 @@ fn speaker_name(updates: &Receiver<Update>, wait: Duration) -> Option<String> {
     let deadline = Instant::now() + wait;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match updates.recv_timeout(left) {
+        match crate::time::recv_timeout(updates, left) {
             Ok(Update::Name(name)) => return Some(name),
             Ok(_) => {}
             Err(_) => return None,
@@ -138,9 +139,11 @@ where
     let store = Arc::new(FileStore::new(options.state_dir.join("airplay_identity")));
     let (tx, audio_rx) = mpsc::channel();
     let clock = Arc::new(OnceLock::new());
+    let remote = dacp::start(log);
     let handler = Arc::new(Handler {
         tx,
         clock: Arc::clone(&clock),
+        dacp: remote.clone(),
         log,
     });
     let mut server = RaopServer::builder()
@@ -211,6 +214,7 @@ where
         &connect_focus,
         &make_output,
         speaker.as_ref(),
+        &remote,
         options.source,
         options.hold_after_pause,
         should_stop,
@@ -271,6 +275,7 @@ fn audio_loop<F, O, C, M>(
     connect_focus: &C,
     make_output: &M,
     speaker: Option<&Speaker>,
+    remote: &mpsc::Sender<Msg>,
     source: u32,
     hold_after_pause: Duration,
     should_stop: fn() -> bool,
@@ -289,6 +294,13 @@ fn audio_loop<F, O, C, M>(
     // Claim once the speaker had time to wake.
     let mut claim_at: Option<Instant> = None;
     let mut paused_since: Option<Instant> = None;
+    // Who paused: a sender's pause ends with its next frames; the
+    // speaker's own pause (touch, app, Home Assistant) only with its resume.
+    let mut paused_by_speaker = false;
+    // The volume the sender last set, so the speaker's echo of it is not
+    // sent back.
+    let mut sender_volume: Option<u8> = None;
+    let send = |command: Command| drop(remote.send(Msg::Command(command)));
     // Another renderer took the output: ignore this stream's frames until
     // the sender pauses, flushes or ends.
     let mut yielded = false;
@@ -300,7 +312,7 @@ fn audio_loop<F, O, C, M>(
         if playing {
             messages.extend(rx.try_iter());
         } else {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            match crate::time::recv_timeout(rx, Duration::from_millis(100)) {
                 Ok(m) => {
                     messages.push(m);
                     messages.extend(rx.try_iter());
@@ -316,7 +328,6 @@ fn audio_loop<F, O, C, M>(
                         continue;
                     }
                     playout.push_frames(at_us, frames);
-                    paused_since = None;
                     if !streaming {
                         streaming = true;
                         log(&format!(
@@ -338,7 +349,10 @@ fn audio_loop<F, O, C, M>(
                                     },
                             );
                         }
-                        Some(p) if p.state() == State::Paused => p.resume(),
+                        Some(p) if p.state() == State::Paused && !paused_by_speaker => {
+                            p.resume();
+                            paused_since = None;
+                        }
                         _ => {}
                     }
                 }
@@ -362,6 +376,7 @@ fn audio_loop<F, O, C, M>(
                     claim_at = None;
                     streaming = false;
                     paused_since = None;
+                    paused_by_speaker = false;
                     if let Some(mut p) = player.take() {
                         log("airplay2: stream ended; releasing the output");
                         p.stop();
@@ -369,6 +384,7 @@ fn audio_loop<F, O, C, M>(
                 }
                 ToAudio::Volume(db) => {
                     let volume = speaker_volume(db);
+                    sender_volume = Some(volume);
                     log(&format!("airplay2: volume {db:.1} dB -> {volume}"));
                     if let Some(s) = speaker {
                         let _ = s.set_volume(volume);
@@ -410,11 +426,38 @@ fn audio_loop<F, O, C, M>(
             State::Idle => Ok(()),
         };
         for event in p.focus_mut().take_events() {
-            if event == Event::FocusLost {
-                log("airplay2: another renderer took the output");
-                yielded = streaming;
-                streaming = false;
-                playout.reset();
+            match &event {
+                Event::FocusLost => {
+                    log("airplay2: another renderer took the output");
+                    yielded = streaming;
+                    streaming = false;
+                    playout.reset();
+                    send(Command::Pause);
+                }
+                // The speaker's controls steer the sender (DACP).
+                Event::Control(Control::Pause | Control::Stop) => {
+                    if p.state() == State::Playing {
+                        paused_by_speaker = true;
+                        paused_since = Some(Instant::now());
+                    }
+                    send(Command::Pause);
+                }
+                Event::Control(Control::Resume) => {
+                    paused_by_speaker = false;
+                    paused_since = None;
+                    send(Command::Play);
+                }
+                Event::Control(Control::Next) => send(Command::Next),
+                Event::Control(Control::Previous) => send(Command::Previous),
+                Event::Volume(v) => {
+                    // Changed on the speaker (knob, app, Home Assistant), not
+                    // the speaker repeating what the sender set.
+                    if sender_volume.is_none_or(|s| s.abs_diff(*v) > 1) {
+                        sender_volume = Some(*v);
+                        send(Command::Volume(dacp::airplay_db(*v)));
+                    }
+                }
+                Event::Disconnected => {}
             }
             p.handle(event);
         }
@@ -430,6 +473,7 @@ fn audio_loop<F, O, C, M>(
             log(&format!("airplay2: playback ended ({:?})", p.last_end()));
             player = None;
             paused_since = None;
+            paused_by_speaker = false;
         }
         if streaming && last_stats.elapsed() > Duration::from_secs(10) {
             log(&format!(
@@ -516,11 +560,13 @@ mod tests {
         let connect = move || Ok(Serving(FakeFocus::granting(&l)));
         let l = log.clone();
         let output = move || FakeOutput::new(&l);
+        let (remote, _commands) = mpsc::channel();
         audio_loop(
             &rx,
             &connect,
             &output,
             None,
+            &remote,
             DEFAULT_SOURCE,
             HOLD_AFTER_PAUSE,
             stop_requested,

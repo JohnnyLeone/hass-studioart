@@ -6,6 +6,7 @@
 //! the anchor and the followed PTP clock, and play through the shared
 //! [`Playout`](crate::playout::Playout) on the speaker's output, like Sendspin.
 
+pub mod dacp;
 mod identity;
 pub mod runtime;
 mod session;

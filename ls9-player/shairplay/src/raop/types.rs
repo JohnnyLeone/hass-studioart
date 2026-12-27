@@ -118,6 +118,10 @@ pub trait AudioHandler: Send + Sync + 'static {
     fn on_progress(&self, _start: u32, _current: u32, _end: u32) {}
     /// A remote control interface is available (AP1 DACP).
     fn on_remote_control(&self, _remote: Arc<dyn RemoteControl>) {}
+    /// An AirPlay 2 sender offered DACP remote control: its `DACP-ID`, the
+    /// `Active-Remote` token its commands need, and its address. The sender
+    /// announces the server as `iTunes_Ctrl_<DACP-ID>._dacp._tcp`.
+    fn on_dacp(&self, _dacp_id: &str, _active_remote: &str, _sender: std::net::IpAddr) {}
 
     // --- Connection lifecycle ---
 

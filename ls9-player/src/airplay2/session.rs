@@ -42,6 +42,8 @@ pub struct Handler {
     pub tx: Sender<ToAudio>,
     /// Set once the server exists; shared with every session.
     pub clock: Arc<OnceLock<PtpClock>>,
+    /// The DACP worker, told about each sender's control server.
+    pub dacp: Sender<super::dacp::Msg>,
     pub log: fn(&str),
 }
 
@@ -60,6 +62,16 @@ impl AudioHandler for Handler {
             pending_frames: 0,
             next_at: None,
         })
+    }
+
+    fn on_dacp(&self, dacp_id: &str, active_remote: &str, sender: std::net::IpAddr) {
+        let _ = self
+            .dacp
+            .send(super::dacp::Msg::Remote(super::dacp::Remote {
+                id: dacp_id.into(),
+                active_remote: active_remote.into(),
+                host: sender,
+            }));
     }
 
     fn on_volume(&self, volume: f32) {

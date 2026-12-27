@@ -329,6 +329,14 @@ pub(crate) fn handle_setup(
         "SETUP plist"
     );
 
+    if let (Some(dacp_id), Some(active_remote)) =
+        (request.header("DACP-ID"), request.header("Active-Remote"))
+    {
+        conn.shared
+            .handler
+            .on_dacp(dacp_id, active_remote, conn.remote_socket.ip());
+    }
+
     let resp_dict = if let Some(streams) = dict.get("streams").and_then(|v| v.as_array()) {
         setup_streams(conn, streams)?
     } else {
