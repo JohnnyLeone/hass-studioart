@@ -120,8 +120,9 @@ workspace only if the features stop being enough.
 
 ## Phase 1 results (2026-12-27)
 
-[`tools/airplay2-eval`](../tools/airplay2-eval/) runs shairplay 0.13.0 as
-a receiver on a Mac (48 kHz output, fixed hardware address, transient
+A desktop harness, `tools/airplay2-eval`, ran shairplay 0.13.0 as
+a receiver on a Mac (removed once the work moved to the speaker; it is in
+the history up to PR #62) (48 kHz output, fixed hardware address, transient
 pairing) and logs every callback plus, once a second, how the PCM is
 paced against the wall clock. It can play the audio and write a WAV file.
 

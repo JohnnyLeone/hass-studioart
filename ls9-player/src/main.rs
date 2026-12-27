@@ -47,11 +47,8 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "tone" => tone(),
-        "supervise" => supervise(),
-        "play" => play(),
+        "tone" | "supervise" | "play" | "sendspin" => speaker_command(&command),
         "test-clip" => test_clip(),
-        "sendspin" => sendspin(),
         "--version" | "-V" => {
             println!("ls9-player {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -106,10 +103,28 @@ fn selftest() -> ExitCode {
     }
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "32", feature = "sendspin"))]
-use ls9::sendspin;
+/// Commands that run on the speaker: `/dev/binder` and `/dev/snd`.
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
-use ls9::{play, supervise, tone};
+fn speaker_command(command: &str) -> ExitCode {
+    match command {
+        "tone" => ls9::tone(),
+        "supervise" => ls9::supervise(),
+        "play" => ls9::play(),
+        #[cfg(feature = "sendspin")]
+        "sendspin" => ls9::sendspin(),
+        _ => {
+            eprintln!("ls9-player {command}: not in this build");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Elsewhere (the build host runs the tests) these commands only explain.
+#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
+fn speaker_command(command: &str) -> ExitCode {
+    eprintln!("ls9-player {command}: runs on the LS9 only (32-bit Linux with /dev/binder)");
+    ExitCode::from(2)
+}
 
 /// Commands that talk to the speaker: `/dev/binder` and `/dev/snd`.
 #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
@@ -451,24 +466,6 @@ mod ls9 {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
-fn tone() -> ExitCode {
-    eprintln!("ls9-player tone: needs the LS9 (32-bit Linux with /dev/binder)");
-    ExitCode::from(2)
-}
-
-#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
-fn supervise() -> ExitCode {
-    eprintln!("ls9-player supervise: needs the LS9 (32-bit Linux with /dev/binder)");
-    ExitCode::from(2)
-}
-
-#[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
-fn play() -> ExitCode {
-    eprintln!("ls9-player play: needs the LS9 (32-bit Linux with /dev/binder)");
-    ExitCode::from(2)
-}
-
 /// Write the left/right channel check as a 16-bit stereo WAV.
 fn test_clip() -> ExitCode {
     let Some(path) = std::env::args().nth(2) else {
@@ -487,19 +484,4 @@ fn test_clip() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-#[cfg(all(
-    not(all(target_os = "linux", target_pointer_width = "32")),
-    feature = "sendspin"
-))]
-fn sendspin() -> ExitCode {
-    eprintln!("ls9-player sendspin: needs the LS9 (32-bit Linux with /dev/binder)");
-    ExitCode::from(2)
-}
-
-#[cfg(not(feature = "sendspin"))]
-fn sendspin() -> ExitCode {
-    eprintln!("ls9-player sendspin: this build has no Sendspin (feature `sendspin`)");
-    ExitCode::from(2)
 }

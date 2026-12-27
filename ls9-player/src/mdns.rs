@@ -269,11 +269,9 @@ pub fn local_ipv4() -> io::Result<Ipv4Addr> {
 fn bind(address: Ipv4Addr) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    // Linux 3.8 predates SO_REUSEPORT; SO_REUSEADDR shares the port with
+    // the speaker's own mdnsd.
     socket.set_reuse_address(true)?;
-    // SO_REUSEPORT is what other responders use on BSD and macOS. Linux
-    // 3.8 predates it, and SO_REUSEADDR is enough there.
-    #[cfg(not(target_os = "linux"))]
-    socket.set_reuse_port(true)?;
     let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT);
     socket.bind(&any.into())?;
     socket.join_multicast_v4(&MDNS_GROUP, &address)?;
