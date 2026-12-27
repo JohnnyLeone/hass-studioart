@@ -206,7 +206,9 @@ pub(crate) fn handle_info(
     dict.insert(
         "features".into(),
         plist::Value::Integer(
-            (crate::net::features::receiver_features_for_pairing(conn.shared.pin.is_some()) as i64)
+            ((crate::net::features::receiver_features_for_pairing(conn.shared.pin.is_some())
+                | crate::net::features::mfi_features(conn.shared.mfi.is_some()))
+                as i64)
                 .into(),
         ),
     );
@@ -259,6 +261,7 @@ fn build_update_info_message(
     requires_pin_pairing: bool,
     already_paired: bool,
     model: &str,
+    mfi: bool,
 ) -> Option<Vec<u8>> {
     use crate::raop::config;
 
@@ -274,7 +277,8 @@ fn build_update_info_message(
     value.insert(
         "features".into(),
         plist::Value::Integer(
-            (crate::net::features::receiver_features_for_pairing(requires_pin_pairing) as i64)
+            ((crate::net::features::receiver_features_for_pairing(requires_pin_pairing)
+                | crate::net::features::mfi_features(mfi)) as i64)
                 .into(),
         ),
     );
@@ -422,6 +426,7 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
                         conn.shared.pin.is_some(),
                         conn.shared.pairing_store.has_any_pairing(),
                         &conn.shared.model,
+                        conn.shared.mfi.is_some(),
                     ) {
                         let _ = tx.send(msg);
                         tracing::debug!("updateInfo queued for RC event channel");
@@ -476,6 +481,7 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
                 conn.shared.pin.is_some(),
                 conn.shared.pairing_store.has_any_pairing(),
                 &conn.shared.model,
+                conn.shared.mfi.is_some(),
             ) {
                 let _ = tx.send(msg);
                 tracing::debug!("updateInfo queued for event channel");

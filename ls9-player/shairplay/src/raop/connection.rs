@@ -31,6 +31,8 @@ pub(crate) struct RaopShared {
     pub(crate) output_sample_rate: Option<u32>,
     /// Hardware model advertised to senders (mDNS `model`/`am`, `/info`).
     pub(crate) model: String,
+    /// MFi authentication through an Apple coprocessor (`/auth-setup`).
+    pub(crate) mfi: Option<Arc<dyn crate::raop::MfiSigner>>,
     /// Only consulted by the AP2 mixdown path; dead in AP1-only builds.
     pub(crate) output_max_channels: Option<u8>,
     /// AP2 compressed-audio byte window advertised to the sender (how far ahead it may send).

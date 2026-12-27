@@ -57,6 +57,11 @@ const ROUTES: &[Route] = &[
     #[cfg(feature = "fairplay")]
     Route {
         method: "POST",
+        path: "/auth-setup",
+        handler: crate::raop::mfi_sap::handle_auth_setup,
+    },
+    Route {
+        method: "POST",
         path: "/fp-setup",
         handler: handlers::handle_fp_setup,
     },

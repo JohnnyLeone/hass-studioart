@@ -70,6 +70,7 @@ pub struct RaopServerBuilder {
     output_sample_rate: Option<u32>,
     output_max_channels: Option<u8>,
     model: Option<String>,
+    mfi: Option<Arc<dyn crate::raop::MfiSigner>>,
     txt_overrides: Vec<(String, Option<String>)>,
     audio_buffer_size: u32,
     ap1_codecs: Option<Vec<Ap1Codec>>,
@@ -98,6 +99,7 @@ impl RaopServerBuilder {
             output_sample_rate: None,
             output_max_channels: None,
             model: None,
+            mfi: None,
             txt_overrides: Vec::new(),
             audio_buffer_size: 0x10_0000,
             ap1_codecs: None,
@@ -176,6 +178,15 @@ impl RaopServerBuilder {
     /// such as `"Speaker1,1"` shows a speaker.
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Answer `POST /auth-setup` with an Apple authentication coprocessor
+    /// and advertise MFi authentication (feature bit 26, with the metadata
+    /// bits 15 and 17 that certified speakers set). Senders then show the
+    /// receiver as a certified speaker.
+    pub fn mfi_signer(mut self, signer: Arc<dyn crate::raop::MfiSigner>) -> Self {
+        self.mfi = Some(signer);
         self
     }
 
@@ -321,6 +332,7 @@ impl RaopServerBuilder {
                 .model
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| crate::raop::config::GLOBAL_MODEL.to_string()),
+            mfi: self.mfi,
             audio_buffer_size: self.audio_buffer_size,
             pin: self.pin,
             pairing_id,
@@ -417,6 +429,9 @@ impl RaopServer {
                     self.shared.pin.is_some(),
                     self.shared.pairing_store.has_any_pairing(),
                 )
+                .with_extra_features(crate::net::features::mfi_features(
+                    self.shared.mfi.is_some(),
+                ))
                 .with_model(&self.shared.model)
                 .with_txt_overrides(&self.txt_overrides);
             }

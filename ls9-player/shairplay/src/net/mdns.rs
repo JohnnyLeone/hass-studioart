@@ -91,6 +91,23 @@ impl AirPlayServiceInfo {
         self
     }
 
+    /// OR feature bits into the `features` and `ft` TXT records.
+    pub(crate) fn with_extra_features(mut self, bits: u64) -> Self {
+        if bits == 0 {
+            return self;
+        }
+        for (key, value) in self.airplay_txt.iter_mut().chain(self.raop_txt.iter_mut()) {
+            if key != "features" && key != "ft" {
+                continue;
+            }
+            let parse = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0);
+            let (lo, hi) = value.split_once(',').unwrap_or((value.as_str(), "0x0"));
+            let all = (parse(hi) << 32 | parse(lo)) | bits;
+            *value = format!("0x{:X},0x{:X}", all & 0xFFFF_FFFF, all >> 32);
+        }
+        self
+    }
+
     /// Replace the advertised hardware model (`model` and `am` TXT records).
     pub(crate) fn with_model(mut self, model: &str) -> Self {
         for (key, value) in self.airplay_txt.iter_mut().chain(self.raop_txt.iter_mut()) {

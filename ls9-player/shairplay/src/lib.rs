@@ -77,6 +77,6 @@ pub use net::server::BindConfig;
 pub use raop::{AirPlayMode, MemoryPairingStore, PairingStore};
 pub use raop::{
     Anchor, Ap1Codec, Ap1Encryption, AudioCodec, AudioFormat, AudioFrame, AudioHandler,
-    AudioSession, FlushRange, RaopServer, RaopServerBuilder, RemoteCommand, RemoteControl,
-    TrackMetadata,
+    AudioSession, FlushRange, MfiSigner, RaopServer, RaopServerBuilder, RemoteCommand,
+    RemoteControl, TrackMetadata,
 };

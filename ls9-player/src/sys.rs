@@ -343,3 +343,32 @@ impl Output for AlsaOutput {
         self.running = false;
     }
 }
+
+/// `I2C_SLAVE`: address the following reads and writes to one device.
+const I2C_SLAVE: c_ulong = 0x0703;
+
+/// One device on a Linux I2C bus (`/dev/i2c-N`): each `read` or `write` is
+/// one transaction.
+pub struct LinuxI2c {
+    file: File,
+}
+
+impl LinuxI2c {
+    pub fn open(path: &str, address: u16) -> io::Result<LinuxI2c> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        // SAFETY: I2C_SLAVE takes the address by value.
+        let rc = unsafe { ioctl(file.as_raw_fd(), I2C_SLAVE, c_ulong::from(address)) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(LinuxI2c { file })
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        io::Write::write(&mut self.file, bytes)
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        io::Read::read(&mut self.file, buf)
+    }
+}

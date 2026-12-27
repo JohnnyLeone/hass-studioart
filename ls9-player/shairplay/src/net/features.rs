@@ -117,6 +117,23 @@ pub(crate) fn features_from(flags: &[AirPlayFeature]) -> u64 {
 
 /// Features for an audio-only AirPlay 2 receiver.
 ///
+/// Feature bits added when MFi authentication is available: bit 26 (MFi)
+/// plus the metadata bits 15 (artwork) and 17 (now playing), as certified
+/// speakers advertise them; iOS then shows a hi-fi speaker. Tested with
+/// iOS on 2026-12-27: with 15 and 17 the receiver stayed discoverable,
+/// unlike the warning on [`receiver_features`] says.
+pub(crate) fn mfi_features(mfi: bool) -> u64 {
+    if mfi {
+        features_from(&[
+            AirPlayFeature::Authentication8Mfi,
+            AirPlayFeature::MetadataArtwork,
+            AirPlayFeature::MetadataNowPlayingDaap,
+        ])
+    } else {
+        0
+    }
+}
+
 /// Features for an audio-only AirPlay 2 receiver.
 ///
 /// Known-good bitmask: `0x0001C340405D4A00` (matches shairport-sync).

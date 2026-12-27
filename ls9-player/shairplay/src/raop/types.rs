@@ -209,6 +209,19 @@ impl PairingStore for MemoryPairingStore {
     }
 }
 
+/// An Apple authentication coprocessor (MFi), for `POST /auth-setup`.
+///
+/// With a signer the receiver advertises MFi authentication (feature bit
+/// 26), which senders show as a certified speaker. The signer keeps its
+/// chip's details: `sign` gets the data to sign and hashes it as the chip
+/// requires (SHA-1 for 2.0 chips, SHA-256 for 3.0).
+pub trait MfiSigner: Send + Sync {
+    /// The accessory certificate (PKCS #7 DER) stored in the chip.
+    fn certificate(&self) -> Result<Vec<u8>, String>;
+    /// The chip's signature over `data`.
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String>;
+}
+
 /// Per-connection audio session — hot path only.
 ///
 /// Created by [`AudioHandler::audio_init`]. Dropped when the client disconnects.

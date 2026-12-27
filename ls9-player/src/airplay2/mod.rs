@@ -8,6 +8,7 @@
 
 pub mod dacp;
 mod identity;
+pub mod mfi;
 pub mod runtime;
 mod session;
 

@@ -55,7 +55,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start|--trace-controls] | airplay2 [--name N] [--port P] [--state DIR] [--no-speaker] [--hold SECONDS] | --version"
+                "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start|--trace-controls] | airplay2 [--name N] [--port P] [--state DIR] [--no-speaker] [--no-mfi] [--hold SECONDS] | --version"
             );
             ExitCode::from(2)
         }
@@ -383,6 +383,7 @@ mod ls9 {
         sys::catch_stop_signals();
         let mut options = Options {
             speaker_host: Some("127.0.0.1".into()),
+            mfi_bus: Some(open_mfi_bus),
             ..Options::default()
         };
         // Keep the device ID and pairing identity on the persistent partition.
@@ -400,6 +401,7 @@ mod ls9 {
                 },
                 "--state" => options.state_dir = value().into(),
                 "--no-speaker" => options.speaker_host = None,
+                "--no-mfi" => options.mfi_bus = None,
                 "--hold" => match value().parse::<u64>() {
                     Ok(secs @ 0..=600) => {
                         options.hold_after_pause = std::time::Duration::from_secs(secs)
@@ -422,6 +424,22 @@ mod ls9 {
                 ExitCode::FAILURE
             }
         }
+    }
+
+    /// The speaker's Apple authentication coprocessor (`/dev/i2c-0`, 0x10).
+    #[cfg(feature = "airplay2")]
+    fn open_mfi_bus() -> std::io::Result<Box<dyn ls9_player::airplay2::mfi::I2cBus>> {
+        struct Bus(sys::LinuxI2c);
+        impl ls9_player::airplay2::mfi::I2cBus for Bus {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.write(bytes)
+            }
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        let bus = sys::LinuxI2c::open("/dev/i2c-0", ls9_player::airplay2::mfi::ADDRESS)?;
+        Ok(Box::new(Bus(bus)))
     }
 
     /// Run `ls9-player <command> …` as a child, pass its output through,
