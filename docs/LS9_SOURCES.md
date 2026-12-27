@@ -238,6 +238,19 @@ gap for at most 500 ms in a reorder buffer before skipping it. With that the
 iPhone stream played without dropouts. The library logs received, lost,
 recovered and skipped packets every ten seconds.
 
+**Music Assistant (2026-12-27).** Music Assistant's sender chose buffered
+streaming (type 103) with ALAC this time. shairplay's buffered path knew only
+AAC and picked the decoder from the packet's SSRC, which Music Assistant
+sets to `0x12000000`, none of Apple's markers: nothing was decoded, without
+an error. The working copy now takes the codec from a known SSRC marker,
+else from the SETUP `audioFormat`, and decodes ALAC there too. With that it
+played clean. Music Assistant runs its own PTP master on Unix time (5 ms
+from the Mac's clock), which shairplay follows; it sends at real-time pace
+about 1.37 s ahead, and frames reach the session 1.01 s before their play
+time. Its first anchor lies about 340 ms in the past, so the first frames
+arrive late; a player that has to stay in sync drops them instead of
+starting late.
+
 ### Device icon (2026-12-27)
 
 shairplay advertised the model `AppleTV2,1`, so iOS showed an Apple TV. A

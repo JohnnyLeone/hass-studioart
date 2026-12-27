@@ -82,8 +82,8 @@ The original player resumed the queue at volume 22 with its 2,000 ms lead.
 5. AirPlay 2 for the player: evaluate the `shairplay` crate on the desktop,
    then as an opt-in second target, behind a modular source interface
    ([plan](LS9_SOURCES.md)). Timed delivery (PTP clock, timed frames,
-   realtime resend) works in a local shairplay copy: iPhone audio plays
-   clean on the desktop. Next: Music Assistant check, then the player's
+   realtime resend, buffered ALAC) works in a local shairplay copy: iPhone
+   and Music Assistant audio play clean on the desktop. Next: the player's
    `airplay2` feature.
 
 A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
