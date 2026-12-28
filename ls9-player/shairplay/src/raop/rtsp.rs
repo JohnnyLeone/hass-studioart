@@ -287,12 +287,45 @@ fn parse_rtp_info(header: &str) -> crate::raop::FlushRange {
     range
 }
 
-/// TEARDOWN: stop RTP, stop buffered audio, close connection.
+/// A stream-scoped AirPlay 2 TEARDOWN can be followed by another SETUP
+/// on the same connection. Closing it also drops the Mac's audio route.
 fn handle_teardown(
     conn: &mut RaopConnection,
-    _request: &HttpRequest,
+    request: &HttpRequest,
     response: &mut HttpResponse,
 ) -> Option<Vec<u8>> {
+    if conn.is_ap2
+        && !request
+            .header("Connection")
+            .is_some_and(|s| s.eq_ignore_ascii_case("close"))
+        && let Some(dict) = request
+            .data()
+            .and_then(|b| plist::from_bytes::<plist::Dictionary>(b).ok())
+        && let Some(streams) = dict.get("streams").and_then(plist::Value::as_array)
+        && !streams.is_empty()
+    {
+        let Some(kinds) = streams
+            .iter()
+            .map(|s| s.as_dictionary()?.get("type")?.as_unsigned_integer())
+            .collect::<Option<Vec<_>>>()
+        else {
+            *response = new_response(400, "Bad Request", request.header("CSeq").unwrap_or("0"));
+            return None;
+        };
+        for kind in kinds {
+            conn.shared.handler.on_teardown(Some(kind));
+            let cmd = match kind {
+                96 => conn.realtime_cmd.take(),
+                103 => conn.playout_cmd.take(),
+                _ => None,
+            };
+            if let Some(cmd) = cmd {
+                let _ = cmd.send(crate::raop::buffered_audio::PlayoutCommand::Stop);
+            }
+        }
+        return None;
+    }
+    conn.shared.handler.on_teardown(None);
     response.add_header("Connection", "close");
     response.set_disconnect(true);
     if let Some(mut rtp) = conn.raop_rtp.take() {

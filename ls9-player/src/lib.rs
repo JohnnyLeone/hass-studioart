@@ -18,6 +18,7 @@ pub mod binder;
 pub mod control;
 pub mod fake;
 pub mod fake_binder;
+mod handoff;
 pub mod json;
 pub mod luci;
 pub mod mdns;

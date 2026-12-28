@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::raw::{c_int, c_short, c_uint, c_ulong};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -29,6 +30,7 @@ struct PollFd {
 }
 
 unsafe extern "C" {
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn mmap(
         addr: *mut c_void,
@@ -258,17 +260,37 @@ fn alsa_error(what: &str, errno: i32) -> Error {
     Error(format!("{what}: {}", io::Error::from_raw_os_error(errno)))
 }
 
+/// A stock renderer may still own the PCM after a focus grant. Bound
+/// contention at open only. Writes must block to pace the audio thread.
+fn open_pcm() -> io::Result<File> {
+    const O_NONBLOCK: c_int = 0x800;
+    const F_GETFL: c_int = 3;
+    const F_SETFL: c_int = 4;
+    let file = crate::handoff::retry_busy(std::time::Duration::from_millis(500), || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(alsa::PLAYBACK_DEVICE)
+    })?;
+    let fd = file.as_raw_fd();
+    // SAFETY: fd stays open. F_GETFL takes no argument, F_SETFL takes an int.
+    unsafe {
+        let flags = fcntl(fd, F_GETFL);
+        if flags < 0 || fcntl(fd, F_SETFL, flags & !O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
 impl Output for AlsaOutput {
     fn open(&mut self, format: Format) -> Result<(), Error> {
         if format != Format::LS9 {
             return Err(Error(format!("unsupported format {format:?}")));
         }
         self.close();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(alsa::PLAYBACK_DEVICE)
-            .map_err(|e| Error(format!("open {}: {e}", alsa::PLAYBACK_DEVICE)))?;
+        let file = open_pcm().map_err(|e| Error(format!("open {}: {e}", alsa::PLAYBACK_DEVICE)))?;
         self.file = Some(file);
         let config = PcmConfig::LS9;
         let mut hw = alsa::hw_params(config);

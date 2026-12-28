@@ -84,8 +84,21 @@ The original player resumed the queue at volume 22 with its 2,000 ms lead.
    ([results](LS9_SOURCES.md#on-the-speaker-2026-12-28)).
    The iPhone accepted the A100's [MFi response](LS9_SOURCES.md#mfi-on-the-a100-2026-12-28)
    and streamed stereo audio. Both tracks sounded clean after the
-   [timing fixes](LS9_SOURCES.md#playback-timing). Next, check the start
-   of playback when the sender resumes with very little lead.
+   [timing fixes](LS9_SOURCES.md#playback-timing). In the
+   [Mac browser trial](LS9_SOURCES.md#mac-browser-playback-2026-12-28)
+   the Mac kept the speaker selected across a stream teardown. Five of
+   six starts claimed the output in time. Verify the earlier wake for
+   the sixth case on hardware, then compare lip sync and pause latency
+   with the stock receiver.
+6. [Switching between AirPlay and Sendspin](LS9_SOURCES.md#switching-between-airplay-and-sendspin)
+   exposed a 30.91 s wait for the PCM after a successful focus grant.
+   The next transfer released the output correctly but AirPlay discarded
+   975 late chunks and Sendspin forwarded an unexpected Resume.
+   [Wake ordering and late startup recovery](LS9_SOURCES.md#late-startup-recovery)
+   are implemented. After clearing CPU load from stale maintenance
+   shells, a listener confirmed both directions on the same build.
+   AirPlay rendered about 69 s without a timing shift. Measure expired
+   startup audio and distinguish each stream's counters in the logs.
 
 A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
 the kernel included, is encrypted and carries a signing header; only the

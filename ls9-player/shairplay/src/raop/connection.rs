@@ -72,7 +72,7 @@ fn socket_ip_bytes(address: SocketAddr) -> Vec<u8> {
     }
 }
 
-fn new_raop_connection(
+pub(super) fn new_raop_connection(
     shared: Arc<RaopShared>,
     local: SocketAddr,
     remote: SocketAddr,

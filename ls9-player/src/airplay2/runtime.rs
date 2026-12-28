@@ -252,25 +252,12 @@ where
 }
 
 /// Claim the output and open the PCM.
-fn claim<F, O, C, M>(
-    connect_focus: &C,
-    make_output: &M,
-    source: u32,
-    log: fn(&str),
-) -> Option<Player<F, O>>
+fn claim<F, O, M>(focus: F, make_output: &M, source: u32, log: fn(&str)) -> Option<Player<F, O>>
 where
     F: FocusEvents,
     O: Output,
-    C: Fn() -> Result<F, Error>,
     M: Fn() -> O,
 {
-    let focus = match connect_focus() {
-        Ok(focus) => focus,
-        Err(e) => {
-            log(&format!("airplay2: focus service unavailable: {e}"));
-            return None;
-        }
-    };
     let mut player = Player::new(focus, make_output()).with_source(source);
     match player.start() {
         Ok(()) if player.state() == State::Playing => {
@@ -287,6 +274,83 @@ where
         Err(e) => {
             log(&format!("airplay2: cannot start output: {e}"));
             None
+        }
+    }
+}
+
+/// The sender can flush immediately after startup and resume with little
+/// lead. Keep a successful wake across this pause for one short startup
+/// window. A pause still cancels the claim and clears the queued audio.
+fn wake_deadline(
+    woke: &mut Option<Instant>,
+    now: Instant,
+    wake: impl FnOnce() -> Option<Instant>,
+) -> Instant {
+    if woke.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3)) {
+        *woke = wake();
+    }
+    woke.unwrap_or(now) + WAKE_SETTLE
+}
+
+/// The host grants the local lease only after the previous renderer
+/// disconnects. V44 can interpret a Wake as Resume on a held source.
+fn reserve<F>(
+    connect: impl FnOnce() -> Result<F, Error>,
+    wake: impl FnOnce(Instant) -> Instant,
+    log: fn(&str),
+) -> Result<(F, Instant), Error> {
+    let before = Instant::now();
+    let focus = connect()?;
+    log(&format!(
+        "airplay2: local output reserved in {} ms",
+        before.elapsed().as_millis()
+    ));
+    let ready = wake(Instant::now());
+    Ok((focus, ready))
+}
+
+/// Keep the sender clock through ordinary late pre-roll. If no audio
+/// has played and newly decoded chunks keep missing the DAC deadline,
+/// shift subsequent frames together once, preserving their spacing.
+#[derive(Default)]
+struct StartTiming {
+    newest_end: Option<i64>,
+    late_since: Option<(i64, i64)>,
+    played: bool,
+    shift_us: i64,
+}
+
+impl StartTiming {
+    fn push(&mut self, playout: &mut Playout, at: i64, frames: Vec<[i32; 2]>) {
+        if !self.played && self.shift_us == 0 {
+            let end = at + frames.len() as i64 * 1_000_000 / RATE as i64;
+            self.newest_end = Some(self.newest_end.map_or(end, |last| last.max(end)));
+        }
+        playout.push_frames(at + self.shift_us, frames);
+    }
+
+    fn observe(&mut self, play_at: i64, onset: bool, log: fn(&str)) {
+        if onset {
+            self.played = true;
+        }
+        let Some(end) = self.newest_end.take() else {
+            return;
+        };
+        let late = play_at - end;
+        if self.played || !(0..=2_000_000).contains(&late) {
+            self.late_since = None;
+            return;
+        }
+        let (since, first) = *self.late_since.get_or_insert((play_at, end));
+        // Require progression on both clocks. A delayed burst or a lone
+        // stale packet cannot justify abandoning sender sync.
+        if play_at - since >= 500_000 && end - first >= 250_000 {
+            self.shift_us = late + 200_000;
+            log(&format!(
+                "airplay2: late startup, newest audio {} ms behind DAC, local shift +{} ms",
+                late / 1000,
+                self.shift_us / 1000
+            ));
         }
     }
 }
@@ -314,8 +378,11 @@ fn audio_loop<F, O, C, M>(
     let mut buf = Vec::with_capacity(BLOCK_FRAMES * 8);
     // Receiving a stream since the last pause or end.
     let mut streaming = false;
-    // Claim once the speaker had time to wake.
-    let mut claim_at: Option<Instant> = None;
+    // Reserve the local output before waking. Claim Libre only after
+    // settling, so a Wake cannot resume the previous receiver.
+    let mut pending: Option<(F, Instant)> = None;
+    let mut timing = StartTiming::default();
+    let mut woke = None;
     let mut paused_since: Option<Instant> = None;
     // Who paused: a sender's pause ends with its next frames; the
     // speaker's own pause (touch, app, Home Assistant) only with its resume.
@@ -335,7 +402,11 @@ fn audio_loop<F, O, C, M>(
         if playing {
             messages.extend(rx.try_iter());
         } else {
-            match crate::time::recv_timeout(rx, Duration::from_millis(100)) {
+            let poll = Duration::from_millis(100);
+            let wait = pending.as_ref().map_or(poll, |(_, ready)| {
+                ready.saturating_duration_since(Instant::now()).min(poll)
+            });
+            match crate::time::recv_timeout(rx, wait) {
                 Ok(m) => {
                     messages.push(m);
                     messages.extend(rx.try_iter());
@@ -346,11 +417,30 @@ fn audio_loop<F, O, C, M>(
         }
         for message in messages {
             match message {
+                ToAudio::Prepare => {
+                    // Decoded realtime audio can precede its first sync
+                    // packet by over a second. Only timed frames may claim.
+                    if !yielded
+                        && player.is_none()
+                        && pending.is_none()
+                        && let Some(s) = speaker
+                    {
+                        let dir = std::path::Path::new(crate::transport::OUTPUT_DIR);
+                        match crate::handoff::Lease::when_idle(dir, || s.wake()) {
+                            Ok(Some(Ok(()))) => {
+                                woke = Some(Instant::now());
+                                log("airplay2: woke speaker while waiting for timing");
+                            }
+                            Ok(None) => log("airplay2: delaying wake until local handoff"),
+                            _ => log("airplay2: early wake failed, retrying on timed audio"),
+                        }
+                    }
+                }
                 ToAudio::Frames { at_us, frames } => {
-                    if yielded {
+                    if yielded || frames.is_empty() {
                         continue;
                     }
-                    playout.push_frames(at_us, frames);
+                    timing.push(&mut playout, at_us, frames);
                     if !streaming {
                         streaming = true;
                         log(&format!(
@@ -359,18 +449,23 @@ fn audio_loop<F, O, C, M>(
                         ));
                     }
                     match player.as_mut() {
-                        None if claim_at.is_none() => {
-                            if let Some(s) = speaker {
-                                let _ = s.wake();
+                        None if pending.is_none() => {
+                            let wake = |now| match speaker {
+                                Some(s) => wake_deadline(&mut woke, now, || {
+                                    s.wake().ok().map(|()| Instant::now())
+                                }),
+                                None => now,
+                            };
+                            match reserve(connect_focus, wake, log) {
+                                Ok(reservation) => pending = Some(reservation),
+                                Err(e) => {
+                                    log(&format!("airplay2: focus unavailable before wake: {e}"));
+                                    yielded = true;
+                                    streaming = false;
+                                    playout.reset();
+                                    timing = StartTiming::default();
+                                }
                             }
-                            claim_at = Some(
-                                Instant::now()
-                                    + if speaker.is_some() {
-                                        WAKE_SETTLE
-                                    } else {
-                                        Duration::ZERO
-                                    },
-                            );
                         }
                         Some(p) if p.state() == State::Paused && !paused_by_speaker => {
                             p.resume();
@@ -381,8 +476,9 @@ fn audio_loop<F, O, C, M>(
                 }
                 ToAudio::Paused => {
                     playout.reset();
+                    timing = StartTiming::default();
                     yielded = false;
-                    claim_at = None;
+                    pending = None;
                     if streaming {
                         log("airplay2: sender paused");
                     }
@@ -392,11 +488,22 @@ fn audio_loop<F, O, C, M>(
                         paused_since = Some(Instant::now());
                     }
                 }
-                ToAudio::Flushed => playout.reset(),
-                ToAudio::Ended => {
+                ToAudio::Flushed => {
                     playout.reset();
+                    timing = StartTiming::default();
+                }
+                ToAudio::Ended => {
+                    if streaming {
+                        log(&format!(
+                            "airplay2: stream ends, cumulative {:?}",
+                            playout.stats
+                        ));
+                    }
+                    playout.reset();
+                    timing = StartTiming::default();
+                    woke = None;
                     yielded = false;
-                    claim_at = None;
+                    pending = None;
                     streaming = false;
                     paused_since = None;
                     paused_by_speaker = false;
@@ -415,14 +522,16 @@ fn audio_loop<F, O, C, M>(
                 }
             }
         }
-        if player.is_none() && streaming && claim_at.is_some_and(|t| Instant::now() >= t) {
-            claim_at = None;
-            player = claim(connect_focus, make_output, source, log);
+        if pending.as_ref().is_some_and(|(_, t)| Instant::now() >= *t) {
+            let (focus, _) = pending.take().unwrap();
+            woke = None;
+            player = claim(focus, make_output, source, log);
             if player.is_none() {
                 log("airplay2: cannot claim the output; ignoring this stream");
                 yielded = true;
                 streaming = false;
                 playout.reset();
+                timing = StartTiming::default();
             }
         }
         let Some(p) = player.as_mut() else {
@@ -432,12 +541,19 @@ fn audio_loop<F, O, C, M>(
             State::Playing => {
                 let delay = i64::from(p.output_delay_frames().unwrap_or(0));
                 let play_at = unix_us() + delay * 1_000_000 / RATE as i64;
-                playout.render(BLOCK_FRAMES, play_at, &mut buf);
+                let first = playout.render(BLOCK_FRAMES, play_at, &mut buf);
+                timing.observe(play_at, first.is_some(), log);
+                if let Some((offset, _, skipped)) = first {
+                    log(&format!(
+                        "airplay2: first audio, DAC queue {delay} frames, block offset {offset}, skipped {skipped} in chunk, shift {} ms",
+                        timing.shift_us / 1000
+                    ));
+                }
                 p.write(&buf);
                 p.focus_mut().serve(0)
             }
             State::Paused => {
-                let result = p.focus_mut().serve(100);
+                let result = p.focus_mut().serve(0);
                 playout.discard_before(unix_us());
                 if paused_since.is_some_and(|t| t.elapsed() > hold_after_pause) {
                     log("airplay2: paused too long; releasing the output");
@@ -450,12 +566,15 @@ fn audio_loop<F, O, C, M>(
         };
         for event in p.focus_mut().take_events() {
             match &event {
-                Event::FocusLost => {
+                Event::FocusLost | Event::Handoff => {
                     log("airplay2: another renderer took the output");
                     yielded = streaming;
                     streaming = false;
                     playout.reset();
-                    send(Command::Pause);
+                    timing = StartTiming::default();
+                    if p.state() == State::Playing {
+                        send(Command::Pause);
+                    }
                 }
                 // The speaker's controls steer the sender (DACP).
                 Event::Control(Control::Pause | Control::Stop) => {
@@ -519,6 +638,78 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
+    fn wake_follows_local_release_and_a_failed_handoff_never_wakes() {
+        let held = std::cell::Cell::new(true);
+        let release = || {
+            held.set(false);
+            Ok(())
+        };
+        let wake = |now| {
+            assert!(!held.get(), "Wake would resume the previous renderer");
+            now
+        };
+        assert!(reserve(|| Err::<(), _>(Error("busy".into())), wake, quiet).is_err());
+        reserve(release, wake, quiet).unwrap();
+    }
+
+    #[test]
+    fn persistently_late_start_recovers_once_on_the_same_sample_timeline() {
+        let mut start = StartTiming::default();
+        let mut playout = Playout::default();
+        let mut buf = vec![];
+        let mut first = None;
+        for i in 0..100 {
+            let now = 2_000_000 + i * 10_000;
+            // Measured transfer: already 503 ms late, then the ALSA queue.
+            start.push(&mut playout, now - 503_000, vec![[42, 42]; 480]);
+            let play_at = now + 80_000;
+            let onset = playout.render(480, play_at, &mut buf);
+            start.observe(play_at, onset.is_some(), quiet);
+            if onset.is_some() {
+                first = Some(i);
+            }
+        }
+        assert!(matches!(first, Some(60..=85)), "{first:?}");
+        assert_eq!(playout.stats.underruns, 0);
+        assert!(playout.stats.audio_frames > 0);
+        assert!((750_000..800_000).contains(&start.shift_us));
+    }
+
+    #[test]
+    fn a_stale_burst_or_implausible_clock_does_not_trigger_a_shift() {
+        for step in [0, 10_000] {
+            let mut start = StartTiming::default();
+            let mut p = Playout::default();
+            for i in 0..100 {
+                let timestamp = if step == 0 { 2_500_000 } else { i * step };
+                start.push(&mut p, timestamp, vec![[1, 1]; 480]);
+                start.observe(3_000_000 + i * 10_000, false, quiet);
+            }
+            assert_eq!(start.shift_us, 0);
+        }
+    }
+
+    #[test]
+    fn late_preroll_or_a_stall_after_onset_keeps_the_sender_clock() {
+        let mut start = StartTiming::default();
+        let mut playout = Playout::default();
+        let mut buf = vec![];
+        for i in 0..150 {
+            let now = 2_000_000 + i * 10_000;
+            let at = if (20..40).contains(&i) {
+                now
+            } else {
+                now - 503_000
+            };
+            start.push(&mut playout, at, vec![[1, 1]; 480]);
+            let onset = playout.render(480, now, &mut buf);
+            start.observe(now, onset.is_some(), quiet);
+        }
+        assert!(playout.stats.audio_frames > 0);
+        assert_eq!(start.shift_us, 0);
+    }
+
+    #[test]
     fn volume_maps_the_sender_slider_onto_0_to_100() {
         assert_eq!(speaker_volume(0.0), 100);
         assert_eq!(speaker_volume(-15.0), 50);
@@ -532,6 +723,44 @@ mod tests {
         STOP.load(Ordering::SeqCst)
     }
     fn quiet(_: &str) {}
+
+    #[test]
+    fn short_startup_pause_keeps_the_first_wake_deadline() {
+        let start = Instant::now();
+        let mut woke = None;
+        let ready = wake_deadline(&mut woke, start, || Some(start));
+        assert!(ready > start);
+        // The Mac paused during startup, then resumed 1.618 s after
+        // the first frames with only 180 ms of lead.
+        let resume = start + Duration::from_millis(1618);
+        let deadline = wake_deadline(&mut woke, resume, || Some(resume));
+        assert!(deadline <= resume, "second wake delayed the output");
+        assert_eq!(deadline, ready);
+    }
+
+    #[test]
+    fn a_rapid_resume_waits_only_for_the_remaining_wake_time() {
+        let start = Instant::now();
+        let mut woke = None;
+        let ready = wake_deadline(&mut woke, start, || Some(start));
+        let resume = start + Duration::from_millis(80);
+        assert_eq!(
+            wake_deadline(&mut woke, resume, || panic!("duplicate wake")),
+            ready
+        );
+        assert!(ready > resume);
+    }
+
+    #[test]
+    fn failed_and_stale_wakes_do_not_skip_the_next_settle_time() {
+        let start = Instant::now();
+        let mut woke = None;
+        wake_deadline(&mut woke, start, || None);
+        let retry = start + Duration::from_secs(1);
+        assert!(wake_deadline(&mut woke, retry, || Some(retry)) > retry);
+        let later = start + Duration::from_secs(10);
+        assert!(wake_deadline(&mut woke, later, || Some(later)) > later);
+    }
 
     /// The fake focus with callbacks: none arrive; `serve` paces the loop
     /// like a blocking ALSA write would.

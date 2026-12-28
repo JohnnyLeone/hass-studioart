@@ -17,6 +17,9 @@ use crate::binder::{
 };
 use crate::player::{Error, Event, Focus, Reported};
 
+/// Shared by the supervised streaming clients and the early wake check.
+pub const OUTPUT_DIR: &str = "/tmp/ls9-output";
+
 /// Linux `_IOC(dir, type, nr, size)`.
 pub const fn ioc(dir: u32, ty: u8, nr: u8, size: u32) -> u32 {
     (dir << 30) | (size << 16) | ((ty as u32) << 8) | nr as u32
@@ -343,6 +346,7 @@ pub struct BinderFocus<D: Driver> {
     service: u32,
     listener: u32,
     events: VecDeque<Event>,
+    lease: Option<crate::handoff::Lease>,
     log: Option<fn(&str)>,
 }
 
@@ -356,6 +360,7 @@ impl<D: Driver> BinderFocus<D> {
             service: 0,
             listener,
             events: VecDeque::new(),
+            lease: None,
             log,
         };
         let reply = focus.call(SERVICE_MANAGER, CHECK_SERVICE, lookup_request(SERVICE_NAME))?;
@@ -384,6 +389,15 @@ impl<D: Driver> BinderFocus<D> {
         Ok(focus)
     }
 
+    /// Serialize streaming clients before either can report Playing.
+    pub fn with_handoff(mut self, dir: &std::path::Path) -> Result<Self, Error> {
+        self.lease = Some(
+            crate::handoff::Lease::acquire(dir, std::time::Duration::from_millis(500))
+                .map_err(|e| Error(format!("waiting for the previous source: {e}")))?,
+        );
+        Ok(self)
+    }
+
     pub fn driver(&self) -> &D {
         &self.driver
     }
@@ -393,6 +407,15 @@ impl<D: Driver> BinderFocus<D> {
         if self.driver.wait(timeout_ms)? {
             let bytes = self.driver.write_read(&[], true)?;
             self.process(&bytes)?;
+        }
+        if let Some(lease) = &mut self.lease
+            && lease
+                .requested()
+                .map_err(|e| Error(format!("checking output request: {e}")))?
+            && !self.events.contains(&Event::FocusLost)
+        {
+            self.say("handoff: another local source requested the output");
+            self.events.push_back(Event::Handoff);
         }
         Ok(())
     }
@@ -574,11 +597,13 @@ impl<D: Driver> Focus for BinderFocus<D> {
     fn release(&mut self) {
         let _ = self.focus_call(FocusCall::DisconnectMySource);
         self.say(crate::supervisor::RELEASED_LINE);
+        self.lease = None;
     }
 
     fn notify_stopped(&mut self) {
         let _ = self.focus_call(FocusCall::NotifyPlaybackStopped);
         self.say(crate::supervisor::RELEASED_LINE);
+        self.lease = None;
     }
 }
 

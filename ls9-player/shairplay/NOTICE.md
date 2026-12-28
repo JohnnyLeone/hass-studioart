@@ -34,12 +34,16 @@ Added:
   `audio_anchor` (RTP to PTP master time) and `audio_flush_range`.
 - Realtime streams: the control port stays open, the sender's sync packets
   become anchors, missing packets are requested again and reordered.
+  The optional `audio_prepare` callback signals decoded audio arriving
+  before the first timing anchor.
 - Buffered streams decode ALAC as well as AAC, choosing the codec from the
   packet's SSRC or the SETUP `audioFormat`.
 - Builder options `model`, `txt_record` and `without_txt_record`.
 - Optional `MfiSigner` integration for the speaker's authentication
   coprocessor, including discovery, `/info` and `POST /auth-setup`.
 - Optional callbacks for MFi response timing and the AirPlay input format.
+- Stream-specific AirPlay 2 TEARDOWN handling and a callback reporting
+  whether the sender ended a stream or the whole session.
 
 Removed, to keep one platform (Linux) and AirPlay 2 audio:
 

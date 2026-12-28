@@ -48,10 +48,8 @@ choice open.
 
 ## Modular player
 
-`ls9-player` today is one crate: shared parts (Binder focus, ALSA,
-speaker control, mDNS, supervisor) and the Sendspin module. More sources
-should not mean more processes fighting over the output, and each source
-should be optional at build time.
+`ls9-player` shares Binder focus, ALSA, speaker control, mDNS and the
+supervisor between the optional Sendspin and AirPlay 2 modules.
 
 **Core services** (no source knowledge):
 
@@ -70,10 +68,10 @@ should be optional at build time.
 
 **Sources** implement one interface: start and stop, submit audio (with
 or without presentation time), report state, receive volume and controls,
-offer metadata. One process runs every enabled source. The arbiter
-applies the speaker's rule: the newest source takes the output, the
-previous one is paused (with the
-[pause hold](../ls9-player/README.md#pause-hold-2026-12-27)) or stopped.
+offer metadata. On the A100 each receiver runs under its own supervisor.
+The [local handoff](#switching-between-airplay-and-sendspin) lets a new
+stream take the output even during the other receiver's
+[pause hold](../ls9-player/README.md#pause-hold-2026-12-27).
 
 **Build features**: `sendspin` (default), `airplay2` (opt-in, pulls in
 shairplay and tokio), later `spotify` (librespot) and `local` (WAV clips).
@@ -380,12 +378,197 @@ also inserted no further silence between seconds 10 and 30. Both sessions
 released the output on disconnect. The previous receiver and volume were
 restored after the trial.
 
+### Mac browser playback (2026-12-28)
+
+The Mac used the A100 as its system audio output. Speech sounded ahead
+of the picture and pausing sometimes returned audio to the Mac. The
+following observations are from the build in PR #65.
+
+| Measurement | Result |
+|---|---|
+| Core Audio stream latency | 88,200 frames at 44.1 kHz (2,000 ms) |
+| Realtime ALAC sync packets | 17 of 17 requested 77,175 frames (1,750 ms) of lead, one master |
+| RTP progression vs. master time between consecutive sync packets | −0.019 to +0.015 ms |
+| Decoded audio queue | About 1.65 s during steady playback |
+| ALSA queue in one sample | 4,096 frames at 48 kHz (85.3 ms) |
+| Shared playout over 150 s | 50 drops, 48 repeats, no added silence, late chunks, snaps or underruns |
+
+These are different points on the same timeline. The player accounts
+for queued ALSA frames when scheduling each block. Neither the queue
+length nor the difference between the two reported latencies measures
+lip sync. The stock receiver reports zero additional output latency in
+`/info`, which also does not measure sound at the listener. Compare both
+outputs in the same browser with the same timed visual and audio cue
+before choosing a correction. Advancing speech would worsen an early voice.
+
+Two receiver-side problems surfaced during the test.
+
+- **Output selection.** On two disconnects the receiver sent the first
+  TCP FIN on port 7100. Core Audio switched to built-in output 1.29 s and
+  0.41 s later. TCP flags alone cannot identify the RTSP request. The
+  receiver used to close the connection on every TEARDOWN. It now logs
+  the scope, stops just the named streams for an AirPlay 2 stream list
+  and keeps the control connection available for another SETUP. A full
+  session teardown still closes it.
+- **Startup.** Frames arrived, a pause followed 72 ms later and the
+  sender resumed 1.618 s after the initial frames with 180 ms of lead.
+  The player took 482 ms to claim the output, 302 ms past the target.
+  A successful wake now counts for up to three seconds during startup.
+  A pause cancels the claim and clears audio. Resuming waits only for
+  any remaining part of the original 400 ms. Claiming the output or
+  ending the stream clears the wake. A failed wake can be retried.
+
+**Mac trial.** No manual audio offset was applied. The receiver started
+releasing the output 2 ms after a stream-only TEARDOWN for type 96.
+After 25.534 seconds the Mac set up realtime ALAC again on the same
+connection, with no second authentication. The listener confirmed that
+the Mac stayed on the speaker and speech sounded better. The Mac still
+requested 1,750 ms of lead. The previous build was restored after the trial.
+
+The six output claims below are in log order. Lead is measured from the
+first timed frames after any startup pause. Margin is the time left before
+those frames were due when the receiver obtained the output.
+
+| Stream | Lead (ms) | Time to claim (ms) | Margin (ms) |
+|---|---:|---:|---:|
+| 1 | 109 | 69 | 40 |
+| 2 | 1,037 | 17 | 1,020 |
+| 3 | 1,050 | 95 | 955 |
+| 4 | 949 | 8 | 941 |
+| 5 | 803 | 45 | 758 |
+| 6 | 50 | 542 | −492 |
+
+No buffer underruns, late chunks or clock jumps were logged. These
+counters cannot detect a missed beginning when the first output claim
+is late. On stream 6 the input format appeared 1,647 ms before the first
+timed frames. There was no intervening startup pause, so the first wake
+was sent only when those frames became schedulable.
+
+**Follow-up, tested offline.** If the first realtime frame contains
+decoded samples and lacks a timing anchor, it can now trigger the wake.
+Only timed frames can request the output. A failed or expired wake is
+retried. Buffered streams keep their existing behaviour. Check the
+`woke speaker while waiting for timing` event on hardware and measure
+the margin again with a known audio onset.
+
+The 2 ms above excludes any delay between pressing pause and the Mac
+sending the request. Neither the absolute audio/video offset nor a
+comparison with stock playback was measured. For that comparison, play a video containing
+simultaneous clicks and visual markers in the same browser on both
+outputs. Check several markers before and after a ten-second pause, then
+repeat after a seek. Record a constant offset separately from drift.
+
+## Switching between AirPlay and Sendspin
+
+In a Music Assistant transfer on the A100, AirPlay received Pause and
+kept its output open until the sender disconnected. Both receivers use
+Libre source 31. Libre granted Sendspin focus without sending the old
+receiver a stop callback. Sendspin took 30.91 s from reporting Playing
+to opening the PCM. By then the stream had ended with 765 late chunks
+and zero audio frames written.
+
+The two processes now coordinate **before** `PlayMySource`. The incoming
+receiver locks `request` in `/tmp/ls9-output` and waits for `owner`. The
+current receiver checks for a request between audio blocks or during
+pause. It reports Stopped, closes the PCM and disconnects its source
+before dropping `owner`. That ordering keeps a late AirPlay teardown from
+disconnecting the new stream. A real Libre stop still follows the
+existing `NotifyPlaybackStopped` path. A local switch does not arm
+Sendspin's automatic resume after a stock renderer exits.
+
+The files contain no state. The kernel releases the locks on exit.
+Local coordination and opening a busy PCM each have a separate 500 ms
+retry budget. Normal writes still block to pace playback.
+
+**Checks on 2026-12-28.** Two processes on the development Mac with
+simulated Binder and PCM took 16 ms to switch during playback, 113 ms
+from pause and 6 ms after the owner exited in one run. Both handoff
+tests passed on the A100 using its kernel locks and simulated Binder
+and PCM. After deployment, Sendspin reconnected to Music Assistant
+and the experimental AirPlay receiver answered `/info` on port 7100.
+These checks do not measure audible switching time.
+
+### Music Assistant transfer trial
+
+The listener switched from Sendspin to experimental AirPlay and back.
+AirPlay stayed silent. Sendspin resumed with 33.3 seconds of source PCM
+and no late chunks. Aligning the two logs by process start ticks gives
+these approximate times relative to the first timed AirPlay audio.
+
+| Time | Observation |
+|---:|---|
+| 0 ms | Buffered stereo ALAC at 44.1 kHz. First frame already 503 ms late |
+| +219 ms | The controller sent Resume to the paused Sendspin receiver |
+| +226 ms | Sendspin forwarded Play to Music Assistant |
+| +585 ms | Sendspin released its claim following a local request |
+| +650 ms | AirPlay opened the output |
+| +10,657 ms | 975 late chunks, 484,352 silence frames and zero source frames |
+
+The output switched successfully. The logs could not establish why the
+sender timestamps remained behind the playback clock.
+
+### Late startup recovery
+
+With timed frames available, AirPlay now reserves the local output before
+waking the speaker. This gives Sendspin time to disconnect its controls
+before Wake can trigger Resume. An early wake for untimed realtime audio
+is allowed only while the local output is free. Pausing or ending during
+the wake interval cancels the reservation.
+
+At startup and every five seconds, `airplay2: timing` reports the age and
+offset of the PTP clock sample, time to the anchor, RTP distance from the
+anchor in source samples, sample rate, frame lead and pending frames.
+Lead is measured before any local shift. The first audio log gives the
+ALSA queue depth and offset within the rendered block.
+
+If no source frame has played, new chunks remain late for at least 500 ms
+of playback time and their timestamps advance by at least 250 ms, the
+receiver can move subsequent audio to a local timeline. It adds 200 ms
+of headroom to the measured lateness, once, for lateness up to two
+seconds. The shift preserves frame spacing but can put the speaker
+behind video or other receivers. Already discarded frames stay discarded.
+A pause, flush, takeover or stream end clears the correction.
+
+All 209 player tests passed under ARMv7 emulation. The A100 ran the
+19 AirPlay runtime, session and handoff tests with simulated audio.
+Both supervised processes then started from the verified RAM build.
+
+**First live retest.** The previous receiver released without forwarding
+Resume. AirPlay applied a 962 ms shift and rendered 9,040 frames (188 ms)
+before running dry. Over 20.08 s the RTP timestamps advanced by only
+481,888 samples at 44.1 kHz (10.93 s). The PTP offset moved by 3.5 ms.
+This is a sustained throughput problem. Adding a fixed delay cannot
+compensate for it.
+
+**Check CPU headroom before interpreting timing.** Both LS9 cores were
+saturated even at idle. Disconnected maintenance commands had left
+spinning shell processes behind. The idle counter in `/proc/stat` was
+flat for several minutes. After stopping only verified childless helpers
+from the abandoned sessions it advanced by 595 of 607 CPU ticks in a
+three-second interval. Keep maintenance connections short and verify
+that the helper exits. Replacing the maintenance shell with its command
+using `exec` left no spinning helper in the follow-up check.
+
+**Successful retest on the same build.** The listener confirmed playback
+through Sendspin → AirPlay → Sendspin. Neither receiver forwarded a
+spurious Resume. The local reservation took 66 ms. AirPlay rendered
+about 69 s of stereo audio with no recovery shift. From the first output
+block through teardown, the late chunk and underrun counts did not
+increase. The previous five underruns were still in the process totals.
+The return to Sendspin produced another 30 s of audio with zero late
+chunks or underruns. This trial supports CPU starvation as the reason
+for sustained silence. It did not exercise the fallback under normal load.
+
+**Startup remains worth measuring.** The first timed frame was 483 ms
+ahead and the output opened 548 ms later. The recorded 37 skipped samples
+were only the offset in the first chunk used. Whole chunks that expired
+before the first write are missing from that figure. Measure the full
+startup gap separately from steady playback before shortening the wake
+interval. The PTP offset also changed by about 100 ms over the first
+ten seconds after a long idle period.
+
 ## Open questions
 
-- On the first updated connection a pause left only 15 ms of lead on
-  resume. The output was claimed 444 ms after the first resumed frames
-  arrived. Check for missed audio at startup with a known onset. The
-  steady playback counters above cannot show whether it was clipped.
 - Does shairplay pace `audio_process` at playback time or as fast as it
   decodes, and which latency does it announce to senders?
 - Does Music Assistant's AirPlay 2 sender pair with it without FairPlay,

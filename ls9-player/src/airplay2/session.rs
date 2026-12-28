@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use shairplay::{
     Anchor, AudioFormat, AudioFrame, AudioHandler, AudioSession, FlushRange, PtpClock,
@@ -14,6 +15,8 @@ use crate::playout::RATE;
 /// Messages from the receiver to the audio loop.
 #[derive(Debug, PartialEq)]
 pub enum ToAudio {
+    /// Wake the speaker without claiming audio focus or starting playback.
+    Prepare,
     /// Stereo frames whose first frame plays at `at_us` (local Unix µs).
     Frames { at_us: i64, frames: Vec<[i32; 2]> },
     /// The sender paused, or its timing restarts (after a flush).
@@ -64,6 +67,8 @@ impl AudioHandler for Handler {
             pending: VecDeque::new(),
             pending_frames: 0,
             timeline: None,
+            log: self.log,
+            last_timing: None,
         })
     }
 
@@ -89,6 +94,15 @@ impl AudioHandler for Handler {
         (self.log)("airplay2: sender disconnected");
     }
 
+    fn on_teardown(&self, stream_type: Option<u64>) {
+        match stream_type {
+            Some(kind) => (self.log)(&format!(
+                "airplay2: teardown stream {kind}, keeping connection"
+            )),
+            None => (self.log)("airplay2: teardown session"),
+        }
+    }
+
     fn on_mfi_response(&self, elapsed: std::time::Duration) {
         (self.log)(&format!(
             "airplay2: MFi response ready in {} ms",
@@ -112,6 +126,8 @@ pub struct Session {
     pending_frames: usize,
     /// First timestamp (Unix µs) and frames queued since that anchor.
     timeline: Option<(i64, u64)>,
+    log: fn(&str),
+    last_timing: Option<Instant>,
 }
 
 impl Session {
@@ -160,6 +176,26 @@ impl Session {
             let (_, mut frames) = self.pending.pop_front().expect("front exists");
             self.pending_frames -= frames.len();
             let at_us = self.place(target, &mut frames);
+            if self
+                .last_timing
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                self.last_timing = Some(Instant::now());
+                let now = crate::time::unix_us();
+                let anchor = self.anchor.expect("timed frame");
+                let info = self.clock.as_ref().expect("timed frame").get_info();
+                let age = now - (info.local_time / 1000) as i64;
+                let anchor_us = (anchor.master_ns.wrapping_sub(info.offset) / 1000) as i64;
+                let delta = rtp.wrapping_sub(anchor.rtp) as i32;
+                (self.log)(&format!(
+                    "airplay2: timing ptp_age_us={age} ptp_offset_us={} anchor_lead_us={} rtp_delta={delta} rate={} frame_lead_us={} pending_frames={}",
+                    info.offset as i64 / 1000,
+                    anchor_us - now,
+                    anchor.rtp_rate,
+                    at_us - now,
+                    self.pending_frames
+                ));
+            }
             let _ = self.tx.send(ToAudio::Frames { at_us, frames });
         }
     }
@@ -168,6 +204,7 @@ impl Session {
         self.pending.clear();
         self.pending_frames = 0;
         self.timeline = None;
+        self.last_timing = None;
     }
 }
 
@@ -185,6 +222,10 @@ pub fn to_frames(samples: &[f32], channels: usize) -> Vec<[i32; 2]> {
 }
 
 impl AudioSession for Session {
+    fn audio_prepare(&mut self) {
+        let _ = self.tx.send(ToAudio::Prepare);
+    }
+
     // With timed delivery every frame arrives through `audio_frame`.
     fn audio_process(&mut self, _samples: &[f32]) {}
 
@@ -239,6 +280,8 @@ mod tests {
             pending: VecDeque::new(),
             pending_frames: 0,
             timeline: None,
+            log: |_| {},
+            last_timing: None,
         };
         (s, rx)
     }
@@ -255,6 +298,30 @@ mod tests {
         assert_eq!(to_frames(&[1.0, -1.0], 2), vec![[i32::MAX, i32::MIN]]);
         assert_eq!(to_frames(&[0.5], 1), vec![[1_073_741_824, 1_073_741_824]]);
         assert_eq!(to_frames(&[2.0, 0.0], 2)[0][0], i32::MAX);
+    }
+
+    #[test]
+    fn preparing_before_the_anchor_never_sends_untimed_audio() {
+        let (mut s, rx) = session(Some(clock(0)));
+        s.audio_prepare();
+        s.audio_frame(&AudioFrame {
+            samples: &[0.2; 704],
+            rtp: 0,
+            sequence: Some(1),
+        });
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [ToAudio::Prepare]);
+        s.audio_anchor(Some(Anchor {
+            rtp: 0,
+            master_ns: 2_000_000_000,
+            rtp_rate: 44_100,
+        }));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ToAudio::Frames {
+                at_us: 2_000_000,
+                ..
+            })
+        ));
     }
 
     #[test]
