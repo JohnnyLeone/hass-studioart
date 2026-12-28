@@ -728,7 +728,10 @@ AirPlay waits for the old receiver to release its controls before waking
 the speaker. A persistently late start with no playable audio can trigger
 a one-time local delay. Look for `late startup` and `first audio` in the
 AirPlay log. A recovered stream can lag behind other speakers or video.
-See [handoff and test procedure](../docs/LS9_SOURCES.md#switching-between-airplay-and-sendspin).
+Each run reports the first block's margin and the total decoded frames
+skipped before playback. Divide `startup_skipped_frames` by 48 to get
+milliseconds. See [measuring AirPlay startup](../docs/LS9_SOURCES.md#measuring-airplay-startup)
+and the [handoff test procedure](../docs/LS9_SOURCES.md#switching-between-airplay-and-sendspin).
 
 ## Rules the state machine keeps
 

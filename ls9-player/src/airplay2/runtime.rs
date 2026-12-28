@@ -314,6 +314,8 @@ fn reserve<F>(
 /// shift subsequent frames together once, preserving their spacing.
 #[derive(Default)]
 struct StartTiming {
+    first_target_us: Option<i64>,
+    first_block_margin_us: Option<i64>,
     newest_end: Option<i64>,
     late_since: Option<(i64, i64)>,
     played: bool,
@@ -322,6 +324,7 @@ struct StartTiming {
 
 impl StartTiming {
     fn push(&mut self, playout: &mut Playout, at: i64, frames: Vec<[i32; 2]>) {
+        self.first_target_us.get_or_insert(at);
         if !self.played && self.shift_us == 0 {
             let end = at + frames.len() as i64 * 1_000_000 / RATE as i64;
             self.newest_end = Some(self.newest_end.map_or(end, |last| last.max(end)));
@@ -329,7 +332,29 @@ impl StartTiming {
         playout.push_frames(at + self.shift_us, frames);
     }
 
+    /// End one uninterrupted run, even if the AirPlay route stays open.
+    fn finish(&mut self, playout: &mut Playout, reason: &str, log: fn(&str)) {
+        if self.first_target_us.is_some() {
+            log(&format!(
+                "airplay2: {reason}, startup_skipped_frames={} {:?}",
+                playout.startup_skipped_frames, playout.stats
+            ));
+        }
+        playout.reset();
+        playout.stats = Default::default();
+        *self = Self::default();
+    }
+
     fn observe(&mut self, play_at: i64, onset: bool, log: fn(&str)) {
+        // Measure the first DAC deadline, even when that block is all
+        // silence. Waiting for the first source sample hides positive lead.
+        if self.first_block_margin_us.is_none()
+            && let Some(target) = self.first_target_us
+        {
+            let margin = target - play_at;
+            self.first_block_margin_us = Some(margin);
+            log(&format!("airplay2: first_block_margin_us={margin}"));
+        }
         if onset {
             self.played = true;
         }
@@ -394,7 +419,6 @@ fn audio_loop<F, O, C, M>(
     // Another renderer took the output: ignore this stream's frames until
     // the sender pauses, flushes or ends.
     let mut yielded = false;
-    let mut underruns = 0;
     let mut last_stats = Instant::now();
     while !should_stop() {
         let playing = player.as_ref().is_some_and(|p| p.state() == State::Playing);
@@ -462,8 +486,7 @@ fn audio_loop<F, O, C, M>(
                                     log(&format!("airplay2: focus unavailable before wake: {e}"));
                                     yielded = true;
                                     streaming = false;
-                                    playout.reset();
-                                    timing = StartTiming::default();
+                                    timing.finish(&mut playout, "reservation failed", log);
                                 }
                             }
                         }
@@ -475,13 +498,9 @@ fn audio_loop<F, O, C, M>(
                     }
                 }
                 ToAudio::Paused => {
-                    playout.reset();
-                    timing = StartTiming::default();
+                    timing.finish(&mut playout, "sender paused", log);
                     yielded = false;
                     pending = None;
-                    if streaming {
-                        log("airplay2: sender paused");
-                    }
                     streaming = false;
                     if let Some(p) = player.as_mut().filter(|p| p.state() == State::Playing) {
                         p.handle(Event::Control(Control::Pause));
@@ -489,18 +508,10 @@ fn audio_loop<F, O, C, M>(
                     }
                 }
                 ToAudio::Flushed => {
-                    playout.reset();
-                    timing = StartTiming::default();
+                    timing.finish(&mut playout, "flushed", log);
                 }
                 ToAudio::Ended => {
-                    if streaming {
-                        log(&format!(
-                            "airplay2: stream ends, cumulative {:?}",
-                            playout.stats
-                        ));
-                    }
-                    playout.reset();
-                    timing = StartTiming::default();
+                    timing.finish(&mut playout, "stream ends", log);
                     woke = None;
                     yielded = false;
                     pending = None;
@@ -530,13 +541,13 @@ fn audio_loop<F, O, C, M>(
                 log("airplay2: cannot claim the output; ignoring this stream");
                 yielded = true;
                 streaming = false;
-                playout.reset();
-                timing = StartTiming::default();
+                timing.finish(&mut playout, "claim failed", log);
             }
         }
         let Some(p) = player.as_mut() else {
             continue;
         };
+        let underruns = playout.stats.underruns;
         let served = match p.state() {
             State::Playing => {
                 let delay = i64::from(p.output_delay_frames().unwrap_or(0));
@@ -545,8 +556,8 @@ fn audio_loop<F, O, C, M>(
                 timing.observe(play_at, first.is_some(), log);
                 if let Some((offset, _, skipped)) = first {
                     log(&format!(
-                        "airplay2: first audio, DAC queue {delay} frames, block offset {offset}, skipped {skipped} in chunk, shift {} ms",
-                        timing.shift_us / 1000
+                        "airplay2: first audio, DAC queue {delay} frames, block offset {offset}, skipped {skipped} in chunk, startup_skipped_frames={} shift_us={}",
+                        playout.startup_skipped_frames, timing.shift_us
                     ));
                 }
                 p.write(&buf);
@@ -570,8 +581,7 @@ fn audio_loop<F, O, C, M>(
                     log("airplay2: another renderer took the output");
                     yielded = streaming;
                     streaming = false;
-                    playout.reset();
-                    timing = StartTiming::default();
+                    timing.finish(&mut playout, "handoff", log);
                     if p.state() == State::Playing {
                         send(Command::Pause);
                     }
@@ -608,8 +618,10 @@ fn audio_loop<F, O, C, M>(
             p.handle(Event::Disconnected);
         }
         if playout.stats.underruns > underruns {
-            underruns = playout.stats.underruns;
-            log(&format!("airplay2: underrun ({underruns} since start)"));
+            log(&format!(
+                "airplay2: underrun ({} this run)",
+                playout.stats.underruns
+            ));
         }
         if p.state() == State::Idle {
             log(&format!("airplay2: playback ended ({:?})", p.last_end()));
@@ -636,6 +648,40 @@ mod tests {
     use super::*;
     use crate::fake::{self, FakeFocus, FakeOutput};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn first_margin_includes_queued_silence_and_excludes_later_recovery() {
+        for margin in [1_000_000, -65_000] {
+            let mut timing = StartTiming::default();
+            let mut playout = Playout::default();
+            timing.push(&mut playout, 2_000_000 + margin, vec![[1, 1]; 480]);
+            timing.observe(2_000_000, false, quiet);
+            timing.observe(3_000_000, true, quiet);
+            assert_eq!(timing.first_block_margin_us, Some(margin));
+        }
+    }
+
+    #[test]
+    fn a_new_airplay_run_does_not_inherit_the_previous_counters_or_shift() {
+        let mut timing = StartTiming::default();
+        let mut playout = Playout::default();
+        let mut buf = vec![];
+        timing.push(&mut playout, 0, vec![[1, 1]; 480]);
+        playout.render(960, 0, &mut buf);
+        assert_eq!(playout.stats.underruns, 1);
+        timing.shift_us = 600_000;
+        timing.finish(&mut playout, "pause", |line| {
+            assert!(line.contains("underruns: 1"));
+        });
+        assert_eq!(playout.stats, Default::default());
+        timing.push(&mut playout, 1_000_000, vec![[1, 1]; 480]);
+        assert_eq!(
+            playout.render(480, 1_000_000, &mut buf),
+            Some((0, 1_000_000, 0))
+        );
+        assert_eq!(playout.stats.audio_frames, 480);
+        assert_eq!(playout.stats.underruns, 0);
+    }
 
     #[test]
     fn wake_follows_local_release_and_a_failed_handoff_never_wakes() {

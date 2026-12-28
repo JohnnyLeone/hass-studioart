@@ -97,8 +97,10 @@ The original player resumed the queue at volume 22 with its 2,000 ms lead.
    [Wake ordering and late startup recovery](LS9_SOURCES.md#late-startup-recovery)
    are implemented. After clearing CPU load from stale maintenance
    shells, a listener confirmed both directions on the same build.
-   AirPlay rendered about 69 s without a timing shift. Measure expired
-   startup audio and distinguish each stream's counters in the logs.
+   AirPlay rendered about 69 s without a timing shift. The
+   [startup diagnostics](LS9_SOURCES.md#measuring-airplay-startup) now
+   count expired audio and separate playback runs. Compare starts
+   after a long idle period with rapid transfers on hardware.
 
 A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
 the kernel included, is encrypted and carries a signing header; only the
