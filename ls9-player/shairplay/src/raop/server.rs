@@ -70,6 +70,7 @@ pub struct RaopServerBuilder {
     output_sample_rate: Option<u32>,
     output_max_channels: Option<u8>,
     model: Option<String>,
+    mfi: Option<Arc<dyn crate::raop::MfiSigner>>,
     txt_overrides: Vec<(String, Option<String>)>,
     audio_buffer_size: u32,
     ap1_codecs: Option<Vec<Ap1Codec>>,
@@ -98,6 +99,7 @@ impl RaopServerBuilder {
             output_sample_rate: None,
             output_max_channels: None,
             model: None,
+            mfi: None,
             txt_overrides: Vec::new(),
             audio_buffer_size: 0x10_0000,
             ap1_codecs: None,
@@ -176,6 +178,15 @@ impl RaopServerBuilder {
     /// such as `"Speaker1,1"` shows a speaker.
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Answer `POST /auth-setup` with an Apple authentication coprocessor
+    /// and advertise MFi authentication (feature bit 26, with the metadata
+    /// bits 15 and 17 that certified speakers set). Senders then show the
+    /// receiver as a certified speaker.
+    pub fn mfi_signer(mut self, signer: Arc<dyn crate::raop::MfiSigner>) -> Self {
+        self.mfi = Some(signer);
         self
     }
 
@@ -321,6 +332,7 @@ impl RaopServerBuilder {
                 .model
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| crate::raop::config::GLOBAL_MODEL.to_string()),
+            mfi: self.mfi,
             audio_buffer_size: self.audio_buffer_size,
             pin: self.pin,
             pairing_id,
@@ -417,6 +429,9 @@ impl RaopServer {
                     self.shared.pin.is_some(),
                     self.shared.pairing_store.has_any_pairing(),
                 )
+                .with_extra_features(crate::net::features::mfi_features(
+                    self.shared.mfi.is_some(),
+                ))
                 .with_model(&self.shared.model)
                 .with_txt_overrides(&self.txt_overrides);
             }
@@ -430,6 +445,101 @@ impl RaopServer {
         )
         .with_model(&self.shared.model)
         .with_txt_overrides(&self.txt_overrides)
+    }
+}
+
+#[cfg(test)]
+mod mfi_tests {
+    use super::*;
+    use crate::net::server::HttpdCallbacks;
+    use crate::proto::http::{HttpRequest, HttpResponse};
+
+    struct Sink;
+    impl AudioHandler for Sink {
+        fn audio_init(&self, _: AudioFormat) -> Box<dyn AudioSession> {
+            panic!("authentication must not start audio")
+        }
+    }
+
+    struct TestSigner(bool);
+    impl MfiSigner for TestSigner {
+        fn certificate(&self) -> Result<Vec<u8>, String> {
+            Ok(vec![1, 2, 3])
+        }
+        fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String> {
+            assert_eq!(data.len(), 64);
+            if self.0 {
+                Ok(vec![4, 5])
+            } else {
+                Err("busy".into())
+            }
+        }
+    }
+
+    fn receiver(signer: Option<TestSigner>) -> RaopServer {
+        let mut builder = RaopServer::builder();
+        if let Some(chip) = signer {
+            builder = builder.mfi_signer(Arc::new(chip));
+        }
+        builder.build(Arc::new(Sink)).unwrap()
+    }
+
+    fn request(server: &RaopServer, target: &str, body: &[u8]) -> HttpResponse {
+        let addr = "127.0.0.1:7100".parse().unwrap();
+        let mut conn = server.shared.clone().conn_init(addr, addr).unwrap();
+        let header = format!(
+            "{target} RTSP/1.0\r\nCSeq: 42\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut req = HttpRequest::new();
+        req.add_data(&[header.as_bytes(), body].concat()).unwrap();
+        let response = conn.conn_request(&req);
+        assert!(
+            response
+                .get_data()
+                .windows(10)
+                .any(|s| s == b"CSeq: 42\r\n")
+        );
+        response
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_setup_returns_success_only_for_a_signed_response() {
+        let path = "POST /auth-setup";
+        let mut body = [1; 33];
+        body[1..].copy_from_slice(
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([7; 32])).as_bytes(),
+        );
+        assert_eq!(request(&receiver(None), path, &body).status_code(), 404);
+        let failed = receiver(Some(TestSigner(false)));
+        assert_eq!(request(&failed, path, &body).status_code(), 503);
+        let working = receiver(Some(TestSigner(true)));
+        assert_eq!(request(&working, path, &body[..32]).status_code(), 400);
+        let response = request(&working, path, &body);
+        assert_eq!(response.status_code(), 200);
+        let wire = response.get_data();
+        let header_end = wire.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(wire.len() - header_end, 40 + 3 + 2);
+    }
+
+    #[test]
+    fn both_discovery_records_agree_with_info_on_mfi_support() {
+        for enabled in [false, true] {
+            let server = receiver(enabled.then_some(TestSigner(true)));
+            let response = request(&server, "GET /info", &[]);
+            let wire = response.get_data();
+            let start = wire.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+            let info = plist::Value::from_reader(std::io::Cursor::new(&wire[start..])).unwrap();
+            let bits = info.as_dictionary().unwrap()["features"]
+                .as_unsigned_integer()
+                .unwrap();
+            assert_eq!(bits & (1 << 26) != 0, enabled);
+            let expected = format!("0x{:X},0x{:X}", bits & 0xFFFF_FFFF, bits >> 32);
+            let records = server.service_info();
+            for (txt, key) in [(records.airplay_txt, "features"), (records.raop_txt, "ft")] {
+                assert!(txt.contains(&(key.into(), expected.clone())));
+            }
+        }
     }
 }
 

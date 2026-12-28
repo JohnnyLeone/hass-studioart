@@ -37,6 +37,9 @@ Added:
 - Buffered streams decode ALAC as well as AAC, choosing the codec from the
   packet's SSRC or the SETUP `audioFormat`.
 - Builder options `model`, `txt_record` and `without_txt_record`.
+- Optional `MfiSigner` integration for the speaker's authentication
+  coprocessor, including discovery, `/info` and `POST /auth-setup`.
+- Optional callbacks for MFi response timing and the AirPlay input format.
 
 Removed, to keep one platform (Linux) and AirPlay 2 audio:
 

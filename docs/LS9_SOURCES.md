@@ -264,9 +264,9 @@ feature bit (26) does. With it set, iOS shows the hi-fi icon, then sends
 `/auth-setup` for the MFi challenge and gives up when it is not answered.
 The stock `airplay_v2` opens `/dev/i2c-0` and carries the MFi strings
 (`MFiSAP-ECDH`, `MFiAuthToken`): the A100's network module has Apple's
-authentication coprocessor. Answering `/auth-setup` with that chip is the
-only way to the hi-fi icon, and possible only on the speaker; until then the
-player uses the plain speaker icon.
+authentication coprocessor. This experiment established that advertising
+MFi changes the icon and that iOS expects a working authentication endpoint.
+It did not demonstrate a successful exchange.
 
 Upstream contributions to shairplay are made under its contribution
 licence (CLA). The work starts in a local working copy; whether it goes
@@ -287,8 +287,8 @@ Results with an iPhone and Music Assistant:
 - **Sound.** The first build distorted: the resampler's chunks vary in
   length (276–418 frames for 352 source frames), so timing each by its RTP
   timestamp overlapped or left holes at every packet (about 25 % silence).
-  Chunks now follow each other, steered at most 20 µs per chunk toward the
-  RTP time and restarted after a jump. Both senders play clean.
+  Limiting timestamp adjustments to 20 µs per chunk reduced the distortion
+  but still left single-frame gaps. See the [timing tests](#playback-timing).
 - **Stream end.** shairplay's TEARDOWN stopped buffered streams only; a
   realtime stream now ends on TEARDOWN or when its connection closes, and
   the output is released.
@@ -306,8 +306,86 @@ Results with an iPhone and Music Assistant:
 - **Size.** The binary with Sendspin and AirPlay 2 is 1.9 MB (Sendspin
   alone about 0.6 MB).
 
+### MFi on the A100 (2026-12-28)
+
+The [AirPlay receiver](../ls9-player/README.md#mfi-authentication) uses
+the speaker's own authentication coprocessor. The player owns the I²C
+bus handle and shairplay owns RTSP. At startup the player checks the
+protocol major version (2 or 3) and reads the certificate once. A failed
+probe leaves the MFi feature clear. The receiver reports its capabilities
+in both mDNS services, `GET /info` and event-channel updates.
+
+The player serializes signing requests and retries temporary bus errors
+every 5 ms for up to two seconds per transfer. A short transfer fails
+immediately because the device may have advanced its internal pointer.
+The driver bounds certificate reads to 4,096 bytes and signatures to 512
+bytes. These are local limits. Signing yields the Tokio worker so clock
+and other network tasks can continue.
+
+| Result of `POST /auth-setup` | RTSP status |
+|---|---|
+| No signer configured | 404 |
+| Invalid sender request | 400 |
+| Signer fails or supplies an empty response | 503 |
+| Response prepared | 200 with a binary body |
+
+The tests exercise the RTSP dispatcher with a simulated signer, including
+the build without the optional FairPlay feature. On the A100 the player
+found protocol 2.0 and a 908-byte certificate. It prepared the response in
+275 ms. The iPhone showed the hi-fi icon, streamed for about 73 seconds
+and disconnected cleanly. The output was 48 kHz stereo. This first build
+did not log the input codec.
+
+### Playback timing
+
+The listener reported possible noise on tracks marked as lossy. During
+60 seconds of steady playback the buffer stayed above 1.6 s at each
+sample, with no late chunks or underruns. Nevertheless the player inserted
+3,589 silent frames and dropped 11,570 frames. These are counter changes
+after the initial silence while waiting for the scheduled start.
+
+Synthetic PCM reproduced both timing errors. A start-time sweep also
+exposed a rounding error near the halfway point between two samples.
+
+| Test | Before | After |
+|---|---|---|
+| 480 blocks at Unix timestamps, 1,024 frames each | 1,839 drops, 6 silent frames | 0 drops, 0 silent frames |
+| 352-frame packets at 44.1 kHz, variable resampler batches, 460 output blocks | 630 silent frames | 0 silent frames |
+| Increasing sample values, 125 different start offsets | 7 offsets with discontinuities after the first two fixes | 0 after aligning to the first sample |
+
+At current Unix timestamps the floating-point cursor advanced by 20.75 µs
+per frame instead of 20.833… µs. Shared playout now accumulates the small
+offset separately and aligns each block to the centre of its first audio
+sample. AirPlay schedules packet boundaries from the total
+output frame count. It tolerates 4 ms of resampler variation, corrects
+larger errors by one frame inside a packet and restarts timing on jumps
+over 20 ms. A pause or flush also resets the timeline.
+
+The listener heard clean audio on both tracks with the updated build.
+The iPhone connected twice, with a 275 ms MFi response each time. Both
+connections used realtime stereo ALAC at 44.1 kHz, converted to 48 kHz.
+The track labels do not establish which codec the phone sends. The
+original session's input format remains unknown.
+
+| Playout counter, seconds 10–70 after output claim | First build | Updated build |
+|---|---:|---:|
+| Inserted silent frames | 3,589 | 0 |
+| Dropped frames | 11,570 | 4 |
+| Repeated frames | 0 | 5 |
+| Late chunks / underruns | 0 / 0 | 0 / 0 |
+
+These are changes in the shared playout counters. They exclude the
+AirPlay session's in-packet drift corrections. On reconnect the player
+also inserted no further silence between seconds 10 and 30. Both sessions
+released the output on disconnect. The previous receiver and volume were
+restored after the trial.
+
 ## Open questions
 
+- On the first updated connection a pause left only 15 ms of lead on
+  resume. The output was claimed 444 ms after the first resumed frames
+  arrived. Check for missed audio at startup with a known onset. The
+  steady playback counters above cannot show whether it was clipped.
 - Does shairplay pace `audio_process` at playback time or as fast as it
   decodes, and which latency does it announce to senders?
 - Does Music Assistant's AirPlay 2 sender pair with it without FairPlay,

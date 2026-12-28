@@ -44,6 +44,9 @@ pub struct Options {
     pub model: String,
     pub manufacturer: String,
     pub hold_after_pause: Duration,
+    /// Opens the I2C bus of Apple's authentication coprocessor, for MFi
+    /// authentication (the hi-fi icon). `None` or a failure: without MFi.
+    pub mfi_bus: Option<super::mfi::OpenBus>,
 }
 
 impl Default for Options {
@@ -58,6 +61,7 @@ impl Default for Options {
             model: "RevoxA100".into(),
             manufacturer: "Revox".into(),
             hold_after_pause: HOLD_AFTER_PAUSE,
+            mfi_bus: None,
         }
     }
 }
@@ -146,7 +150,22 @@ where
         dacp: remote.clone(),
         log,
     });
-    let mut server = RaopServer::builder()
+    let signer = options
+        .mfi_bus
+        .and_then(|open| match open().and_then(super::mfi::Signer::open) {
+            Ok((signer, major)) => {
+                log(&format!(
+                    "airplay2: MFi coprocessor {major}.0, certificate {} bytes",
+                    signer.certificate_len()
+                ));
+                Some(Arc::new(signer))
+            }
+            Err(e) => {
+                log(&format!("airplay2: no MFi coprocessor ({e}); plain icon"));
+                None
+            }
+        });
+    let mut builder = RaopServer::builder()
         .name(name.clone())
         .hwaddr(mac.to_vec())
         .port(options.port)
@@ -161,7 +180,11 @@ where
         .without_txt_record("ov")
         .without_txt_record("vv")
         .without_txt_record("igl")
-        .without_txt_record("btaddr")
+        .without_txt_record("btaddr");
+    if let Some(signer) = signer {
+        builder = builder.mfi_signer(signer);
+    }
+    let mut server = builder
         .build(handler)
         .map_err(|e| format!("airplay2: {e}"))?;
     let _ = clock.set(server.ptp_clock());

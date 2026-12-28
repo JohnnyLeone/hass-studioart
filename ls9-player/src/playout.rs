@@ -76,7 +76,9 @@ pub struct Stats {
 #[derive(Default)]
 pub struct Playout {
     queue: VecDeque<Chunk>,
-    cursor: Option<f64>,
+    /// Previous block's target timestamp and the next frame's offset in µs.
+    /// Keep sub-frame increments separate from large Unix timestamps.
+    cursor: Option<(i64, f64)>,
     /// Moving average of cursor minus target, µs.
     smoothed: Option<f64>,
     /// Audio has played since the last reset or full clear.
@@ -124,7 +126,10 @@ impl Playout {
     /// `timestamp` on the playout's timeline.
     pub fn push_frames(&mut self, timestamp: i64, frames: Vec<[i32; 2]>) {
         let chunk = Chunk { timestamp, frames };
-        if self.cursor.is_some_and(|c| chunk.end() <= c) {
+        if self
+            .cursor
+            .is_some_and(|(base, offset)| chunk.end() <= base as f64 + offset)
+        {
             self.stats.late_chunks += 1;
             return;
         }
@@ -195,17 +200,20 @@ impl Playout {
         self.refill_at = None;
         let mut first = None;
         let target = play_at as f64;
-        let mut cursor = match self.cursor {
-            Some(c) if (c - target).abs() <= SNAP_US => c,
+        let relative = self
+            .cursor
+            .map(|(base, ahead)| ahead - play_at.saturating_sub(base) as f64);
+        let mut offset = match relative {
+            Some(delta) if delta.abs() <= SNAP_US => delta,
             _ => {
                 if self.cursor.is_some() {
                     self.stats.snaps += 1;
                 }
                 self.smoothed = None;
-                target
+                0.0
             }
         };
-        let error = cursor - target;
+        let error = offset;
         let mut smoothed = match self.smoothed {
             Some(s) => s + SMOOTHING * (error - s),
             None => error,
@@ -231,15 +239,17 @@ impl Playout {
         self.smoothed = Some(smoothed);
         let spacing = frames / count.max(1);
         let mut written = 0;
+        let mut align = true;
         // A chunk covers the cursor when the nearest frame index is inside
         // it: timestamps are whole µs, frame boundaries fall on fractions.
         let half = US_PER_FRAME / 2.0;
         while written < frames {
             let at_correction = spacing > 0 && written % spacing == 0;
             if drops > 0 && at_correction {
-                cursor += US_PER_FRAME;
+                offset += US_PER_FRAME;
                 drops -= 1;
             }
+            let cursor = target + offset;
             while self.queue.front().is_some_and(|c| c.end() - half <= cursor) {
                 self.queue.pop_front();
             }
@@ -247,6 +257,14 @@ impl Playout {
                 Some(c) if c.timestamp as f64 - half <= cursor => {
                     let index = ((cursor - c.timestamp as f64) / US_PER_FRAME + 0.5).floor();
                     let index = (index.max(0.0) as usize).min(c.frames.len() - 1);
+                    if align {
+                        // Start on the chosen sample's centre. Otherwise
+                        // rounding near a half-frame can alternate between
+                        // neighbouring samples even on a perfect clock.
+                        offset = c.timestamp.saturating_sub(play_at) as f64
+                            + index as f64 * US_PER_FRAME;
+                        align = false;
+                    }
                     self.stats.audio_frames += 1;
                     if !self.started {
                         self.started = true;
@@ -267,6 +285,7 @@ impl Playout {
                         self.stats.underruns += 1;
                     }
                     self.stats.silent_frames += 1;
+                    align = true;
                     [0, 0]
                 }
             };
@@ -277,10 +296,10 @@ impl Playout {
                 repeats -= 1;
                 self.stats.repeated_frames += 1;
             } else {
-                cursor += US_PER_FRAME;
+                offset += US_PER_FRAME;
             }
         }
-        self.cursor = Some(cursor);
+        self.cursor = Some((play_at, offset));
         first
     }
 }
@@ -319,6 +338,44 @@ mod tests {
 
     fn us(frames: f64) -> i64 {
         (frames * US_PER_FRAME).round() as i64
+    }
+
+    #[test]
+    fn fractional_start_offsets_keep_samples_in_order_across_chunks() {
+        let epoch = 1_798_400_000_000_000;
+        // Six frames span exactly 125 µs. Sweep all whole-µs starting
+        // phases, including positions almost halfway between samples.
+        for phase in 0..125 {
+            let mut p = Playout::default();
+            for i in 0..8 {
+                let first = i * 383;
+                p.push(epoch + us(f64::from(first)), S16, &ramp(first + 1, 383));
+            }
+            let mut out = Vec::new();
+            p.render(2048, epoch + phase, &mut out);
+            let samples = lefts(&out);
+            assert!(
+                samples.windows(2).all(|w| w[1] == w[0] + 1),
+                "phase {phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn unix_timestamps_do_not_accumulate_fractional_frame_error() {
+        let epoch = 1_798_400_000_000_000;
+        let mut p = Playout::default();
+        let mut out = Vec::new();
+        for i in 0..480 {
+            let at = epoch + us(f64::from(i * 1024));
+            let first = i * 1024;
+            p.push_frames(at, (first..first + 1024).map(|k| [k + 1; 2]).collect());
+            p.render(1024, at, &mut out);
+        }
+        assert_eq!(p.stats.dropped_frames, 0, "{:?}", p.stats);
+        assert_eq!(p.stats.repeated_frames, 0);
+        assert_eq!(p.stats.silent_frames, 0);
+        assert_eq!(p.stats.underruns, 0);
     }
 
     #[test]

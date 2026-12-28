@@ -28,13 +28,10 @@ pub enum ToAudio {
 
 /// Frames held while no anchor is known yet: about 10 s at 48 kHz.
 const MAX_PENDING_FRAMES: usize = 480_000;
-/// Chunks follow each other without gaps: the resampler's chunks vary in
-/// length (e.g. 276-418 frames for 352 source frames), so their RTP times
-/// alone would overlap or leave holes at every packet. The chained
-/// timeline is steered toward the RTP time by at most this much per chunk
-/// (about 2.5 ms/s at 125 chunks/s, far more than clock drift needs)...
-const STEER_US: f64 = 20.0;
-/// ...and starts over from the RTP time after a jump (lost packets, seek).
+/// The resampler consumes groups of 128 input frames. Allow a partial
+/// group plus filter delay at 44.1 kHz before correcting clock drift.
+const TOLERANCE_US: f64 = 4_000.0;
+/// Start over from the RTP time after a jump (lost packets, seek).
 const RESYNC_US: f64 = 20_000.0;
 
 /// Creates a [`Session`] per stream and forwards the sender's volume.
@@ -48,6 +45,12 @@ pub struct Handler {
 }
 
 impl AudioHandler for Handler {
+    fn on_input_format(&self, transport: &str, codec: &str, rate: u32, channels: u8) {
+        (self.log)(&format!(
+            "airplay2: input {transport} {codec} {rate} Hz, {channels} channel(s)"
+        ));
+    }
+
     fn audio_init(&self, format: AudioFormat) -> Box<dyn AudioSession> {
         (self.log)(&format!(
             "airplay2: stream {} Hz, {} channel(s)",
@@ -60,7 +63,7 @@ impl AudioHandler for Handler {
             anchor: None,
             pending: VecDeque::new(),
             pending_frames: 0,
-            next_at: None,
+            timeline: None,
         })
     }
 
@@ -86,6 +89,13 @@ impl AudioHandler for Handler {
         (self.log)("airplay2: sender disconnected");
     }
 
+    fn on_mfi_response(&self, elapsed: std::time::Duration) {
+        (self.log)(&format!(
+            "airplay2: MFi response ready in {} ms",
+            elapsed.as_millis()
+        ));
+    }
+
     fn on_error(&self, error: &shairplay::ShairplayError) {
         (self.log)(&format!("airplay2: {error}"));
     }
@@ -100,8 +110,8 @@ pub struct Session {
     /// Frames received before the first anchor, with their RTP timestamps.
     pending: VecDeque<(u32, Vec<[i32; 2]>)>,
     pending_frames: usize,
-    /// Where the next chunk starts on the chained timeline (Unix µs).
-    next_at: Option<f64>,
+    /// First timestamp (Unix µs) and frames queued since that anchor.
+    timeline: Option<(i64, u64)>,
 }
 
 impl Session {
@@ -115,16 +125,30 @@ impl Session {
         Some(local_ns as f64 / 1000.0)
     }
 
-    /// Start time for a chunk of `len` frames whose RTP time is `target`.
-    fn place(&mut self, target: f64, len: usize) -> i64 {
-        let at = match self.next_at {
-            Some(next) if (target - next).abs() <= RESYNC_US => {
-                next + (target - next).clamp(-STEER_US, STEER_US)
+    /// Derive every boundary from the frame count. Moving a chunk by
+    /// even 20 µs can insert a zero or skip a sample at 48 kHz.
+    fn place(&mut self, target: f64, frames: &mut Vec<[i32; 2]>) -> i64 {
+        let (origin, count) = self.timeline.get_or_insert((target.round() as i64, 0));
+        let mut at = *origin + (*count as f64 * 1_000_000.0 / RATE).round() as i64;
+        let error = target - at as f64;
+        if error.abs() > RESYNC_US {
+            at = target.round() as i64;
+            *origin = at;
+            *count = 0;
+        } else if frames.len() >= 2 && error.abs() > TOLERANCE_US {
+            // Correct one frame inside the audio, keeping the next join
+            // contiguous. Leave normal variation in packet size alone.
+            let last = frames.len() - 1;
+            let mid = std::array::from_fn(|i| frames[last - 1][i].midpoint(frames[last][i]));
+            if error > 0.0 {
+                frames.insert(last, mid);
+            } else {
+                frames[last - 1] = mid;
+                frames.pop();
             }
-            _ => target,
-        };
-        self.next_at = Some(at + len as f64 * 1_000_000.0 / RATE);
-        at.round() as i64
+        }
+        *count += frames.len() as u64;
+        at
     }
 
     /// Send held frames, oldest first, while they can be timed.
@@ -133,9 +157,9 @@ impl Session {
             let Some(target) = self.play_time(rtp) else {
                 break;
             };
-            let (_, frames) = self.pending.pop_front().expect("front exists");
+            let (_, mut frames) = self.pending.pop_front().expect("front exists");
             self.pending_frames -= frames.len();
-            let at_us = self.place(target, frames.len());
+            let at_us = self.place(target, &mut frames);
             let _ = self.tx.send(ToAudio::Frames { at_us, frames });
         }
     }
@@ -143,7 +167,7 @@ impl Session {
     fn restart(&mut self) {
         self.pending.clear();
         self.pending_frames = 0;
-        self.next_at = None;
+        self.timeline = None;
     }
 }
 
@@ -214,7 +238,7 @@ mod tests {
             anchor: None,
             pending: VecDeque::new(),
             pending_frames: 0,
-            next_at: None,
+            timeline: None,
         };
         (s, rx)
     }
@@ -257,7 +281,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // The next chunk follows the first (352 frames at 48 kHz = 7,333 µs),
-        // steered 20 µs toward its RTP time (7,982 µs later).
+        // even though its RTP time is 7,982 µs later.
         s.audio_frame(&AudioFrame {
             samples: &samples,
             rtp: 44_100 + 352,
@@ -266,10 +290,64 @@ mod tests {
         assert!(matches!(
             rx.try_recv().unwrap(),
             ToAudio::Frames {
-                at_us: 2_007_353,
+                at_us: 2_007_333,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn clock_correction_changes_one_frame_without_moving_the_join() {
+        for (error, expected) in [(5000., 481), (-5000., 479), (2500., 480)] {
+            let (mut s, _) = session(None);
+            let mut chunk = vec![[1, -1]; 480];
+            assert_eq!(s.place(0., &mut chunk), 0);
+            assert_eq!(s.place(10_000. + error, &mut chunk), 10_000);
+            assert_eq!(chunk.len(), expected);
+            assert!(chunk.iter().all(|&f| f == [1, -1]));
+            let next = 10_000 + (expected as f64 * 1e6 / RATE).round() as i64;
+            assert_eq!(s.place(20_000., &mut chunk), next);
+        }
+    }
+
+    #[test]
+    fn resampler_packet_boundaries_do_not_insert_silence() {
+        let (mut s, rx) = session(Some(clock(0)));
+        s.audio_anchor(Some(Anchor {
+            rtp: 0,
+            master_ns: 10_000_000_000,
+            rtp_rate: 44_100,
+        }));
+        // 352-frame source packets feed a resampler in units of 128.
+        // Count complete units to model its variable output packet sizes.
+        let mut previous = 0;
+        for i in 0..1250 {
+            let complete = (i + 1) * 352 / 128 * 128;
+            let produced = (f64::from(complete) * RATE / 44_100.0).round() as usize;
+            s.audio_frame(&AudioFrame {
+                samples: &vec![0.25; (produced - previous) * 2],
+                rtp: i * 352,
+                sequence: None,
+            });
+            previous = produced;
+        }
+        let mut p = crate::playout::Playout::default();
+        for message in rx.try_iter() {
+            let ToAudio::Frames { at_us, frames } = message else {
+                panic!()
+            };
+            p.push_frames(at_us, frames);
+        }
+        let mut block = Vec::new();
+        for i in 0..460 {
+            p.render(
+                1024,
+                10_000_000 + (f64::from(i * 1024) * 1e6 / RATE).round() as i64,
+                &mut block,
+            );
+        }
+        assert_eq!(p.stats.silent_frames, 0, "{:?}", p.stats);
+        assert_eq!(p.stats.underruns, 0);
     }
 
     #[test]
@@ -295,11 +373,10 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        // Each chunk starts where the previous one ended, steered by at
-        // most 20 µs toward its RTP time.
+        // Each chunk starts where the previous one ended, rounded to µs.
         for (i, len) in [418, 286, 383, 400].iter().enumerate() {
             let chained = times[i] as f64 + f64::from(*len) * 1e6 / RATE;
-            assert!((times[i + 1] as f64 - chained).abs() <= 21.0, "{times:?}");
+            assert!((times[i + 1] as f64 - chained).abs() <= 1.0, "{times:?}");
         }
         // A jump (lost packets) starts over from the RTP time.
         s.audio_frame(&AudioFrame {

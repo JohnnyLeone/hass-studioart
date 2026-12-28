@@ -607,6 +607,11 @@ async fn receive_loop_with_rate(
             let src_sr = codec.sample_rate();
             let src_ch = codec.channels();
             info!(?codec, "Audio format detected");
+            let name = match codec {
+                Codec::Aac { .. } => "AAC",
+                Codec::Alac { .. } => "ALAC",
+            };
+            handler.on_input_format("buffered", name, src_sr, src_ch);
 
             decoder = Decoder::new(codec);
             if decoder.is_none() {

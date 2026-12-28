@@ -8,6 +8,7 @@ pub mod buffered_audio;
 pub(crate) mod event_channel;
 pub(crate) mod handlers_ap1;
 pub(crate) mod handlers_ap2;
+pub(crate) mod mfi_sap;
 pub(crate) mod ntp;
 pub(crate) mod realtime_audio;
 pub(crate) mod rtp;

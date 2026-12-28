@@ -164,7 +164,7 @@ async fn absolute_body_deadline_does_not_slide_and_starts_after_headers() {
         assert!(!task.is_finished());
     }
     advance(Duration::from_secs(1)).await;
-    assert!(read_closed(&mut client).await.is_empty());
+    assert_eq!(read_closed(&mut client).await, []);
     task.await.unwrap();
     assert_eq!(observed.policies.load(Ordering::SeqCst), 1);
     assert_eq!(observed.dispatches.load(Ordering::SeqCst), 0);
@@ -247,7 +247,7 @@ async fn deadline_releases_real_tcp_client_slot() {
     .await
     .unwrap()
     .unwrap();
-    assert!(response.is_empty());
+    assert_eq!(response, []);
     assert_eq!(semaphore.available_permits(), 1);
     let mut next = tokio::net::TcpStream::connect(address).await.unwrap();
     next.write_all(b"OPTIONS * RTSP/1.0\r\n\r\n").await.unwrap();
@@ -354,7 +354,7 @@ async fn encrypted_partial_frame_cannot_extend_body_deadline() {
     client.write_all(&body[..body.len() - 1]).await.unwrap();
     tokio::task::yield_now().await;
     advance(Duration::from_secs(1)).await;
-    assert!(read_closed(&mut client).await.is_empty());
+    assert_eq!(read_closed(&mut client).await, []);
     task.await.unwrap();
     assert_eq!(observed.dispatches.load(Ordering::SeqCst), 0);
 }

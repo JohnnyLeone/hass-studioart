@@ -106,6 +106,10 @@ pub trait AudioHandler: Send + Sync + 'static {
     /// Called when a new audio stream starts. Return a session to receive PCM data.
     fn audio_init(&self, format: AudioFormat) -> Box<dyn AudioSession>;
 
+    /// AirPlay stream format before decoding and resampling. The sender
+    /// may have transcoded the original media.
+    fn on_input_format(&self, _transport: &str, _codec: &str, _rate: u32, _channels: u8) {}
+
     // --- Metadata events (called from RTSP thread, never blocks audio) ---
 
     /// Volume change in dB (0.0 = max, -144.0 = mute).
@@ -129,6 +133,9 @@ pub trait AudioHandler: Send + Sync + 'static {
     fn on_client_connected(&self, _addr: &str) {}
     /// Called when a client disconnects.
     fn on_client_disconnected(&self, _addr: &str) {}
+    /// The receiver prepared a hardware-backed MFi response. The sender
+    /// still needs to accept it before a stream can start.
+    fn on_mfi_response(&self, _elapsed: std::time::Duration) {}
     /// Called when the library hits a runtime error on a connection — e.g. a
     /// pairing/pair-verify failure, a FairPlay or session-key decrypt failure, a
     /// rejected stream format, or an audio-decoder init failure. Fired at most
@@ -207,6 +214,19 @@ impl PairingStore for MemoryPairingStore {
             keys.remove(device_id);
         }
     }
+}
+
+/// An Apple authentication coprocessor (MFi), for `POST /auth-setup`.
+///
+/// With a signer the receiver advertises MFi authentication (feature bit
+/// 26), which senders show as a certified speaker. The signer keeps its
+/// chip's details: `sign` gets the data to sign and hashes it as the chip
+/// requires (SHA-1 for 2.0 chips, SHA-256 for 3.0).
+pub trait MfiSigner: Send + Sync {
+    /// The accessory certificate (PKCS #7 DER) stored in the chip.
+    fn certificate(&self) -> Result<Vec<u8>, String>;
+    /// The chip's signature over `data`.
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String>;
 }
 
 /// Per-connection audio session — hot path only.

@@ -411,6 +411,8 @@ impl Receiver {
             sample_rate: target_sr,
         };
         info!(?format, "Realtime audio session initialized");
+        self.handler
+            .on_input_format("realtime", "ALAC", src_sr, self.src_ch);
         let mut sess = self.handler.audio_init(format);
         if self.delivery.anchor.is_some() {
             sess.audio_anchor(self.delivery.anchor);
@@ -749,7 +751,7 @@ mod tests {
         let mut r = Reorder::new(REORDER_WINDOW);
         let t = Instant::now();
         for s in 10..13u16 {
-            assert!(r.insert(s, u32::from(s) * 352, vec![0.0], t).is_empty());
+            assert_eq!(r.insert(s, u32::from(s) * 352, vec![0.0], t), []);
         }
         assert_eq!(seqs(&r.release(t)), vec![10, 11, 12]);
     }
@@ -763,7 +765,7 @@ mod tests {
         assert_eq!(r.insert(5, 0, vec![], t), vec![(3, 2)]);
         assert_eq!(seqs(&r.release(t)), vec![1, 2]);
         r.insert(4, 0, vec![], t);
-        assert!(r.release(t).is_empty());
+        assert_eq!(r.release(t), []);
         r.insert(3, 0, vec![], t);
         assert_eq!(seqs(&r.release(t)), vec![3, 4, 5]);
         assert_eq!(r.recovered, 2);
@@ -783,7 +785,7 @@ mod tests {
         // The resend arriving after the skip is too late.
         r.insert(2, 0, vec![], later);
         assert_eq!(r.late, 1);
-        assert!(r.release(later).is_empty());
+        assert_eq!(r.release(later), []);
     }
 
     #[test]
@@ -791,7 +793,7 @@ mod tests {
         let mut r = Reorder::new(REORDER_WINDOW);
         let t = Instant::now();
         for s in [65_534u16, 65_535, 0, 1] {
-            assert!(r.insert(s, 0, vec![], t).is_empty());
+            assert_eq!(r.insert(s, 0, vec![], t), []);
         }
         assert_eq!(seqs(&r.release(t)), vec![65_534, 65_535, 0, 1]);
         // A gap across the wrap is requested with the wrapped numbers.
@@ -806,9 +808,9 @@ mod tests {
         let t = Instant::now();
         r.insert(1, 0, vec![], t);
         r.insert(4, 0, vec![], t);
-        assert!(r.retries(t).is_empty());
+        assert_eq!(r.retries(t), []);
         assert_eq!(r.retries(t + RESEND_RETRY), vec![(2, 2)]);
-        assert!(r.retries(t + RESEND_RETRY * 3).is_empty());
+        assert_eq!(r.retries(t + RESEND_RETRY * 3), []);
 
         r.insert(4 + MAX_GAP as u16 + 10, 0, vec![], t);
         assert_eq!(seqs(&r.release(t)), vec![4 + MAX_GAP as u16 + 10]);
