@@ -68,12 +68,12 @@ fn policy_runs_once_before_coalesced_body_allocation() {
     let mut request = HttpRequest::new();
     let result = request.add_data_with_body_limit(&wire, |headers| {
         assert!(headers.headers_complete());
-        assert!(headers.buffer.is_empty());
+        assert_eq!(headers.buffer, []);
         assert!(headers.data().is_none());
         Ok(33)
     });
     assert!(result.is_err());
-    assert!(request.buffer.is_empty());
+    assert_eq!(request.buffer, []);
     assert!(request.buffer.capacity() <= MAX_HEADER_BYTES);
 
     let mut request = HttpRequest::new();
@@ -113,7 +113,7 @@ fn preserves_pipelined_bytes_and_takes_them_once() {
     request.add_data_with_body_limit(&wire, |_| Ok(3)).unwrap();
     assert_eq!(request.data(), Some(b"abc".as_slice()));
     assert_eq!(request.take_leftover(), next);
-    assert!(request.take_leftover().is_empty());
+    assert_eq!(request.take_leftover(), []);
 }
 
 #[test]

@@ -115,13 +115,8 @@ pub(crate) fn features_from(flags: &[AirPlayFeature]) -> u64 {
     val
 }
 
-/// Features for an audio-only AirPlay 2 receiver.
-///
-/// Feature bits added when MFi authentication is available: bit 26 (MFi)
-/// plus the metadata bits 15 (artwork) and 17 (now playing), as certified
-/// speakers advertise them; iOS then shows a hi-fi speaker. Tested with
-/// iOS on 2026-12-27: with 15 and 17 the receiver stayed discoverable,
-/// unlike the warning on [`receiver_features`] says.
+/// The A100 profile adds MFi and metadata only with a hardware signer.
+/// The combination remained discoverable in the 2026-12-27 iPhone test.
 pub(crate) fn mfi_features(mfi: bool) -> u64 {
     if mfi {
         features_from(&[
@@ -197,9 +192,8 @@ pub(crate) fn receiver_features_for_pairing(requires_pin_pairing: bool) -> u64 {
             SupportsTransientPairing,              // bit 47
         ];
 
-        // Bits 26 (MFi authentication) and 51 (unified pair-setup and MFi)
-        // stay clear: this crate has no /auth-setup route, MFi certificate, or
-        // authentication-IC signing provider. See docs/protocol/auth-setup.md.
+        // The base profile has no signer. Bit 26 is added by mfi_features.
+        // Unified pair-setup (bit 51) remains unsupported.
 
         let mut features = features_from(&bits);
         if requires_pin_pairing {

@@ -163,7 +163,7 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
 | `tone [source] [seconds]` | LS9 only. Claim the output (source 31 by default), report playing, wait 1.5 s for the unmute, play 440 Hz at −30 dBFS (4 s by default) on `hw:0,0`, report stopped and release. Stops early on a takeover, the stop key, or SIGINT, SIGTERM or SIGHUP, and mirrors pause and resume. Exit 3: no Binder or service; 4: denied |
 | `play <file.wav> [source]` | LS9 only. Check the file, then play it like `tone`: claim, report playing, wait 1.5 s, stream, report stopped, release. Same stop, pause and takeover handling. Exit 2: unreadable or unsupported file; 3: no Binder or service; 4: denied |
 | `sendspin [--name N] [--port P] [--state DIR] [--source S] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start\|--trace-controls]` | LS9 only. Run a Sendspin player (see [Sendspin](#sendspin)). Defaults: the speaker's own name, port 8928, identity in `/lsync/ls9-player` (persistent; `/tmp/ls9-sendspin` where `/lsync` is missing), source 31, volume and mute through the speaker's control port. `--name` fixes the name, `--no-speaker` drops the control port. `--lead` (default 1250) and `--held-lead` (900) set the startup leads in ms, `--hold` how long an output stays held after a pause (default 240 s, 0 releases at once). Run it under `supervise` |
-| `airplay2 [--name N] [--port P] [--state DIR] [--source S] [--no-speaker] [--hold SECONDS]` | LS9 only, feature `airplay2`. Run an AirPlay 2 receiver (see [AirPlay 2](#airplay-2)). Defaults: the speaker's name plus " (ls9-player)", port 7100, device ID and pairing identity in `/lsync/ls9-player` (`/tmp/ls9-airplay2` where `/lsync` is missing), source 31, volume and wake through the speaker's control port, a pause holds the output for 240 s. Run it under `supervise` |
+| `airplay2 [--name N] [--port P] [--state DIR] [--source S] [--no-speaker] [--no-mfi] [--hold SECONDS]` | LS9 only, feature `airplay2`. Run an AirPlay 2 receiver (see [AirPlay 2](#airplay-2)). Defaults: the speaker's name plus " (ls9-player)", port 7100, device ID and pairing identity in `/lsync/ls9-player` (`/tmp/ls9-airplay2` where `/lsync` is missing), source 31, volume and wake through the speaker's control port, a pause holds the output for 240 s. Run it under `supervise` |
 | `clock` | Print Unix time in microseconds for every line of stdin during [startup measurements](#measuring-playback-startup). |
 | `test-clip <out.wav>` | Write a 9 s channel check: 440 Hz left only, 660 Hz right only, then an A major chord on both, each at −24 dBFS. Runs anywhere |
 | `supervise <command> …` | LS9 only. Run `ls9-player <command> …` as a child and pass its output through. Forward SIGINT, SIGTERM and SIGHUP to it as SIGTERM. If the child exits while holding the output and no other process has the PCM open, wait 250 ms, then claim the same source, report stopped and release. Exits with the child's code |
@@ -683,9 +683,35 @@ FairPlay, which iPhones require) with timed delivery
   speaker's pause, resume, next, previous and volume changes go there.
   A pause on the speaker stays until the speaker resumes. Tested with an
   iPhone and Music Assistant.
-- It advertises model `RevoxA100` and manufacturer `Revox`; iOS shows a
-  plain speaker icon. The stock receiver's hi-fi icon needs MFi
-  authentication through the speaker's coprocessor, which is not done yet.
+- It advertises model `RevoxA100` and manufacturer `Revox`. The receiver
+  checks the A100's MFi coprocessor on startup.
+
+### MFi authentication
+
+The experimental receiver reads the protocol version and certificate
+from the A100's coprocessor on `/dev/i2c-0`, address `0x10`. Only a
+successful read enables the MFi profile in discovery and `/info`. The
+chip signs each sender's exchange. Its private key stays on the chip.
+Use `supervise airplay2 --no-mfi` to skip I²C entirely and use the plain
+speaker profile. This is separate from `--no-speaker`, which disables
+the Revox control connection.
+
+For a live check, look for the protocol version and certificate length
+at startup, then `MFi response ready` when connecting an iPhone. The
+latter records local response preparation. Confirm that the sender
+continues to stream and the player claims the output. The icon alone
+cannot establish that authentication succeeded.
+
+The `airplay2: input` line reports the transport, codec, sample rate and
+channel count selected by the receiver before conversion. The `stream`
+line describes decoded output. A sender can transcode a track, so the
+AirPlay codec alone cannot identify the original recording's format.
+
+If the initial probe fails, the receiver starts with the plain profile.
+If the chip fails while signing, the receiver returns an error to that
+sender. It keeps the advertised profile until restart. The player
+serializes chip access within its own process. Avoid starting a second
+session on the stock receiver during the same authentication exchange.
 
 ## Rules the state machine keeps
 

@@ -43,6 +43,10 @@ pub type OpenBus = fn() -> io::Result<Box<dyn I2cBus>>;
 pub const ADDRESS: u16 = 0x10;
 const RETRY: Duration = Duration::from_millis(5);
 const DEADLINE: Duration = Duration::from_secs(2);
+// Local limits on a single I2C transfer. A bad register read must not
+// turn into an arbitrary length transaction on the shared bus.
+const MAX_CERTIFICATE: usize = 4096;
+const MAX_SIGNATURE: usize = 512;
 
 const PROTOCOL_MAJOR: u8 = 0x02;
 const CONTROL: u8 = 0x10;
@@ -64,7 +68,8 @@ impl<B: I2cBus> Chip<B> {
         Chip { bus }
     }
 
-    /// Retry `op` while the chip NACKs, until it transfers all `len` bytes.
+    /// Retry a NACK. A partial transfer may have moved the device's
+    /// internal pointer or partially submitted a command. Do not replay it.
     fn retry(
         &mut self,
         len: usize,
@@ -74,12 +79,16 @@ impl<B: I2cBus> Chip<B> {
         loop {
             match op(&mut self.bus) {
                 Ok(n) if n == len => return Ok(()),
-                result => {
-                    if Instant::now() >= deadline {
-                        return Err(match result {
-                            Err(e) => e,
-                            Ok(n) => io::Error::other(format!("short transfer: {n} of {len}")),
-                        });
+                Ok(n) => return Err(io::Error::other(format!("short transfer: {n} of {len}"))),
+                Err(e) => {
+                    // Linux adapters report NACK as EIO, ENXIO or EREMOTEIO.
+                    let retryable = matches!(e.raw_os_error(), Some(5 | 6 | 121))
+                        || matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        );
+                    if !retryable || Instant::now() >= deadline {
+                        return Err(e);
                     }
                     thread::sleep(RETRY);
                 }
@@ -101,27 +110,36 @@ impl<B: I2cBus> Chip<B> {
         Ok(buf)
     }
 
-    fn read_length(&mut self, register: u8) -> io::Result<usize> {
-        let b = self.read_register(register, 2)?;
-        Ok(usize::from(u16::from_be_bytes([b[0], b[1]])))
+    fn read_blob(&mut self, length: u8, data: u8, max: usize) -> io::Result<Vec<u8>> {
+        let b = self.read_register(length, 2)?;
+        let len = usize::from(u16::from_be_bytes([b[0], b[1]]));
+        if !(1..=max).contains(&len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid length {len} at register {length:#04x}"),
+            ));
+        }
+        self.read_register(data, len)
     }
 
     /// Authentication protocol major version: 2 or 3.
     pub fn protocol_major(&mut self) -> io::Result<u8> {
-        Ok(self.read_register(PROTOCOL_MAJOR, 1)?[0])
+        match self.read_register(PROTOCOL_MAJOR, 1)?[0] {
+            major @ (2 | 3) => Ok(major),
+            major => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported MFi protocol {major}"),
+            )),
+        }
     }
 
     pub fn certificate(&mut self) -> io::Result<Vec<u8>> {
-        let len = self.read_length(CERTIFICATE_LENGTH)?;
-        if len == 0 {
-            return Err(io::Error::other("the chip reports no certificate"));
-        }
-        self.read_register(CERTIFICATE, len)
+        self.read_blob(CERTIFICATE_LENGTH, CERTIFICATE, MAX_CERTIFICATE)
     }
 
     /// The chip's signature over `data`, hashed as its version needs.
     pub fn sign(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
-        if self.protocol_major()? >= 3 {
+        if self.protocol_major()? == 3 {
             let digest = Sha256::digest(data);
             self.write_register(CHALLENGE, &digest)?;
         } else {
@@ -131,11 +149,7 @@ impl<B: I2cBus> Chip<B> {
             self.write_register(CHALLENGE_LENGTH, &challenge)?;
         }
         self.write_register(CONTROL, &[START_SIGNATURE])?;
-        let len = self.read_length(SIGNATURE_LENGTH)?;
-        if len == 0 {
-            return Err(io::Error::other("the chip returned no signature"));
-        }
-        self.read_register(SIGNATURE, len)
+        self.read_blob(SIGNATURE_LENGTH, SIGNATURE, MAX_SIGNATURE)
     }
 }
 
@@ -271,6 +285,50 @@ mod tests {
         let writes = bus.0.lock().unwrap().writes.clone();
         let challenge = writes.iter().find(|w| w[0] == CHALLENGE).unwrap();
         assert_eq!(&challenge[1..], &Sha256::digest(b"data")[..]);
+    }
+
+    #[test]
+    fn unknown_protocol_never_submits_a_challenge() {
+        let bus = chip(0xff);
+        assert!(Signer::open(bus.clone()).is_err());
+        assert!(Chip::new(bus.clone()).sign(b"data").is_err());
+        assert_eq!(bus.0.lock().unwrap().writes, [[PROTOCOL_MAJOR]; 2]);
+    }
+
+    #[test]
+    fn invalid_lengths_are_rejected_before_selecting_data() {
+        for (length, data, max) in [
+            (CERTIFICATE_LENGTH, CERTIFICATE, MAX_CERTIFICATE),
+            (SIGNATURE_LENGTH, SIGNATURE, MAX_SIGNATURE),
+        ] {
+            for size in [0u16, (max + 1) as u16, u16::MAX] {
+                let bus = FakeBus::default();
+                bus.0
+                    .lock()
+                    .unwrap()
+                    .registers
+                    .insert(length, size.to_be_bytes().to_vec());
+                let err = Chip::new(bus.clone())
+                    .read_blob(length, data, max)
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(bus.0.lock().unwrap().writes, [[length]]);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_transfers_are_not_replayed() {
+        let mut calls = 0;
+        let mut chip = Chip::new(FakeBus::default());
+        assert!(
+            chip.retry(2, |_| {
+                calls += 1;
+                Ok(1)
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
     }
 
     #[test]

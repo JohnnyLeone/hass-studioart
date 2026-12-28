@@ -205,7 +205,7 @@ mod tests {
 
         // Feed partial data — should consume 0
         let (pt, consumed) = dec.decrypt(&ct[..5]).unwrap();
-        assert!(pt.is_empty());
+        assert_eq!(pt, []);
         assert_eq!(consumed, 0);
 
         // Feed full data

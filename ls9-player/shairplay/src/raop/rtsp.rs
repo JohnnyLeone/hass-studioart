@@ -54,12 +54,12 @@ const ROUTES: &[Route] = &[
         path: "/pair-pin-start",
         handler: handlers_ap2::handle_pair_pin_start,
     },
-    #[cfg(feature = "fairplay")]
     Route {
         method: "POST",
         path: "/auth-setup",
         handler: crate::raop::mfi_sap::handle_auth_setup,
     },
+    #[cfg(feature = "fairplay")]
     Route {
         method: "POST",
         path: "/fp-setup",
@@ -324,6 +324,9 @@ mod rtp_info_tests {
         let r = parse_rtp_info("seq=7");
         assert_eq!(r.until_sequence, Some(7));
         assert_eq!(r.until_rtp, None);
-        assert_eq!(parse_rtp_info("garbage"), Default::default());
+        assert_eq!(
+            parse_rtp_info("garbage"),
+            crate::raop::FlushRange::default()
+        );
     }
 }

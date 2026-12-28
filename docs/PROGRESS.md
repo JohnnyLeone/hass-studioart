@@ -1,7 +1,7 @@
 # Progress
 
 Short status of the project. Update it with each research PR.
-Last updated 2026-12-27.
+Last updated 2026-12-28.
 
 **Goal** — keep the Revox STUDIOART A100 usable with maintainable,
 open-source software. Start with a [temporary player on stock LS9 Linux](LS9_USERSPACE.md).
@@ -79,15 +79,13 @@ The original player resumed the queue at volume 22 with its 2,000 ms lead.
 3. In parallel, complete the per-unit backups and verify independent LS9
    recovery. Keep one speaker as the stock reference.
 4. Persistent startup and application rollback come after the backups.
-5. AirPlay 2 for the player: evaluate the `shairplay` crate on the desktop,
-   then as an opt-in second target, behind a modular source interface
-   ([plan](LS9_SOURCES.md)). Timed delivery (PTP clock, timed frames,
-   realtime resend, buffered ALAC) is in a vendored, trimmed shairplay, and
-   the opt-in `airplay2` source plays iPhone and Music Assistant streams
-   clean on the speaker, with the speaker's pause, resume and volume going
-   back to the sender (DACP) ([results](LS9_SOURCES.md#on-the-speaker-2026-12-28)).
-   Next: MFi authentication through the speaker's coprocessor for the
-   hi-fi icon.
+5. The opt-in `airplay2` source plays iPhone and Music Assistant streams
+   with timed delivery and bidirectional controls
+   ([results](LS9_SOURCES.md#on-the-speaker-2026-12-28)).
+   The iPhone accepted the A100's [MFi response](LS9_SOURCES.md#mfi-on-the-a100-2026-12-28)
+   and streamed stereo audio. Both tracks sounded clean after the
+   [timing fixes](LS9_SOURCES.md#playback-timing). Next, check the start
+   of playback when the sender resumes with very little lead.
 
 A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
 the kernel included, is encrypted and carries a signing header; only the

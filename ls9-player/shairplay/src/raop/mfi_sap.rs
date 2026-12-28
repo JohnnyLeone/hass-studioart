@@ -22,6 +22,12 @@ use crate::raop::handlers_ap1::RaopConnection;
 /// First byte of an auth-setup request: Curve25519 key exchange.
 const VERSION: u8 = 1;
 
+#[derive(Debug)]
+enum AuthError {
+    Request(String),
+    Signer(String),
+}
+
 fn derive(label: &[u8], shared: &[u8; 32]) -> [u8; 16] {
     let mut hasher = Sha1::new();
     hasher.update(label);
@@ -33,24 +39,22 @@ fn derive(label: &[u8], shared: &[u8; 32]) -> [u8; 16] {
 }
 
 /// Answer an auth-setup request with the receiver's `secret` key.
-pub(crate) fn respond(
-    signer: &dyn MfiSigner,
-    request: &[u8],
-    secret: [u8; 32],
-) -> Result<Vec<u8>, String> {
-    let (&version, peer) = request.split_first().ok_or("empty request")?;
+fn respond(signer: &dyn MfiSigner, request: &[u8], secret: [u8; 32]) -> Result<Vec<u8>, AuthError> {
+    let (&version, peer) = request
+        .split_first()
+        .ok_or_else(|| AuthError::Request("empty request".into()))?;
     if version != VERSION || peer.len() != 32 {
-        return Err(format!(
+        return Err(AuthError::Request(format!(
             "unsupported request: version {version}, {} key bytes",
             peer.len()
-        ));
+        )));
     }
     let peer: [u8; 32] = peer.try_into().expect("checked length");
     let secret = x25519_dalek::StaticSecret::from(secret);
     let ours = x25519_dalek::PublicKey::from(&secret);
     let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
     if shared.as_bytes().iter().all(|&b| b == 0) {
-        return Err("degenerate shared secret".into());
+        return Err(AuthError::Request("degenerate shared secret".into()));
     }
     let key = derive(b"AES-KEY", shared.as_bytes());
     let iv = derive(b"AES-IV", shared.as_bytes());
@@ -58,8 +62,24 @@ pub(crate) fn respond(
     let mut signed = Vec::with_capacity(64);
     signed.extend_from_slice(ours.as_bytes());
     signed.extend_from_slice(&peer);
-    let mut signature = signer.sign(&signed)?;
-    let certificate = signer.certificate()?;
+    let certificate = signer.certificate().map_err(AuthError::Signer)?;
+    if certificate.is_empty() {
+        return Err(AuthError::Signer("empty certificate".into()));
+    }
+    // The chip may sleep or NACK while busy. Give the LS9's other RTSP
+    // connections and PTP tasks a worker during synchronous bus transfers.
+    let sign = || signer.sign(&signed);
+    let mut signature = if tokio::runtime::Handle::try_current()
+        .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(sign)
+    } else {
+        sign()
+    }
+    .map_err(AuthError::Signer)?;
+    if signature.is_empty() {
+        return Err(AuthError::Signer("empty signature".into()));
+    }
     AesCtr::new(&key, &iv).encrypt(&mut signature);
 
     let mut out = Vec::with_capacity(40 + certificate.len() + signature.len());
@@ -77,20 +97,26 @@ pub(crate) fn handle_auth_setup(
     request: &HttpRequest,
     response: &mut HttpResponse,
 ) -> Option<Vec<u8>> {
-    let Some(signer) = conn.shared.mfi.clone() else {
-        tracing::warn!("auth-setup without an MFi coprocessor");
+    let cseq = request.header("CSeq").unwrap_or("0");
+    let Some(signer) = conn.shared.mfi.as_deref() else {
+        *response = super::rtsp::new_response(404, "Not Found", cseq);
         return None;
     };
+    let started = std::time::Instant::now();
     let mut secret = [0u8; 32];
     rand::Rng::fill_bytes(&mut rand::rng(), &mut secret);
-    match respond(signer.as_ref(), request.data().unwrap_or_default(), secret) {
+    match respond(signer, request.data().unwrap_or_default(), secret) {
         Ok(body) => {
-            tracing::info!(bytes = body.len(), "MFi auth-setup answered");
+            conn.shared.handler.on_mfi_response(started.elapsed());
             response.add_header("Content-Type", "application/octet-stream");
             Some(body)
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "MFi auth-setup failed");
+        Err(error) => {
+            let (code, reason, e) = match error {
+                AuthError::Request(e) => (400, "Bad Request", e),
+                AuthError::Signer(e) => (503, "Service Unavailable", e),
+            };
+            *response = super::rtsp::new_response(code, reason, cseq);
             conn.shared
                 .handler
                 .on_error(&crate::error::ShairplayError::Protocol(
