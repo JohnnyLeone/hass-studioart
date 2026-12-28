@@ -449,7 +449,7 @@ impl RaopServer {
 }
 
 #[cfg(test)]
-mod mfi_tests {
+mod rtsp_tests {
     use super::*;
     use crate::net::server::HttpdCallbacks;
     use crate::proto::http::{HttpRequest, HttpResponse};
@@ -457,7 +457,7 @@ mod mfi_tests {
     struct Sink;
     impl AudioHandler for Sink {
         fn audio_init(&self, _: AudioFormat) -> Box<dyn AudioSession> {
-            panic!("authentication must not start audio")
+            panic!("control requests must not start audio")
         }
     }
 
@@ -487,13 +487,7 @@ mod mfi_tests {
     fn request(server: &RaopServer, target: &str, body: &[u8]) -> HttpResponse {
         let addr = "127.0.0.1:7100".parse().unwrap();
         let mut conn = server.shared.clone().conn_init(addr, addr).unwrap();
-        let header = format!(
-            "{target} RTSP/1.0\r\nCSeq: 42\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        let mut req = HttpRequest::new();
-        req.add_data(&[header.as_bytes(), body].concat()).unwrap();
-        let response = conn.conn_request(&req);
+        let response = conn.conn_request(&message(target, body));
         assert!(
             response
                 .get_data()
@@ -501,6 +495,59 @@ mod mfi_tests {
                 .any(|s| s == b"CSeq: 42\r\n")
         );
         response
+    }
+
+    fn message(target: &str, body: &[u8]) -> HttpRequest {
+        let header = format!(
+            "{target} RTSP/1.0\r\nCSeq: 42\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut req = HttpRequest::new();
+        req.add_data(&[header.as_bytes(), body].concat()).unwrap();
+        req
+    }
+
+    #[test]
+    fn stream_teardown_keeps_the_airplay_route_until_session_teardown() {
+        use crate::raop::{
+            buffered_audio::PlayoutCommand, connection::new_raop_connection, rtsp::dispatch,
+        };
+        let addr = "127.0.0.1:7100".parse().unwrap();
+        let mut conn = new_raop_connection(receiver(None).shared.clone(), addr, addr);
+        conn.is_ap2 = true;
+        let (rt, mut realtime) = tokio::sync::mpsc::unbounded_channel();
+        let (buf, mut buffered) = tokio::sync::mpsc::unbounded_channel();
+        conn.realtime_cmd = Some(rt);
+        conn.playout_cmd = Some(buf);
+        let mut stream = plist::Dictionary::new();
+        stream.insert("type".into(), 96i64.into());
+        let mut dict = plist::Dictionary::new();
+        dict.insert("streams".into(), plist::Value::Array(vec![stream.into()]));
+        let mut body = Vec::new();
+        plist::to_writer_binary(&mut body, &dict).unwrap();
+        // Validate the entire list before stopping any stream.
+        dict.get_mut("streams")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(plist::Dictionary::new().into());
+        let mut malformed = Vec::new();
+        plist::to_writer_binary(&mut malformed, &dict).unwrap();
+        let bad = dispatch(&mut conn, &message("TEARDOWN /", &malformed));
+        assert_eq!(bad.status_code(), 400);
+        assert!(realtime.is_empty());
+        let response = dispatch(&mut conn, &message("TEARDOWN /", &body));
+        assert_eq!(response.status_code(), 200);
+        assert!(!response.get_disconnect());
+        assert!(!String::from_utf8_lossy(response.get_data()).contains("Connection: close"));
+        assert!(matches!(realtime.try_recv(), Ok(PlayoutCommand::Stop)));
+        assert!(buffered.is_empty());
+        assert_eq!(
+            dispatch(&mut conn, &message("GET /info", &[])).status_code(),
+            200
+        );
+        assert!(dispatch(&mut conn, &message("TEARDOWN /", &[])).get_disconnect());
+        assert!(matches!(buffered.try_recv(), Ok(PlayoutCommand::Stop)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1324,7 +1324,7 @@ fn audio_thread<F, O, C, M>(
             State::Paused => {
                 // Touch pause: keep the claim, stay silent, keep up with
                 // the timeline so resume is in sync.
-                let result = p.focus_mut().serve(100);
+                let result = p.focus_mut().serve(0);
                 let now = filter.lock().expect("filter").compute_server_time(now_us());
                 playout.discard_before(now);
                 if held_since.is_some_and(|t| t.elapsed() > hold_limit) {
@@ -1360,12 +1360,16 @@ fn audio_thread<F, O, C, M>(
                     }
                     let _ = tx.send(FromAudio::SpeakerControl(*c));
                 }
-                Event::FocusLost => {
+                Event::FocusLost | Event::Handoff => {
                     log("audio: another renderer took the output");
                     // A takeover must never undo a user's pause.
                     if streaming && p.state() == State::Playing {
                         let _ = tx.send(FromAudio::Interrupted);
-                        takeover.started(Instant::now());
+                        // A local switch is intentional. A later source
+                        // change must not restart the old queue.
+                        if event == Event::FocusLost {
+                            takeover.started(Instant::now());
+                        }
                     }
                     streaming = false;
                     playout.reset();

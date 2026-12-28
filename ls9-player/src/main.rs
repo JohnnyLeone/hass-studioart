@@ -166,6 +166,11 @@ mod ls9 {
         })
     }
 
+    #[cfg(any(feature = "sendspin", feature = "airplay2"))]
+    fn connect_stream() -> Result<BinderFocus<LinuxBinder>, ls9_player::player::Error> {
+        connect()?.with_handoff(std::path::Path::new(ls9_player::transport::OUTPUT_DIR))
+    }
+
     fn usage_error(command: &str, text: &str) -> ExitCode {
         eprintln!("ls9-player {command}: {text}");
         ExitCode::from(2)
@@ -364,7 +369,7 @@ mod ls9 {
         ));
         // Sendspin runs as a source on the host's core services; more
         // sources join this list as features (docs/LS9_SOURCES.md).
-        let host = Host::new(connect, AlsaOutput::new, sys::stop_requested, log);
+        let host = Host::new(connect_stream, AlsaOutput::new, sys::stop_requested, log);
         let sources: Vec<Box<dyn Source<_, _>>> = vec![Box::new(SendspinSource::new(options))];
         match run_sources(sources, host) {
             Ok(()) => ExitCode::SUCCESS,
@@ -415,7 +420,7 @@ mod ls9 {
                 other => return usage_error("airplay2", &format!("unknown option {other}")),
             }
         }
-        let host = Host::new(connect, AlsaOutput::new, sys::stop_requested, log);
+        let host = Host::new(connect_stream, AlsaOutput::new, sys::stop_requested, log);
         let sources: Vec<Box<dyn Source<_, _>>> = vec![Box::new(Airplay2Source::new(options))];
         match run_sources(sources, host) {
             Ok(()) => ExitCode::SUCCESS,

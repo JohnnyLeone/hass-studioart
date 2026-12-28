@@ -126,6 +126,8 @@ pub enum Event {
     /// The focus service called the listener's stop (transaction 1):
     /// another renderer took the output.
     FocusLost,
+    /// Another local source is waiting. We still own the Libre claim.
+    Handoff,
     /// `OnPlayControlEvent`.
     Control(Control),
     /// `OnVolumeChangeEvent`, already parsed to 0–100.
@@ -278,7 +280,7 @@ impl<F: Focus, O: Output> Player<F, O> {
                     self.end(Ended::Disconnected);
                 }
             }
-            Event::Control(Control::Stop) => self.stop(),
+            Event::Handoff | Event::Control(Control::Stop) => self.stop(),
             // Next/previous need a playlist. Pause or resume in the wrong
             // state is ignored.
             Event::Control(_) => {}

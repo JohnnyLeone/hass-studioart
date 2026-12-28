@@ -176,6 +176,15 @@ struct Delivery {
 }
 
 impl Delivery {
+    fn frame(&mut self, frame: AudioFrame<'_>, first: bool) {
+        if let Some(sess) = self.session.as_mut() {
+            if first && self.anchor.is_none() && !frame.samples.is_empty() {
+                sess.audio_prepare();
+            }
+            sess.audio_frame(&frame);
+        }
+    }
+
     fn set_anchor(&mut self, anchor: Option<Anchor>) {
         if self.anchor == anchor {
             return;
@@ -479,14 +488,15 @@ impl Receiver {
                 &mut self.resampler,
             );
         }
-        self.last_rtp = Some(rtp);
-        if let Some(sess) = self.delivery.session.as_mut() {
-            sess.audio_frame(&AudioFrame {
+        let first = self.last_rtp.replace(rtp).is_none();
+        self.delivery.frame(
+            AudioFrame {
                 samples: &samples,
                 rtp,
                 sequence: Some(u32::from(seq)),
-            });
-        }
+            },
+            first,
+        );
     }
 }
 
@@ -710,11 +720,15 @@ mod tests {
 
     #[derive(Default)]
     struct Recorded {
+        prepares: usize,
         anchors: Vec<Option<Anchor>>,
         flushes: Vec<crate::raop::FlushRange>,
     }
     struct Rec(Arc<std::sync::Mutex<Recorded>>);
     impl AudioSession for Rec {
+        fn audio_prepare(&mut self) {
+            self.0.lock().unwrap().prepares += 1;
+        }
         fn audio_process(&mut self, _samples: &[f32]) {}
         fn audio_anchor(&mut self, anchor: Option<Anchor>) {
             self.0.lock().unwrap().anchors.push(anchor);
@@ -731,6 +745,39 @@ mod tests {
         p.extend_from_slice(&1_077_175u32.to_be_bytes());
         p.extend_from_slice(&0x0011_2233_4455_6677u64.to_be_bytes());
         p
+    }
+
+    #[test]
+    fn only_a_first_realtime_frame_waiting_for_sync_requests_warmup() {
+        let frame = AudioFrame {
+            samples: &[0.25; 704],
+            rtp: 0,
+            sequence: Some(1),
+        };
+        let rec = Arc::new(std::sync::Mutex::new(Recorded::default()));
+        let mut delivery = Delivery {
+            session: Some(Box::new(Rec(rec.clone()))),
+            anchor: None,
+        };
+        delivery.frame(frame, true);
+        delivery.frame(frame, false);
+        assert_eq!(rec.lock().unwrap().prepares, 1);
+        delivery.set_anchor(Some(Anchor {
+            rtp: 0,
+            master_ns: 1_000_000_000,
+            rtp_rate: 44_100,
+        }));
+        delivery.frame(frame, true);
+        delivery.set_anchor(None);
+        delivery.frame(frame, false);
+        delivery.frame(
+            AudioFrame {
+                samples: &[],
+                ..frame
+            },
+            true,
+        );
+        assert_eq!(rec.lock().unwrap().prepares, 1);
     }
 
     #[test]

@@ -1,16 +1,15 @@
 //! Audio sources and the host that runs them (docs/LS9_SOURCES.md).
 //!
-//! A source brings its own protocol and discovery: Sendspin today, AirPlay 2
-//! next. The host gives every source the same core services: connecting to
+//! A source brings its own protocol and discovery: Sendspin or AirPlay 2.
+//! The host gives every source the same core services: connecting to
 //! the output arbiter, opening the PCM output, the stop request and the log.
 //! Sources never reach the platform themselves, so the desktop runs them
 //! against the fakes and a later backend (direct ALSA with an in-process
 //! arbiter, once the stock services are gone) changes only the host.
 //!
-//! Today's arbiter is Libre's focus service. It already arbitrates the
-//! output between separate clients, so each source connects on its own and
-//! the speaker's rule applies between them: the newest claim takes the
-//! output.
+//! Libre arbitrates between stock renderers and our streams. Our two
+//! clients share one Libre source number, so the host coordinates their
+//! claims before asking Libre for focus (see handoff.rs).
 
 use std::sync::Arc;
 use std::thread;

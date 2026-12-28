@@ -671,11 +671,15 @@ FairPlay, which iPhones require) with timed delivery
   Sendspin. Realtime streams (iPhone) arrive about 1.75 s ahead, buffered
   ones (Music Assistant) about 1 s; lost realtime packets are requested
   again.
-- On the first frames it wakes the speaker, claims the output 400 ms later,
-  and renders until the sender pauses. A pause holds the claim (240 s by
-  default), the end of the stream releases it, and another renderer taking
-  the output ends this stream's playback until the sender pauses or starts
-  again.
+- The first decoded realtime frame can wake the speaker while the player
+  waits for the sender's timing. The player claims the output only when it
+  has timed audio and the 400 ms wake interval has elapsed.
+  A pause during startup cancels the claim. If audio returns within
+  three seconds of a successful wake, only the remaining wait applies.
+  A pause during playback holds the claim (240 s by default). A stream
+  teardown releases it but allows the sender to keep the AirPlay connection
+  for the next stream. If another renderer takes the output, playback
+  stops until the sender pauses or starts again.
 - The sender's volume (dB) moves the speaker's volume: −30 dB to 0 dB maps
   linearly onto 0–100, mute to 0.
 - The speaker's controls reach the sender over DACP: the sender's control
@@ -712,6 +716,19 @@ If the chip fails while signing, the receiver returns an error to that
 sender. It keeps the advertised profile until restart. The player
 serializes chip access within its own process. Avoid starting a second
 session on the stock receiver during the same authentication exchange.
+
+## Switching receivers
+
+Run both supervised commands from the same updated build. A pause keeps
+the output ready for resume until the other receiver needs it. On a
+Music Assistant transfer the old receiver releases the output before the
+new one claims it, even if the old AirPlay connection stays open. The
+two empty lock files in `/tmp/ls9-output` can stay there across restarts.
+AirPlay waits for the old receiver to release its controls before waking
+the speaker. A persistently late start with no playable audio can trigger
+a one-time local delay. Look for `late startup` and `first audio` in the
+AirPlay log. A recovered stream can lag behind other speakers or video.
+See [handoff and test procedure](../docs/LS9_SOURCES.md#switching-between-airplay-and-sendspin).
 
 ## Rules the state machine keeps
 

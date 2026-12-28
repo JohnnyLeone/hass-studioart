@@ -133,6 +133,8 @@ pub trait AudioHandler: Send + Sync + 'static {
     fn on_client_connected(&self, _addr: &str) {}
     /// Called when a client disconnects.
     fn on_client_disconnected(&self, _addr: &str) {}
+    /// A stream type for a scoped TEARDOWN, or None for the connection.
+    fn on_teardown(&self, _stream_type: Option<u64>) {}
     /// The receiver prepared a hardware-backed MFi response. The sender
     /// still needs to accept it before a stream can start.
     fn on_mfi_response(&self, _elapsed: std::time::Duration) {}
@@ -235,6 +237,10 @@ pub trait MfiSigner: Send + Sync {
 /// Only receives decoded PCM samples and flush events. All metadata, volume,
 /// and artwork events go to [`AudioHandler`] instead.
 pub trait AudioSession: Send + Sync {
+    /// First decoded realtime audio arrived before the timing anchor.
+    /// The output can warm up, but playback must still wait for timing.
+    fn audio_prepare(&mut self) {}
+
     /// Receive decoded f32 interleaved PCM audio samples.
     fn audio_process(&mut self, samples: &[f32]);
     /// Flush the audio buffer (e.g. on seek).
