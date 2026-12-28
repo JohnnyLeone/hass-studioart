@@ -83,6 +83,8 @@ pub struct Playout {
     smoothed: Option<f64>,
     /// Audio has played since the last reset or full clear.
     started: bool,
+    /// Decoded frames discarded before the first rendered sample of this run.
+    pub(crate) startup_skipped_frames: u64,
     /// Rendering silence because the buffer ran dry.
     starved: bool,
     /// Frame offsets in the latest render. A refill and a new drain can
@@ -130,6 +132,9 @@ impl Playout {
             .cursor
             .is_some_and(|(base, offset)| chunk.end() <= base as f64 + offset)
         {
+            if !self.started {
+                self.startup_skipped_frames += chunk.frames.len() as u64;
+            }
             self.stats.late_chunks += 1;
             return;
         }
@@ -149,13 +154,7 @@ impl Playout {
                 chunk.frames.truncate(keep);
                 !chunk.frames.is_empty()
             }),
-            None => {
-                self.queue.clear();
-                self.cursor = None;
-                self.smoothed = None;
-                self.started = false;
-                self.starved = false;
-            }
+            None => self.reset(),
         }
     }
 
@@ -165,6 +164,7 @@ impl Playout {
         self.cursor = None;
         self.smoothed = None;
         self.started = false;
+        self.startup_skipped_frames = 0;
         self.starved = false;
     }
 
@@ -251,7 +251,10 @@ impl Playout {
             }
             let cursor = target + offset;
             while self.queue.front().is_some_and(|c| c.end() - half <= cursor) {
-                self.queue.pop_front();
+                let expired = self.queue.pop_front().expect("front checked");
+                if !self.started {
+                    self.startup_skipped_frames += expired.frames.len() as u64;
+                }
             }
             let frame = match self.queue.front() {
                 Some(c) if c.timestamp as f64 - half <= cursor => {
@@ -267,6 +270,7 @@ impl Playout {
                     }
                     self.stats.audio_frames += 1;
                     if !self.started {
+                        self.startup_skipped_frames += index as u64;
                         self.started = true;
                         first = Some((written, c.timestamp, index));
                     }
@@ -579,6 +583,29 @@ mod tests {
         p.reset();
         p.render(10, 0, &mut out);
         assert_eq!(p.stats.underruns, 2, "nothing played since the reset");
+    }
+
+    #[test]
+    fn startup_counts_expired_chunks_and_the_partial_first_chunk() {
+        let mut p = Playout::default();
+        let mut out = vec![];
+        // Two chunks are already in the queue when the output opens late.
+        p.push(0, S16, &ramp(1, 480));
+        p.push(10_000, S16, &ramp(1, 480));
+        assert_eq!(p.render(480, 20_000, &mut out), None);
+        // A third arrives behind the cursor. Only half the fourth can play.
+        p.push(20_000, S16, &ramp(1, 240));
+        p.push(25_000, S16, &ramp(1, 480));
+        assert_eq!(p.render(120, 30_000, &mut out), Some((0, 25_000, 240)));
+        assert_eq!(p.startup_skipped_frames, 2 * 480 + 240 + 240);
+        p.push(0, S16, &ramp(1, 480));
+        assert_eq!(
+            p.startup_skipped_frames, 1440,
+            "ignore late audio after onset"
+        );
+        p.clear(None);
+        assert_eq!(p.startup_skipped_frames, 0);
+        assert_eq!(p.stats.late_chunks, 2, "shared stats survive a clear");
     }
 
     #[test]

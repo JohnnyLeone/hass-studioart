@@ -567,6 +567,24 @@ startup gap separately from steady playback before shortening the wake
 interval. The PTP offset also changed by about 100 ms over the first
 ten seconds after a long idle period.
 
+### Measuring AirPlay startup
+
+The follow-up diagnostics separate startup from later packet loss. A
+sender pause, flush, teardown or handoff finishes the current run and
+clears its AirPlay counters. Sendspin keeps its existing statistics.
+
+| Log field | How to interpret it |
+|---|---|
+| `first_block_margin_us` | Original first frame deadline minus the first output block's estimated DAC time, including the ALSA queue. Positive means time left to wait, even if the whole first block contains silence. |
+| `startup_skipped_frames` | Decoded 48 kHz stereo frames skipped before the first source sample. Includes complete chunks that expired in the queue, late arrivals rejected before onset and the offset within the first chunk used. Divide by 48 for milliseconds. |
+| `shift_us` | Local recovery delay added to subsequent frames. The original margin stays unchanged. |
+
+These counters cannot identify missing packets that never reached the
+decoder, silence in the recording or muting downstream of ALSA. Compare
+a cold start, a transfer while the previous receiver holds the output,
+and a pause followed by resume. Include the first PTP sample age and
+check how the offset changes after a long idle period.
+
 ## Open questions
 
 - Does shairplay pace `audio_process` at playback time or as fast as it
