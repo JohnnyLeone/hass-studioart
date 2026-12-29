@@ -249,6 +249,34 @@ def buffer_events(trace):
             yield "Buffer empty. Missing stream end or refill."
 
 
+def airplay_report(ls9, capture_lines):
+    """Use one timeline so overlapping handoffs don't misattribute USB events."""
+    begin, end, error, usb = align(capture_lines)
+    timeline = [(at, f"USB {event}") for at, event in usb]
+    deadlines = []
+    for line in ls9:
+        if m := re.search(r"airplay2: stage=(\w+) unix_us=(\d+)", line):
+            timeline.append((int(m[2]), m[1]))
+        elif m := re.search(
+            r"airplay2: first_block_margin_us=(-?\d+) dac_us=(\d+)", line
+        ):
+            dac = int(m[2])
+            due = dac + int(m[1])
+            if begin <= due < end and begin <= dac < end:
+                deadlines.append(due)
+                timeline.extend([(due, "first frame due"), (dac, "first DAC block")])
+    if not deadlines:
+        raise ValueError("No AirPlay deadline and first block within USB capture")
+    zero = min(deadlines)
+    yield (
+        f"Clock half RTT ±{error:.2f} ms. USB times are host receipt. "
+        "Milliseconds from the first scheduled frame."
+    )
+    for at, label in sorted(timeline, key=lambda event: event[0]):
+        if begin <= at < end:
+            yield f"{(at - zero) / 1000:+9.2f}  {label}"
+
+
 def report(ls9, capture_lines):
     begin, end, error, usb = align(capture_lines)
     traces, commands, activations = starts(ls9)
@@ -367,6 +395,7 @@ def main():
     )
     cap.add_argument("--clock", nargs=argparse.REMAINDER, required=True)
     show = sub.add_parser("report")
+    show.add_argument("--airplay", action="store_true", help="Align AirPlay deadlines")
     show.add_argument("player", type=Path)
     show.add_argument("usb", type=Path)
     args = parser.parse_args()
@@ -376,7 +405,8 @@ def main():
         capture(args.port, args.clock, args.seconds, args.stop_file)
     else:
         with args.player.open(errors="replace") as ls9, args.usb.open() as usb:
-            for result in report(ls9, usb):
+            reporter = airplay_report if args.airplay else report
+            for result in reporter(ls9, usb):
                 print(result)
 
 

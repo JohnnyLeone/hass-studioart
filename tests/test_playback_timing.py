@@ -11,6 +11,31 @@ align = tool["align"]
 report = tool["report"]
 
 
+def test_airplay_uses_original_deadline_and_only_calibrated_events():
+    usb = [
+        "sync 2000 0 1000000",
+        "usb 1200000 a100_unmute",
+        "sync 2000 2000000 3000000",
+    ]
+    player = [
+        "airplay2: stage=setup unix_us=999999",
+        "airplay2: stage=claim unix_us=1810000",
+        "airplay2: first_block_margin_us=-65000 dac_us=2065000",
+        "airplay2: first_block_margin_us=100000 dac_us=2700000",
+    ]
+    lines = list(tool["airplay_report"](player, usb))
+    assert [line.split() for line in lines[1:]] == [
+        ["-190.00", "claim"],
+        ["+0.00", "first", "frame", "due"],
+        ["+65.00", "first", "DAC", "block"],
+        ["+200.00", "USB", "a100_unmute"],
+        ["+700.00", "first", "DAC", "block"],
+        ["+800.00", "first", "frame", "due"],
+    ]
+    with pytest.raises(ValueError, match="No AirPlay"):
+        list(tool["airplay_report"](player[:2], usb))
+
+
 def test_usb_allowlist():
     assert list(events(b"[130.250] DSPD amp mute:0\r")) == ["amp_unmute"]
     assert list(events(b"DSP20E Mute:1")) == ["dsp_mute"]

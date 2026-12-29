@@ -420,7 +420,12 @@ mod ls9 {
                 other => return usage_error("airplay2", &format!("unknown option {other}")),
             }
         }
-        let host = Host::new(connect_stream, AlsaOutput::new, sys::stop_requested, log);
+        let mut host = Host::new(connect_stream, AlsaOutput::new, sys::stop_requested, log);
+        if options.speaker_host.is_some() && options.source == ls9_player::player::DEFAULT_SOURCE {
+            host.prepare_focus = Some(std::sync::Arc::new(|| {
+                connect()?.with_preparation(std::path::Path::new(ls9_player::transport::OUTPUT_DIR))
+            }));
+        }
         let sources: Vec<Box<dyn Source<_, _>>> = vec![Box::new(Airplay2Source::new(options))];
         match run_sources(sources, host) {
             Ok(()) => ExitCode::SUCCESS,

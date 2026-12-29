@@ -585,6 +585,119 @@ a cold start, a transfer while the previous receiver holds the output,
 and a pause followed by resume. Include the first PTP sample age and
 check how the offset changes after a long idle period.
 
+**Music Assistant transfers from paused Sendspin.** Two buffered 44.1 kHz
+ALAC starts on the same A100 gave less lead than the earlier 483 ms run.
+Both kept the original timeline (`shift_us=0`).
+
+| Run | Lead at audio loop | Local reservation | First block margin | Skipped 48 kHz frames |
+|---|---:|---:|---:|---:|
+| 1 | 379 ms | 31 ms | −141.5 ms | 6,792 |
+| 2 | 379 ms | 88 ms | −174.4 ms | 8,370 |
+
+Even an instant reservation would leave less than the 400 ms wake
+interval before claiming the source. USB captured the second transfer.
+After Wake, the amplifier unmuted at +896 ms and volume returned with
+the A100 radio unmute at +1,101 ms. These are controller events. They
+cannot establish the exact audible loss. Waking earlier alone might
+still leave the output muted if unmute depends on the Playing report.
+
+To find an earlier trigger, capture USB with the existing
+[clock procedure](../ls9-player/README.md#measuring-playback-startup)
+and run `python3 tools/playback_timing.py report --airplay PLAYER_LOG USB_LOG`.
+The AirPlay log needs the `stage=` lines and `dac_us` on the first block.
+The tool adds the signed original margin to that block's estimated DAC
+time to recover the sender deadline. All runs share a single timeline
+relative to the first deadline. USB events include other sources too.
+Setup and transport markers only log timing. A connection or volume
+update alone must never take focus or resume a paused queue.
+
+The listener did not notice clipping. To check for silent lead-in, the
+probe inspects decoded stereo frames before the queue can discard them.
+`nonzero_due` is the scheduled time of the first nonzero sample and
+`signal_due` the first sample exceeding −60 dBFS on either channel.
+Both use the original timeline before recovery. The scan stops on that
+threshold or after ten seconds. Only timestamps are logged. The threshold
+helps distinguish low-level noise from a stronger signal and does not
+measure audibility.
+
+**Two further transfers with the probe.** Times in ms relative to the
+first frame's original deadline. Negative times are early.
+
+| Event | Brief gap heard | No gap reported |
+|---|---:|---:|
+| Buffered audio TCP connected | −3,021 | −3,086 |
+| Play anchor received | −397 | −399 |
+| First sample above −60 dBFS due | +0.46 | +0.60 |
+| Output claim started | +61 | +100 |
+| First DAC block | +160 | +117 |
+| Skipped frames | 7,676 | 5,623 |
+
+Both missed signal with no recovery shift or observed underrun. The
+second claim took about 17 ms versus 99 ms on the first. Only the first
+had concurrent USB coverage. The A100 radio muted at −4,431 ms, the amp
+unmuted at +610 ms, volume returned at +817 ms and radio unmuted at
++833 ms. The gap between sources starts before AirPlay even connects.
+Preserving its first frames can address only part of that gap.
+
+The offline `buffered_transfer_can_prime_silence_without_moving_the_first_sample`
+test runs the real playout code on synthetic PCM. Moving the measured
+output setup cost to TCP accept gives zero skipped frames in both replays
+and starts within half a sample of the original deadline. This assumes
+unchanged setup cost and does not simulate the controller.
+
+### Guarded buffered preparation
+
+On source 31, Sendspin offers a handoff for four seconds after a server
+pause. This covers the measured 1.4 s gap to the incoming connection.
+Playing, a speaker pause, an expired offer and an idle output do not
+qualify. The normal handoff on timed audio remains available.
+
+Only a buffered audio connection from the control peer tries the early
+path. It holds a shared lock on `request` and an exclusive lock on
+`prepare` for up to 200 ms. The shared lock lets the existing renderer
+keep playing. Sendspin checks for a resume first. If still eligible it
+grants the transfer, closes PCM and disconnects the source. The length
+of the locked `owner` file records unavailable (0), offered (1) or
+granted (2). Losing the owner lock alone cannot grant a transfer.
+
+After acquiring the released output, AirPlay sends Wake, keeps the
+400 ms settling interval and plays silence until timed samples are due.
+No offset is added to the sender clock. Pause, flush, stream teardown,
+a competing handoff or five seconds without timed audio cancel preparation.
+Controller echoes during preparation do not send play commands to either
+queue. If the early claim fails, timed frames follow the normal path.
+
+Check for `stage=early_wake`, USB unmute before the first deadline,
+`startup_skipped_frames=0`, `shift_us=0` and no unexpected Sendspin
+Resume. Once primed, `first_block_margin_us` measures the first output
+block after timed PCM arrives. Earlier silent blocks have no target yet.
+
+The temporary A100 build passed 218 player tests under ARMv7 emulation
+and the on-device self-test. Both supervised processes ran the verified
+binary and Sendspin reconnected.
+
+**Live Music Assistant retest, 2026-12-29.** Both transfers from Sendspin
+to buffered AirPlay and back used the paused-owner grant. The controller
+settling interval remained 400 ms. Both streams were 44.1 kHz stereo ALAC.
+
+| Receiver measurement | First transfer | Second transfer |
+|---|---:|---:|
+| Wake before first frame deadline | 3,242 ms | 2,991 ms |
+| Margin after timed PCM arrived | 292.6 ms | 288.4 ms |
+| Skipped startup frames | 0 | 0 |
+| Local timing shift | 0 ms | 0 ms |
+
+Both first writes containing audio started at source frame zero. Adding
+the queued frames and in-block offset at 48 kHz to the render timestamp
+places the first sample within about 1 ms of its deadline in both runs,
+at log precision. Normal clock corrections continued. Neither receiver
+logged a timeline jump, late chunk or underrun. Sendspin reclaimed the
+output twice without forwarding an unexpected Resume.
+
+The USB capture ended before these transfers. The player logs establish
+digital onset timing, but cannot confirm physical unmute, acoustic sync
+or the length of the audible gap between sources.
+
 ## Open questions
 
 - Does shairplay pace `audio_process` at playback time or as fast as it
