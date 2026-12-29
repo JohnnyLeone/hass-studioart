@@ -110,6 +110,14 @@ pub trait AudioHandler: Send + Sync + 'static {
     /// may have transcoded the original media.
     fn on_input_format(&self, _transport: &str, _codec: &str, _rate: u32, _channels: u8) {}
 
+    /// Timing marker for AirPlay 2 setup and transport events. These can
+    /// precede audio by seconds or occur without any subsequent playback.
+    fn on_playback_stage(&self, _stage: &'static str) {}
+
+    /// Optional warm-up for timed buffered audio. The token expires on
+    /// pause, flush or stream end, including before the first decoded frame.
+    fn on_buffered_connect(&self, _active: std::sync::Weak<()>) {}
+
     // --- Metadata events (called from RTSP thread, never blocks audio) ---
 
     /// Volume change in dB (0.0 = max, -144.0 = mute).

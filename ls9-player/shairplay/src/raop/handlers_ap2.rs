@@ -344,7 +344,9 @@ pub(crate) fn handle_setup(
     let resp_dict = if let Some(streams) = dict.get("streams").and_then(|v| v.as_array()) {
         setup_streams(conn, streams)?
     } else {
-        setup_initial(conn, dict)?
+        let response = setup_initial(conn, dict)?;
+        conn.shared.handler.on_playback_stage("setup");
+        response
     };
 
     response.set_plist_body(&resp_dict)
@@ -363,7 +365,10 @@ fn setup_streams(conn: &mut RaopConnection, streams: &[plist::Value]) -> Option<
 
     match stream_type {
         96 => setup_stream_realtime(conn, stream0, &mut stream_resp)?,
-        103 => setup_stream_buffered(conn, stream0, &mut stream_resp)?,
+        103 => {
+            setup_stream_buffered(conn, stream0, &mut stream_resp)?;
+            conn.shared.handler.on_playback_stage("buffered_setup");
+        }
         130 => setup_stream_rc(conn, stream0, &mut stream_resp)?,
         _ => {
             // Type 120 = Apple Music video (animated album art / music videos). Not implemented.
@@ -688,7 +693,10 @@ fn setup_stream_buffered(
         alac,
     };
 
-    let proc = crate::raop::buffered_audio::BufferedAudioProcessor { listener };
+    let proc = crate::raop::buffered_audio::BufferedAudioProcessor {
+        listener,
+        control_peer: conn.remote_socket.ip(),
+    };
     let cmd_tx = proc.start(shk_arr, output_config, handler, conn.shared.timed_delivery);
     conn.playout_cmd = Some(cmd_tx.clone());
     conn.shared.set_active_audio(Box::new(move || {
@@ -734,11 +742,12 @@ fn setup_stream_rc(
 
 /// AP2 RECORD: start buffered audio playout.
 pub(crate) fn handle_record(
-    _conn: &mut RaopConnection,
+    conn: &mut RaopConnection,
     _request: &HttpRequest,
     response: &mut HttpResponse,
 ) -> Option<Vec<u8>> {
     tracing::debug!("RECORD");
+    conn.shared.handler.on_playback_stage("record");
     response.add_header("Audio-Latency", "0");
     None
 }
@@ -777,8 +786,10 @@ pub(crate) fn handle_set_rate_anchor_time(
         .saturating_add(frac_ns);
 
     if rate & 1 != 0 {
+        conn.shared.handler.on_playback_stage("play");
         tracing::info!(rtp_time, anchor_time_ns, "AP2 play start");
     } else {
+        conn.shared.handler.on_playback_stage("pause");
         tracing::info!("AP2 play pause");
     }
 

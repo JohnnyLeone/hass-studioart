@@ -1,7 +1,7 @@
 # Progress
 
 Short status of the project. Update it with each research PR.
-Last updated 2026-12-28.
+Last updated 2026-12-29.
 
 **Goal** — keep the Revox STUDIOART A100 usable with maintainable,
 open-source software. Start with a [temporary player on stock LS9 Linux](LS9_USERSPACE.md).
@@ -98,9 +98,12 @@ The original player resumed the queue at volume 22 with its 2,000 ms lead.
    are implemented. After clearing CPU load from stale maintenance
    shells, a listener confirmed both directions on the same build.
    AirPlay rendered about 69 s without a timing shift. The
-   [startup diagnostics](LS9_SOURCES.md#measuring-airplay-startup) now
-   count expired audio and separate playback runs. Compare starts
-   after a long idle period with rapid transfers on hardware.
+   [startup diagnostics](LS9_SOURCES.md#measuring-airplay-startup)
+   measured 117–174 ms of skipped PCM over four transfers before
+   [guarded preparation](LS9_SOURCES.md#guarded-buffered-preparation).
+   Both live retests with the guard preserved the first frame with zero
+   timing shift and returned to Sendspin without an unexpected Resume.
+   USB unmute timing was unavailable for those two runs.
 
 A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
 the kernel included, is encrypted and carries a signing header; only the

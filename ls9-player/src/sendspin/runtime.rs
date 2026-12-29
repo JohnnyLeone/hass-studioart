@@ -1124,6 +1124,7 @@ fn audio_thread<F, O, C, M>(
     // Since when a claim is held without a stream (paused, or resumed and
     // waiting for the server).
     let mut held_since: Option<Instant> = None;
+    let mut offer_until = None;
     // How long the current hold may last (a speaker pause or a server's).
     let mut hold_limit = HOLD_PAUSED;
     let mut held = false;
@@ -1163,6 +1164,11 @@ fn audio_thread<F, O, C, M>(
                     return;
                 }
                 ToAudio::Admit(f, notes, active) => {
+                    if offer_until.take().is_some()
+                        && let Some(p) = player.as_mut()
+                    {
+                        p.focus_mut().offer_preparation(false);
+                    }
                     conn = active;
                     filter = f;
                     tx = notes;
@@ -1260,6 +1266,12 @@ fn audio_thread<F, O, C, M>(
                         p.handle(Event::Control(Control::Pause));
                         if p.state() == State::Paused {
                             log("audio: holding the output paused for a quick resume");
+                            // Music Assistant pauses us about 1.4 s before
+                            // opening the buffered AirPlay connection.
+                            if source == DEFAULT_SOURCE {
+                                offer_until = Some(Instant::now() + Duration::from_secs(4));
+                                p.focus_mut().offer_preparation(true);
+                            }
                             held_since = Some(Instant::now());
                             hold_limit = hold_after_pause;
                             // Tell the session now, so the shorter lead goes
@@ -1387,6 +1399,17 @@ fn audio_thread<F, O, C, M>(
             log(&format!(
                 "audio: underrun, the buffer ran dry ({underruns} since start)"
             ));
+        }
+        // Check after serving the controller so a pending Resume wins.
+        if let Some(until) = offer_until {
+            if streaming || p.state() != State::Paused || Instant::now() >= until {
+                p.focus_mut().offer_preparation(false);
+                offer_until = None;
+            } else if p.focus_mut().grant_preparation() {
+                log("handoff: releasing paused Sendspin for buffered AirPlay");
+                offer_until = None;
+                p.stop();
+            }
         }
         let now_held = p.state() == State::Paused && held_since.is_some();
         if now_held != held {
@@ -1787,6 +1810,62 @@ mod tests {
                     .count(),
                 opens
             );
+        }
+    }
+
+    #[test]
+    fn only_a_server_pause_can_grant_buffered_preparation() {
+        for touch in [false, true] {
+            let dir = std::env::temp_dir().join(format!("sendspin-offer-{}", std::process::id()));
+            let (send, rx) = mpsc::channel();
+            let (tx, notes) = mpsc::channel();
+            let (control, _) = mpsc::channel();
+            send.send(ToAudio::Admit(Arc::default(), tx, Arc::default()))
+                .unwrap();
+            send.send(ToAudio::Event(Audio::Start(PCM), None)).unwrap();
+            let output = fake::log();
+            let peer = dir.clone();
+            let other = thread::spawn(move || {
+                let mut granted = None;
+                while let Ok(note) = notes.recv_timeout(Duration::from_secs(2)) {
+                    if matches!(
+                        note,
+                        FromAudio::Running(true) | FromAudio::SpeakerControl(Control::Pause)
+                    ) {
+                        send.send(ToAudio::Event(Audio::End, None)).unwrap();
+                    }
+                    if matches!(note, FromAudio::Held(true)) {
+                        granted = Some(
+                            crate::handoff::Lease::prepare(&peer, Duration::from_secs(1)).is_ok(),
+                        );
+                        break;
+                    }
+                    assert!(!matches!(
+                        note,
+                        FromAudio::Interrupted | FromAudio::SpeakerControl(Control::Resume)
+                    ));
+                }
+                send.send(ToAudio::Shutdown).unwrap();
+                granted
+            });
+            audio_thread(
+                rx,
+                control,
+                || {
+                    let (driver, kernel) = FakeBinder::new(true, true);
+                    if touch {
+                        kernel.borrow_mut().scheduled.push(pause());
+                    }
+                    BinderFocus::connect(driver, 0x42000, None)?.with_handoff(&dir)
+                },
+                || FakeOutput::new(&output),
+                DEFAULT_SOURCE,
+                0,
+                HOLD_AFTER_PAUSE,
+                |_| {},
+            );
+            assert_eq!(other.join().unwrap(), Some(!touch));
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 

@@ -40,6 +40,7 @@ where
             make_output,
             should_stop,
             log,
+            ..
         } = host;
         runtime::run(
             self.options,

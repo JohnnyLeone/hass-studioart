@@ -41,7 +41,10 @@ Added:
 - Builder options `model`, `txt_record` and `without_txt_record`.
 - Optional `MfiSigner` integration for the speaker's authentication
   coprocessor, including discovery, `/info` and `POST /auth-setup`.
-- Optional callbacks for MFi response timing and the AirPlay input format.
+- Optional callbacks for MFi response timing, AirPlay input format and
+  setup, transport and playback timing markers.
+- A stream-scoped callback for preparing timed buffered playback before
+  the first packet, cancelled on pause, flush or disconnect.
 - Stream-specific AirPlay 2 TEARDOWN handling and a callback reporting
   whether the sender ended a stream or the whole session.
 

@@ -11,7 +11,7 @@ use shairplay::RaopServer;
 
 use super::dacp::{self, Command, Msg};
 use super::identity::{FileStore, hardware_address};
-use super::session::{Handler, ToAudio};
+use super::session::{BufferedStart, Handler, ToAudio};
 use crate::control::Control;
 use crate::mdns;
 use crate::player::{DEFAULT_SOURCE, Error, Event, FocusEvents, Output, Player, State};
@@ -110,6 +110,7 @@ fn mdns_service(
 pub fn run<F, O, C, M>(
     options: Options,
     connect_focus: C,
+    prepare_focus: Option<crate::source::ConnectFocus<F>>,
     make_output: M,
     should_stop: fn() -> bool,
     log: fn(&str),
@@ -235,6 +236,7 @@ where
     audio_loop(
         &audio_rx,
         &connect_focus,
+        prepare_focus.as_deref(),
         &make_output,
         speaker.as_ref(),
         &remote,
@@ -316,6 +318,8 @@ fn reserve<F>(
 struct StartTiming {
     first_target_us: Option<i64>,
     first_block_margin_us: Option<i64>,
+    nonzero: bool,
+    signal: bool,
     newest_end: Option<i64>,
     late_since: Option<(i64, i64)>,
     played: bool,
@@ -323,6 +327,30 @@ struct StartTiming {
 }
 
 impl StartTiming {
+    /// Measure before queuing so even expired PCM contributes. Record only
+    /// scheduled times, distinguishing digital silence from low-level noise.
+    fn trace_signal(&mut self, at: i64, frames: &[[i32; 2]], log: fn(&str)) {
+        if self.signal || self.first_target_us.is_some_and(|t| at - t >= 10_000_000) {
+            return;
+        }
+        for (i, &[l, r]) in frames.iter().enumerate() {
+            let peak = l.unsigned_abs().max(r.unsigned_abs());
+            if peak == 0 {
+                continue;
+            }
+            let due = at + i as i64 * 1_000_000 / RATE as i64;
+            if !self.nonzero {
+                self.nonzero = true;
+                log(&format!("airplay2: stage=nonzero_due unix_us={due}"));
+            }
+            if peak > i32::MAX as u32 / 1000 {
+                self.signal = true;
+                log(&format!("airplay2: stage=signal_due unix_us={due}"));
+                break;
+            }
+        }
+    }
+
     fn push(&mut self, playout: &mut Playout, at: i64, frames: Vec<[i32; 2]>) {
         self.first_target_us.get_or_insert(at);
         if !self.played && self.shift_us == 0 {
@@ -353,7 +381,9 @@ impl StartTiming {
         {
             let margin = target - play_at;
             self.first_block_margin_us = Some(margin);
-            log(&format!("airplay2: first_block_margin_us={margin}"));
+            log(&format!(
+                "airplay2: first_block_margin_us={margin} dac_us={play_at}"
+            ));
         }
         if onset {
             self.played = true;
@@ -385,6 +415,7 @@ impl StartTiming {
 fn audio_loop<F, O, C, M>(
     rx: &Receiver<ToAudio>,
     connect_focus: &C,
+    prepare_focus: Option<&(dyn Fn() -> Result<F, Error> + Send + Sync)>,
     make_output: &M,
     speaker: Option<&Speaker>,
     remote: &mpsc::Sender<Msg>,
@@ -406,6 +437,8 @@ fn audio_loop<F, O, C, M>(
     // Reserve the local output before waking. Claim Libre only after
     // settling, so a Wake cannot resume the previous receiver.
     let mut pending: Option<(F, Instant)> = None;
+    let mut priming: Option<(BufferedStart, Instant)> = None;
+    let mut preempted: Option<BufferedStart> = None;
     let mut timing = StartTiming::default();
     let mut woke = None;
     let mut paused_since: Option<Instant> = None;
@@ -439,8 +472,50 @@ fn audio_loop<F, O, C, M>(
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        // A setup may never produce audio. A normal handoff also takes
+        // priority during the wake interval, before Binder is claimed.
+        if let Some((token, deadline)) = &priming {
+            let requested = pending.as_mut().is_some_and(|(f, _)| f.handoff_requested());
+            if requested || !token.active() || Instant::now() >= *deadline {
+                log("airplay2: cancelling buffered preparation");
+                if requested {
+                    preempted = priming.take().map(|(token, _)| token);
+                }
+                priming = None;
+                pending = None;
+                woke = None;
+                if let Some(mut p) = player.take() {
+                    p.stop();
+                }
+            }
+        }
         for message in messages {
             match message {
+                ToAudio::Buffered(token) => {
+                    if yielded
+                        || streaming
+                        || player.is_some()
+                        || pending.is_some()
+                        || !token.active()
+                    {
+                        continue;
+                    }
+                    let Some(connect) = prepare_focus else {
+                        continue;
+                    };
+                    // This connector cannot evict an active renderer.
+                    let Ok(focus) = connect() else {
+                        log("airplay2: no paused handoff, waiting for timed audio");
+                        continue;
+                    };
+                    if !token.active() || speaker.is_some_and(|s| s.wake().is_err()) {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    log(&format!("airplay2: stage=early_wake unix_us={}", unix_us()));
+                    pending = Some((focus, now + WAKE_SETTLE));
+                    priming = Some((token, now + Duration::from_secs(5)));
+                }
                 ToAudio::Prepare => {
                     // Decoded realtime audio can precede its first sync
                     // packet by over a second. Only timed frames may claim.
@@ -461,9 +536,16 @@ fn audio_loop<F, O, C, M>(
                     }
                 }
                 ToAudio::Frames { at_us, frames } => {
-                    if yielded || frames.is_empty() {
+                    if yielded
+                        || frames.is_empty()
+                        || preempted.as_ref().is_some_and(BufferedStart::active)
+                    {
                         continue;
                     }
+                    if priming.take().is_some() {
+                        log("airplay2: timed audio took over buffered preparation");
+                    }
+                    timing.trace_signal(at_us, &frames, log);
                     timing.push(&mut playout, at_us, frames);
                     if !streaming {
                         streaming = true;
@@ -498,6 +580,11 @@ fn audio_loop<F, O, C, M>(
                     }
                 }
                 ToAudio::Paused => {
+                    if priming.take().is_some()
+                        && let Some(mut p) = player.take()
+                    {
+                        p.stop();
+                    }
                     timing.finish(&mut playout, "sender paused", log);
                     yielded = false;
                     pending = None;
@@ -511,6 +598,7 @@ fn audio_loop<F, O, C, M>(
                     timing.finish(&mut playout, "flushed", log);
                 }
                 ToAudio::Ended => {
+                    priming = None;
                     timing.finish(&mut playout, "stream ends", log);
                     woke = None;
                     yielded = false;
@@ -536,8 +624,13 @@ fn audio_loop<F, O, C, M>(
         if pending.as_ref().is_some_and(|(_, t)| Instant::now() >= *t) {
             let (focus, _) = pending.take().unwrap();
             woke = None;
+            log(&format!("airplay2: stage=claim unix_us={}", unix_us()));
             player = claim(focus, make_output, source, log);
             if player.is_none() {
+                if priming.take().is_some() {
+                    log("airplay2: early claim failed, waiting for timed audio");
+                    continue;
+                }
                 log("airplay2: cannot claim the output; ignoring this stream");
                 yielded = true;
                 streaming = false;
@@ -576,6 +669,21 @@ fn audio_loop<F, O, C, M>(
             State::Idle => Ok(()),
         };
         for event in p.focus_mut().take_events() {
+            if priming.is_some() {
+                // Wake echoes must not issue transport commands to either queue.
+                match event {
+                    Event::Control(Control::Pause | Control::Stop)
+                    | Event::Handoff
+                    | Event::FocusLost
+                    | Event::Disconnected => {
+                        preempted = priming.take().map(|(token, _)| token);
+                        p.handle(event);
+                        p.stop();
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
             match &event {
                 Event::FocusLost | Event::Handoff => {
                     log("airplay2: another renderer took the output");
@@ -624,6 +732,7 @@ fn audio_loop<F, O, C, M>(
             ));
         }
         if p.state() == State::Idle {
+            priming = None;
             log(&format!("airplay2: playback ended ({:?})", p.last_end()));
             player = None;
             paused_since = None;
@@ -648,6 +757,27 @@ mod tests {
     use super::*;
     use crate::fake::{self, FakeFocus, FakeOutput};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn signal_markers_use_original_frame_times_even_for_expired_audio() {
+        let mut timing = StartTiming::default();
+        let mut playout = Playout::default();
+        timing.push(&mut playout, 1_000_000, vec![[0, 0]; 480]);
+        let mut frames = vec![[0, 0]; 480];
+        frames[48][1] = -1;
+        frames[96][0] = i32::MIN;
+        timing.trace_signal(1_010_000, &frames, |line| {
+            assert!(matches!(
+                line,
+                "airplay2: stage=nonzero_due unix_us=1011000"
+                    | "airplay2: stage=signal_due unix_us=1012000"
+            ));
+        });
+        assert!(timing.nonzero && timing.signal);
+        timing.trace_signal(1_020_000, &frames, |_| panic!("duplicate"));
+        timing.finish(&mut playout, "pause", quiet);
+        assert!(!timing.nonzero && !timing.signal);
+    }
 
     #[test]
     fn first_margin_includes_queued_silence_and_excludes_later_recovery() {
@@ -696,6 +826,45 @@ mod tests {
         };
         assert!(reserve(|| Err::<(), _>(Error("busy".into())), wake, quiet).is_err());
         reserve(release, wake, quiet).unwrap();
+    }
+
+    #[test]
+    fn buffered_transfer_can_prime_silence_without_moving_the_first_sample() {
+        // Two Music Assistant transfers. Move setup from decoded PCM arrival
+        // to TCP accept, keeping each measured setup cost and sender deadline.
+        let due = 4_000_000;
+        for (tcp_lead, pcm_lead, late, lost) in [
+            (3_021_060, 380_000, 159_922, 7676),
+            (3_086_038, 381_000, 117_149, 5623),
+        ] {
+            let arrival = due - pcm_lead;
+            let setup_us = pcm_lead + late;
+            for (trigger, skipped) in [(arrival, lost), (due - tcp_lead, 0)] {
+                let mut timing = StartTiming::default();
+                let mut playout = Playout::default();
+                let mut buf = vec![];
+                for block in 0..150 {
+                    let at = trigger + setup_us + block * BLOCK_FRAMES as i64 * 1_000_000 / 48_000;
+                    if at >= arrival && timing.first_target_us.is_none() {
+                        timing.push(&mut playout, due, vec![[42, 42]; 24_000]);
+                    }
+                    let first = playout.render(BLOCK_FRAMES, at, &mut buf);
+                    timing.observe(at, first.is_some(), quiet);
+                    if let Some((offset, timestamp, index)) = first {
+                        assert_eq!((timestamp, index), (due, skipped));
+                        let output = at + offset as i64 * 1_000_000 / 48_000;
+                        let expected = due + skipped as i64 * 1_000_000 / 48_000;
+                        assert!((output - expected).abs() <= 11); // half a frame
+                        break;
+                    }
+                    assert!(buf.iter().all(|&b| b == 0));
+                }
+                assert!(timing.played);
+                assert_eq!(timing.shift_us, 0);
+                assert_eq!(playout.startup_skipped_frames, skipped as u64);
+                assert_eq!(playout.stats.underruns, 0);
+            }
+        }
     }
 
     #[test]
@@ -838,6 +1007,69 @@ mod tests {
     }
 
     #[test]
+    fn prepared_output_is_reused_or_released_when_buffered_sender_leaves() {
+        use crate::fake::Call;
+        thread_local! {
+            static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static LIMIT: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+        }
+        for cancel in [false, true] {
+            DONE.set(false);
+            let log = fake::log();
+            let (tx, rx) = mpsc::channel();
+            let (remote, commands) = mpsc::channel();
+            let token = Arc::new(());
+            tx.send(ToAudio::Buffered(BufferedStart(Arc::downgrade(&token))))
+                .unwrap();
+            let owner = std::cell::RefCell::new(Some(token));
+            let start = Instant::now();
+            LIMIT.set(start + Duration::from_secs(3));
+            audio_loop(
+                &rx,
+                &|| panic!("second claim"),
+                Some(&|| Ok(Serving(FakeFocus::granting(&fake::log())))),
+                &|| {
+                    assert!(start.elapsed() >= WAKE_SETTLE);
+                    if cancel {
+                        owner.borrow_mut().take();
+                    } else {
+                        tx.send(ToAudio::Frames {
+                            at_us: unix_us() + 150_000,
+                            frames: vec![[42, 42]; 4800],
+                        })
+                        .unwrap();
+                    }
+                    FakeOutput::new(&log)
+                },
+                None,
+                &remote,
+                DEFAULT_SOURCE,
+                HOLD_AFTER_PAUSE,
+                || DONE.get() || Instant::now() > LIMIT.get(),
+                |line| {
+                    if line.contains("first audio,") {
+                        assert!(
+                            line.contains("startup_skipped_frames=0 shift_us=0"),
+                            "{line}"
+                        );
+                        DONE.set(true);
+                    } else if line.contains("cancelling buffered preparation") {
+                        DONE.set(true);
+                    }
+                },
+            );
+            let calls = log.borrow();
+            assert!(DONE.get());
+            assert_eq!(calls.last(), Some(&Call::Close));
+            assert_eq!(
+                calls.iter().filter(|c| matches!(c, Call::Write(_))).count() > 1,
+                !cancel
+            );
+            assert!(commands.try_iter().next().is_none());
+        }
+    }
+
+    #[test]
     fn plays_timed_frames_pauses_and_releases_on_end() {
         let log = fake::log();
         let (tx, rx) = mpsc::channel();
@@ -862,6 +1094,7 @@ mod tests {
         audio_loop(
             &rx,
             &connect,
+            None,
             &output,
             None,
             &remote,

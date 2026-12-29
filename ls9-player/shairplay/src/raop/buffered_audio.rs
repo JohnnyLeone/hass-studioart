@@ -169,6 +169,7 @@ pub enum PlayoutCommand {
 
 /// Events for the timed-delivery thread, which owns the [`AudioSession`](crate::raop::AudioSession).
 enum TimedEvent {
+    Connected,
     Format {
         sample_rate: u32,
         channels: u8,
@@ -261,6 +262,7 @@ struct PlayoutState {
 pub(crate) struct BufferedAudioProcessor {
     /// TCP listener waiting for the iPhone to connect.
     pub(crate) listener: TcpListener,
+    pub(crate) control_peer: std::net::IpAddr,
 }
 
 impl BufferedAudioProcessor {
@@ -457,6 +459,10 @@ impl BufferedAudioProcessor {
                 }
             };
             info!(%addr, "Buffered audio client connected (timed delivery)");
+            handler.on_playback_stage("buffered_tcp");
+            if addr.ip() == self.control_peer && event_tx.send(TimedEvent::Connected).is_err() {
+                return;
+            }
             receive_loop_with_rate(
                 stream,
                 &shk,
@@ -488,9 +494,15 @@ fn timed_delivery_loop(
     let mut format_changed = true;
     // Latest anchor, replayed to a session created after it arrived.
     let mut anchor: Option<crate::raop::Anchor> = None;
+    let mut active = Some(Arc::new(()));
 
     while let Ok(event) = events.recv() {
         match event {
+            TimedEvent::Connected => {
+                if let Some(token) = &active {
+                    handler.on_buffered_connect(Arc::downgrade(token));
+                }
+            }
             TimedEvent::Format {
                 sample_rate,
                 channels,
@@ -524,12 +536,16 @@ fn timed_delivery_loop(
                 }
             }
             TimedEvent::Anchor(new) => {
+                if new.is_none() {
+                    active = None;
+                }
                 anchor = new;
                 if let Some(sess) = session.as_mut() {
                     sess.audio_anchor(new);
                 }
             }
             TimedEvent::Flush(range) => {
+                active = None;
                 if let Some(sess) = session.as_mut() {
                     sess.audio_flush_range(&range);
                 }
@@ -743,12 +759,18 @@ mod timed_tests {
     struct Log {
         inits: Vec<AudioFormat>,
         events: Vec<String>,
+        preparation: Option<std::sync::Weak<()>>,
     }
 
     struct Handler(Arc<Mutex<Log>>);
     struct Session(Arc<Mutex<Log>>);
 
     impl AudioHandler for Handler {
+        fn on_buffered_connect(&self, active: std::sync::Weak<()>) {
+            assert!(active.upgrade().is_some());
+            self.0.lock().unwrap().preparation = Some(active);
+        }
+
         fn audio_init(&self, format: AudioFormat) -> Box<dyn AudioSession> {
             self.0.lock().unwrap().inits.push(format);
             Box::new(Session(self.0.clone()))
@@ -779,6 +801,25 @@ mod timed_tests {
                 .unwrap()
                 .events
                 .push(format!("flush {:?}", r.until_rtp));
+        }
+    }
+
+    #[test]
+    fn setup_without_audio_expires_on_pause_flush_or_end() {
+        for cancel in [
+            TimedEvent::Anchor(None),
+            TimedEvent::Flush(FlushRange::default()),
+            TimedEvent::Stop,
+        ] {
+            let log = Arc::new(Mutex::new(Log::default()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(TimedEvent::Connected).unwrap();
+            tx.send(cancel).unwrap();
+            drop(tx);
+            timed_delivery_loop(rx, Arc::new(Handler(log.clone())), 44_100);
+            let log = log.lock().unwrap();
+            assert!(log.inits.is_empty());
+            assert!(log.preparation.as_ref().unwrap().upgrade().is_none());
         }
     }
 

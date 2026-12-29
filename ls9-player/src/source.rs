@@ -24,6 +24,8 @@ pub type MakeOutput<O> = Arc<dyn Fn() -> O + Send + Sync>;
 /// Core services handed to every source.
 pub struct Host<F, O> {
     pub connect_focus: ConnectFocus<F>,
+    /// Optional connection that requires consent from a paused owner.
+    pub prepare_focus: Option<ConnectFocus<F>>,
     pub make_output: MakeOutput<O>,
     /// True once the process should stop.
     pub should_stop: fn() -> bool,
@@ -34,6 +36,7 @@ impl<F, O> Clone for Host<F, O> {
     fn clone(&self) -> Self {
         Host {
             connect_focus: Arc::clone(&self.connect_focus),
+            prepare_focus: self.prepare_focus.clone(),
             make_output: Arc::clone(&self.make_output),
             should_stop: self.should_stop,
             log: self.log,
@@ -50,6 +53,7 @@ impl<F, O> Host<F, O> {
     ) -> Self {
         Host {
             connect_focus: Arc::new(connect_focus),
+            prepare_focus: None,
             make_output: Arc::new(make_output),
             should_stop,
             log,

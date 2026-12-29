@@ -40,6 +40,7 @@ where
     fn run(self: Box<Self>, host: Host<F, O>) -> Result<(), String> {
         let Host {
             connect_focus,
+            prepare_focus,
             make_output,
             should_stop,
             log,
@@ -47,6 +48,7 @@ where
         runtime::run(
             self.options,
             move || connect_focus(),
+            prepare_focus,
             move || make_output(),
             should_stop,
             log,

@@ -26,11 +26,12 @@ pub(crate) fn retry_busy<T>(
     }
 }
 
-/// Empty files on tmpfs. The kernel drops both locks on process exit.
+/// Files on tmpfs. The kernel drops the locks on process exit.
 /// Never unlink them while running: all contenders must use the same inodes.
 pub(crate) struct Lease {
-    _owner: File,
+    owner: File,
     request: File,
+    prepare: File,
     last_poll: Option<Instant>,
 }
 
@@ -68,6 +69,7 @@ impl Lease {
     pub fn acquire(dir: &Path, timeout: Duration) -> io::Result<Self> {
         let owner = Self::open_owner(dir)?;
         let request = Self::open(&dir.join("request"))?;
+        let prepare = Self::open(&dir.join("prepare"))?;
         let start = Instant::now();
         // Hold the request while waiting for the old owner to close PCM
         // and finish DisconnectMySource. A timeout drops the request too.
@@ -75,12 +77,59 @@ impl Lease {
         retry_busy(timeout.saturating_sub(start.elapsed()), || {
             owner.try_lock().map_err(Into::into)
         })?;
+        owner.set_len(0)?;
         request.unlock()?;
         Ok(Self {
-            _owner: owner,
+            owner,
             request,
+            prepare,
             last_poll: None,
         })
+    }
+
+    /// Ask only a willing paused owner. A shared request lock serializes
+    /// ordinary acquisitions without generating a normal handoff event.
+    #[cfg(any(feature = "airplay2", test))]
+    pub fn prepare(dir: &Path, timeout: Duration) -> io::Result<Self> {
+        let owner = Self::open_owner(dir)?;
+        let request = Self::open(&dir.join("request"))?;
+        request.try_lock_shared()?;
+        if owner.metadata()?.len() != 1 || owner.try_lock().is_ok() {
+            return Err(io::Error::other("no paused owner"));
+        }
+        let prepare = Self::open(&dir.join("prepare"))?;
+        prepare.try_lock()?;
+        retry_busy(timeout, || owner.try_lock().map_err(Into::into))?;
+        // A crash or unrelated release also frees the lock. Only the
+        // consenting owner sets this marker, reset on each acquisition.
+        if owner.metadata()?.len() != 2 {
+            return Err(io::Error::other("no handoff grant"));
+        }
+        owner.set_len(0)?;
+        prepare.unlock()?;
+        request.unlock()?;
+        Ok(Self {
+            owner,
+            request,
+            prepare,
+            last_poll: None,
+        })
+    }
+
+    /// The length is a tiny mailbox. 0 = unavailable, 1 = offered, 2 = granted.
+    pub fn offer_preparation(&self, offered: bool) -> io::Result<()> {
+        self.owner.set_len(u64::from(offered))
+    }
+
+    pub fn grant_preparation(&self) -> io::Result<bool> {
+        if self.owner.metadata()?.len() != 1 {
+            return Ok(false);
+        }
+        match self.prepare.try_lock_shared() {
+            Ok(()) => self.prepare.unlock().map(|()| false),
+            Err(std::fs::TryLockError::WouldBlock) => self.owner.set_len(2).map(|()| true),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
     }
 
     pub fn requested(&mut self) -> io::Result<bool> {
@@ -131,6 +180,35 @@ mod tests {
                 error
             );
         }
+    }
+
+    #[test]
+    fn preparation_requires_consent_and_release_and_cannot_evict_an_active_owner() {
+        let dir = std::env::temp_dir().join(format!("ls9-prepare-{}", std::process::id()));
+        assert!(Lease::prepare(&dir, Duration::ZERO).is_err());
+        let mut current = Lease::acquire(&dir, Duration::ZERO).unwrap();
+        assert!(Lease::prepare(&dir, Duration::ZERO).is_err());
+        current.offer_preparation(true).unwrap();
+        let next = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| Lease::prepare(&dir, Duration::from_secs(2)));
+            while !current.grant_preparation().unwrap() {
+                assert!(!waiting.is_finished());
+                assert!(!current.requested().unwrap());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!current.requested().unwrap());
+            assert!(!waiting.is_finished());
+            drop(current);
+            waiting.join().unwrap().unwrap()
+        });
+        assert!(Lease::when_idle(&dir, || ()).unwrap().is_none());
+        drop(next);
+        let mut active = Lease::acquire(&dir, Duration::ZERO).unwrap();
+        assert!(Lease::prepare(&dir, Duration::from_millis(10)).is_err());
+        assert!(!active.requested().unwrap());
+        assert!(!active.grant_preparation().unwrap());
+        drop(active);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

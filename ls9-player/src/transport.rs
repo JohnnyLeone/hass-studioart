@@ -398,6 +398,16 @@ impl<D: Driver> BinderFocus<D> {
         Ok(self)
     }
 
+    /// A speculative claim must never cause an ordinary handoff.
+    #[cfg(feature = "airplay2")]
+    pub fn with_preparation(mut self, dir: &std::path::Path) -> Result<Self, Error> {
+        self.lease = Some(
+            crate::handoff::Lease::prepare(dir, std::time::Duration::from_millis(200))
+                .map_err(|e| Error(format!("waiting for paused source: {e}")))?,
+        );
+        Ok(self)
+    }
+
     pub fn driver(&self) -> &D {
         &self.driver
     }
@@ -571,6 +581,24 @@ impl<D: Driver> BinderFocus<D> {
 }
 
 impl<D: Driver> crate::player::FocusEvents for BinderFocus<D> {
+    fn offer_preparation(&mut self, offered: bool) {
+        if let Some(lease) = &self.lease {
+            let _ = lease.offer_preparation(offered);
+        }
+    }
+
+    fn grant_preparation(&mut self) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|lease| lease.grant_preparation().unwrap_or(false))
+    }
+
+    fn handoff_requested(&mut self) -> bool {
+        self.lease
+            .as_mut()
+            .is_some_and(|lease| lease.requested().unwrap_or(true))
+    }
+
     fn serve(&mut self, timeout_ms: i32) -> Result<(), Error> {
         BinderFocus::serve(self, timeout_ms)
     }

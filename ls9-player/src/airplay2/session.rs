@@ -12,9 +12,26 @@ use shairplay::{
 
 use crate::playout::RATE;
 
+#[derive(Debug)]
+pub struct BufferedStart(pub(super) std::sync::Weak<()>);
+
+impl BufferedStart {
+    pub fn active(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+impl PartialEq for BufferedStart {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 /// Messages from the receiver to the audio loop.
 #[derive(Debug, PartialEq)]
 pub enum ToAudio {
+    /// Buffered transport only. Requires a separate paused-owner grant.
+    Buffered(BufferedStart),
     /// Wake the speaker without claiming audio focus or starting playback.
     Prepare,
     /// Stereo frames whose first frame plays at `at_us` (local Unix µs).
@@ -48,6 +65,17 @@ pub struct Handler {
 }
 
 impl AudioHandler for Handler {
+    fn on_buffered_connect(&self, active: std::sync::Weak<()>) {
+        let _ = self.tx.send(ToAudio::Buffered(BufferedStart(active)));
+    }
+
+    fn on_playback_stage(&self, stage: &'static str) {
+        (self.log)(&format!(
+            "airplay2: stage={stage} unix_us={}",
+            crate::time::unix_us()
+        ));
+    }
+
     fn on_input_format(&self, transport: &str, codec: &str, rate: u32, channels: u8) {
         (self.log)(&format!(
             "airplay2: input {transport} {codec} {rate} Hz, {channels} channel(s)"
@@ -269,6 +297,24 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn setup_markers_do_not_wake_or_claim_the_speaker() {
+        let (tx, rx) = mpsc::channel();
+        let handler = Handler {
+            tx,
+            clock: Arc::default(),
+            dacp: mpsc::channel().0,
+            log: |line| {
+                let (_, at) = line.split_once(" unix_us=").unwrap();
+                assert!(at.parse::<i64>().unwrap() > 0);
+            },
+        };
+        for stage in ["setup", "record", "buffered_setup", "buffered_tcp", "play"] {
+            handler.on_playback_stage(stage);
+        }
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
 
     fn session(clock: Option<PtpClock>) -> (Session, mpsc::Receiver<ToAudio>) {
         let (tx, rx) = mpsc::channel();

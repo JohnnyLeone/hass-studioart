@@ -93,6 +93,14 @@ pub trait Output {
 /// A focus service that delivers callbacks between calls (the Binder
 /// client does; the in-memory fake does not need to).
 pub trait FocusEvents: Focus {
+    /// Only a recent server-side pause can offer a speculative handoff.
+    fn offer_preparation(&mut self, _offered: bool) {}
+    fn grant_preparation(&mut self) -> bool {
+        false
+    }
+    fn handoff_requested(&mut self) -> bool {
+        false
+    }
     /// Serve callbacks for up to `timeout_ms`.
     fn serve(&mut self, timeout_ms: i32) -> Result<(), Error>;
     /// Callbacks received so far, oldest first.
