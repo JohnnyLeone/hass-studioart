@@ -63,6 +63,24 @@ radio unmute. The four standalone speech clips across both builds each
 drained once after the final chunk. No mid-speech refill occurred.
 The original player resumed the queue at volume 22 with its 2,000 ms lead.
 
+## Receiver supervision (2026-12-29)
+
+[Crash recovery and restarts](../ls9-player/README.md#crash-recovery-and-restarts)
+now reserve the local output before checking ALSA and bound retries per
+receiver. All ten supervisor tests passed on the A100. The race test
+used real file locks with simulated focus and PCM state. It reproduced
+the old unwanted stop on the host before the fix.
+
+On the speaker, an isolated Sendspin instance with an unusable state
+directory retried after 1, 2, 4 and 8 seconds, then stopped at 15.273 s.
+A usage error exited once. Stopping an isolated AirPlay supervisor during
+its second delay cancelled the next launch. In a separate live trial,
+SIGKILL of the idle Sendspin child led to a new child 1.001 s after exit
+detection. Music Assistant reconnected 2.021 s into that run. Stopping
+the supervisor shut the child down cleanly. The previous build was
+restored. No active playback crash or simultaneous live takeover was
+induced.
+
 ## Next steps
 
 1. The defaults are now a 1,250 ms idle lead with wake before play, and a
@@ -103,7 +121,10 @@ The original player resumed the queue at volume 22 with its 2,000 ms lead.
    [guarded preparation](LS9_SOURCES.md#guarded-buffered-preparation).
    Both live retests with the guard preserved the first frame with zero
    timing shift and returned to Sendspin without an unexpected Resume.
-   USB unmute timing was unavailable for those two runs.
+   [Three later round trips with USB](LS9_SOURCES.md#music-assistant-transfer-gaps-with-usb)
+   showed early unmute in both directions. One AirPlay deadline was
+   already past at receipt, losing 707 ms. Investigate sender clock
+   readiness and receiver clock freshness before shortening any lead.
 
 A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
 the kernel included, is encrypted and carries a signing header; only the
