@@ -14,7 +14,8 @@
 //! - `test-clip <out.wav>` writes a 9 s left/right channel check clip
 //! - `supervise <command> …` runs another command as a child and, if it
 //!   dies holding the output, claims and releases once so the controller
-//!   learns playback stopped. LS9 only
+//!   learns playback stopped. Restarts failed receivers with bounded
+//!   backoff. LS9 only
 
 use std::process::ExitCode;
 
@@ -133,13 +134,13 @@ fn speaker_command(command: &str) -> ExitCode {
 mod ls9 {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::process::ExitStatusExt;
-    use std::process::{Command, ExitCode, Stdio};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::process::{Command, ExitCode, ExitStatus, Stdio};
+    use std::sync::OnceLock;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use ls9_player::session::{self, RunOptions, ToneOptions, play_tone};
-    use ls9_player::supervisor::{Tracker, recover};
+    use ls9_player::supervisor::{Restart, RestartPolicy, Tracker, recover_if_idle};
     use ls9_player::sys::{self, AlsaOutput, LinuxBinder};
     use ls9_player::transport::BinderFocus;
     use ls9_player::wav::WavReader;
@@ -467,37 +468,72 @@ mod ls9 {
             Ok(exe) => exe,
             Err(error) => return usage_error("supervise", &error.to_string()),
         };
-        let mut child = match Command::new(exe).args(&args).stdout(Stdio::piped()).spawn() {
-            Ok(child) => child,
-            Err(error) => return usage_error("supervise", &format!("cannot start: {error}")),
-        };
-        let say = |text: &str| log(&format!("supervisor: {text}"));
+        let mut policy = RestartPolicy::default();
+        while !sys::stop_requested() {
+            let (status, uptime) = match run_child(&exe, &args) {
+                Ok(result) => result,
+                Err(error) => {
+                    say(&format!("cannot supervise child: {error}"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let stopping = sys::stop_requested()
+                || matches!(
+                    status.signal(),
+                    Some(sys::SIGTERM | sys::SIGINT | sys::SIGHUP)
+                );
+            match policy.decide(&args[0], status.code(), stopping, uptime) {
+                Restart::Stop => return ExitCode::from(status.code().unwrap_or(1) as u8),
+                Restart::Exhausted => {
+                    say("restart limit reached, leaving receiver stopped");
+                    return ExitCode::FAILURE;
+                }
+                Restart::After(delay) => {
+                    say(&format!("restarting {} in {} s", args[0], delay.as_secs()));
+                    let start = Instant::now();
+                    while start.elapsed() < delay && !sys::stop_requested() {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        ExitCode::SUCCESS
+    }
+
+    fn say(text: &str) {
+        log(&format!("supervisor: {text}"));
+    }
+
+    fn run_child(
+        exe: &std::path::Path,
+        args: &[String],
+    ) -> std::io::Result<(ExitStatus, Duration)> {
+        let mut child = Command::new(exe)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let started = Instant::now();
         say(&format!(
             "child {} running `{}`",
             child.id(),
             args.join(" ")
         ));
 
-        let tracker = Arc::new(Mutex::new(Tracker::default()));
         let reader = child.stdout.take().map(|stdout| {
-            let tracker = Arc::clone(&tracker);
             thread::spawn(move || {
+                let mut tracker = Tracker::default();
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    tracker.lock().unwrap().observe(&line);
+                    tracker.observe(&line);
                     let _ = writeln!(std::io::stdout(), "{line}");
                 }
+                tracker.held()
             })
         });
 
         let mut forwarded = false;
         let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {}
-                Err(error) => {
-                    say(&format!("wait failed: {error}"));
-                    break None;
-                }
+            if let Some(status) = child.try_wait()? {
+                break status;
             }
             if sys::stop_requested() && !forwarded {
                 say("stop signal: asking the child to stop");
@@ -506,12 +542,9 @@ mod ls9 {
             }
             thread::sleep(Duration::from_millis(50));
         };
-        if let Some(reader) = reader {
-            let _ = reader.join();
-        }
-        let held = tracker.lock().unwrap().held();
-        let code = status.and_then(|s| s.code());
-        let how = match (code, status.and_then(|s| s.signal())) {
+        let uptime = started.elapsed();
+        let held = reader.and_then(|reader| reader.join().ok().flatten());
+        let how = match (status.code(), status.signal()) {
             (Some(code), _) => format!("code {code}"),
             (None, Some(signum)) => format!("signal {signum}"),
             _ => "unknown".into(),
@@ -524,11 +557,14 @@ mod ls9 {
             thread::sleep(Duration::from_millis(250));
         }
         // Without positive confirmation that the PCM is closed, leave it alone.
-        let pcm = std::fs::read_to_string(PCM_STATUS).unwrap_or_else(|e| {
-            say(&format!("cannot check PCM status: {e}"));
-            String::new()
-        });
-        match recover(held, &pcm, || {
+        let pcm = || {
+            std::fs::read_to_string(PCM_STATUS).unwrap_or_else(|e| {
+                say(&format!("cannot check PCM status: {e}"));
+                String::new()
+            })
+        };
+        let dir = std::path::Path::new(ls9_player::transport::OUTPUT_DIR);
+        match recover_if_idle(held, dir, pcm, || {
             let mut focus = connect()?;
             // Serve the reference-count traffic before the claim.
             focus.serve(0)?;
@@ -537,11 +573,7 @@ mod ls9 {
             Ok(result) => say(&format!("recovery: {result:?}")),
             Err(error) => say(&format!("recovery failed: {error}")),
         }
-        match code {
-            Some(0) => ExitCode::SUCCESS,
-            Some(code) => ExitCode::from(code.clamp(1, 255) as u8),
-            None => ExitCode::FAILURE,
-        }
+        Ok((status, uptime))
     }
 }
 

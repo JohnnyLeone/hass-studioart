@@ -14,11 +14,49 @@
 //! the controller the stop and source-clear messages a clean exit would
 //! have sent.
 //!
-//! It recovers only when the child held the output at exit and nobody else
-//! has opened the PCM since. A claim when another renderer is playing would
-//! take the output away from it.
+//! Recovery reserves the local output before checking the PCM. Another
+//! receiver may already have the lease but not yet have opened the PCM.
 
+use crate::handoff::Lease;
 use crate::player::{Error, Focus, Reported};
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restart {
+    Stop,
+    After(Duration),
+    Exhausted,
+}
+
+/// One budget per supervised receiver. Backoff and cleanup time do not
+/// count towards the five minutes of continuous runtime needed to reset it.
+#[derive(Default)]
+pub struct RestartPolicy {
+    attempts: usize,
+}
+
+impl RestartPolicy {
+    pub fn decide(
+        &mut self,
+        command: &str,
+        code: Option<i32>,
+        stopping: bool,
+        uptime: Duration,
+    ) -> Restart {
+        if stopping || !matches!(command, "sendspin" | "airplay2") || matches!(code, Some(0 | 2)) {
+            return Restart::Stop;
+        }
+        if uptime >= Duration::from_secs(300) {
+            self.attempts = 0;
+        }
+        let Some(&seconds) = [1, 2, 4, 8].get(self.attempts) else {
+            return Restart::Exhausted;
+        };
+        self.attempts += 1;
+        Restart::After(Duration::from_secs(seconds))
+    }
+}
 
 const CLAIMED_PREFIX: &str = "state: claimed source=";
 /// Logged by the focus client after `DisconnectMySource` or
@@ -67,7 +105,7 @@ pub fn pcm_busy(status: &str) -> bool {
 pub enum Recovery {
     /// The child had released the output.
     NotNeeded,
-    /// Another renderer has the PCM open: left alone.
+    /// Another renderer owns the local output or has the PCM open.
     OutputBusy,
     /// Claimed, reported stopped and released.
     Cleared,
@@ -75,9 +113,28 @@ pub enum Recovery {
     Denied,
 }
 
+/// Never ask a new owner to yield. Check ALSA under the same lock we
+/// hold until the stale claim has been released, including on errors.
+pub fn recover_if_idle<F: Focus>(
+    held: Option<u32>,
+    dir: &Path,
+    pcm_status: impl FnOnce() -> String,
+    focus: impl FnOnce() -> Result<F, Error>,
+) -> Result<Recovery, Error> {
+    if held.is_none() {
+        return Ok(Recovery::NotNeeded);
+    }
+    let Some(_owner) =
+        Lease::try_recovery(dir).map_err(|e| Error(format!("checking output ownership: {e}")))?
+    else {
+        return Ok(Recovery::OutputBusy);
+    };
+    recover(held, &pcm_status(), focus)
+}
+
 /// Decide and, if needed, clear the stale source: claim `held`, report
 /// stopped and release. `focus` is only touched when recovery runs.
-pub fn recover<F: Focus>(
+fn recover<F: Focus>(
     held: Option<u32>,
     pcm_status: &str,
     focus: impl FnOnce() -> Result<F, Error>,
@@ -102,6 +159,86 @@ pub fn recover<F: Focus>(
 mod tests {
     use super::*;
     use crate::fake::{self, Call, FakeFocus};
+
+    #[test]
+    fn repeated_crashes_stop_until_a_new_supervisor_is_started() {
+        for receiver in ["sendspin", "airplay2"] {
+            let mut policy = RestartPolicy::default();
+            for delay in [1, 2, 4, 8] {
+                assert_eq!(
+                    policy.decide(receiver, None, false, Duration::from_secs(299)),
+                    Restart::After(Duration::from_secs(delay))
+                );
+            }
+            assert_eq!(
+                policy.decide(receiver, Some(1), false, Duration::ZERO),
+                Restart::Exhausted
+            );
+        }
+    }
+
+    #[test]
+    fn sustained_runtime_resets_backoff() {
+        let mut policy = RestartPolicy::default();
+        for (uptime, delay) in [(0, 1), (12, 2), (300, 1), (0, 2)] {
+            assert_eq!(
+                policy.decide("sendspin", Some(1), false, Duration::from_secs(uptime)),
+                Restart::After(Duration::from_secs(delay))
+            );
+        }
+    }
+
+    #[test]
+    fn no_restarts_on_stop_success_usage_error_or_one_shot_commands() {
+        let mut policy = RestartPolicy::default();
+        for (command, code, stop) in [
+            ("airplay2", None, true),
+            ("sendspin", Some(1), true),
+            ("airplay2", Some(0), false),
+            ("sendspin", Some(2), false),
+            ("tone", None, false),
+            ("play", Some(3), false),
+        ] {
+            assert_eq!(
+                policy.decide(command, code, stop, Duration::ZERO),
+                Restart::Stop
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_never_evicts_a_receiver_between_claim_and_pcm_open() {
+        let dir = std::env::temp_dir().join(format!("ls9-recovery-{}", std::process::id()));
+        let log = fake::log();
+        let mut owner = Lease::acquire(&dir, Duration::ZERO).unwrap();
+        let result = recover_if_idle(
+            Some(31),
+            &dir,
+            || "closed".into(),
+            || Ok(FakeFocus::granting(&log)),
+        );
+        assert_eq!(result, Ok(Recovery::OutputBusy));
+        assert!(log.borrow().is_empty());
+        assert!(!owner.requested().unwrap());
+        drop(owner);
+
+        let check_locked = || assert!(Lease::acquire(&dir, Duration::ZERO).is_err());
+        let result = recover_if_idle(
+            Some(31),
+            &dir,
+            || {
+                check_locked();
+                "closed".into()
+            },
+            || {
+                check_locked();
+                Ok(FakeFocus::granting(&log))
+            },
+        );
+        assert_eq!(result, Ok(Recovery::Cleared));
+        assert!(Lease::acquire(&dir, Duration::ZERO).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn tracker_follows_claim_and_release_lines() {

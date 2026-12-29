@@ -44,10 +44,9 @@ So far it contains:
   integer or 32-bit float, `WAVE_FORMAT_EXTENSIBLE`, streamed in 64 KB
   reads and converted to stereo `S32_LE`. No resampler yet: other rates
   are refused with a hint to convert (`ffmpeg -ar 48000`)
-- **crash recovery** (`src/supervisor.rs`) tracks the player's claim.
-  If the player dies holding the output, the supervisor checks that ALSA
-  reports `closed` before reclaiming and releasing the source. It skips
-  recovery if the check fails.
+- [**crash recovery**](#crash-recovery-and-restarts) (`src/supervisor.rs`)
+  checks output ownership and ALSA before clearing a stale source and
+  retries failed receivers with bounded backoff.
 - fakes for tests (`src/fake.rs`, and `src/fake_binder.rs`, which plays the
   kernel, the service manager and `mediaserver`)
 
@@ -717,13 +716,35 @@ sender. It keeps the advertised profile until restart. The player
 serializes chip access within its own process. Avoid starting a second
 session on the stock receiver during the same authentication exchange.
 
+## Crash recovery and restarts
+
+Run each receiver under its own supervisor with `ls9-player supervise
+sendspin` or `ls9-player supervise airplay2`. Stop the **supervisor**
+with SIGTERM. It forwards the signal to a running child and cancels any
+pending restart. A clean exit, a usage error (exit 2), or an intentional
+stop ends supervision. One-shot commands such as `tone` and `play` never
+repeat.
+
+After an unexpected receiver exit, the supervisor retries with the same
+arguments after 1, 2, 4 and 8 seconds. Five minutes of continuous child
+runtime resets that budget. If the fifth short run fails, the supervisor
+logs `restart limit reached` and exits with failure. Check the preceding
+error, correct the cause and start the supervisor again. A restart makes
+the receiver available again. The sender controls playback and reconnects.
+
+If a child dies while holding the output, cleanup waits 250 ms for Libre
+to release focus. It must reserve the local owner lock without asking for
+a handoff and then confirm that ALSA is closed before clearing the stale
+source. This protects the other receiver between its claim and opening
+the audio device. Stock services do not take this lock.
+
 ## Switching receivers
 
 Run both supervised commands from the same updated build. A pause keeps
 the output ready for resume until the other receiver needs it. On a
 Music Assistant transfer the old receiver releases the output before the
 new one claims it, even if the old AirPlay connection stays open. The
-two empty lock files in `/tmp/ls9-output` can stay there across restarts.
+lock files in `/tmp/ls9-output` can stay there across restarts.
 AirPlay waits for the old receiver to release its controls before waking
 the speaker. A persistently late start with no playable audio can trigger
 a one-time local delay. Look for `late startup` and `first audio` in the
@@ -793,5 +814,5 @@ speaker.
 1. Longer Sendspin sessions: find why Music Assistant closed the
    connection once; measure the output delay through the controller and the
    Kleernet partner against another Sendspin speaker.
-2. Restart policy and start at boot, after backups and with rollback
+2. Start at boot, after backups and with rollback
    (docs/LS9_USERSPACE.md).

@@ -36,6 +36,17 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// Reserve an idle output without requesting a handoff or changing
+    /// the preparation mailbox. Keep the file open through recovery.
+    pub fn try_recovery(dir: &Path) -> io::Result<Option<File>> {
+        let owner = Self::open_owner(dir)?;
+        match owner.try_lock() {
+            Ok(()) => Ok(Some(owner)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     /// Untimed AirPlay frames may wake an idle speaker, but a Wake while
     /// Sendspin is paused sends Resume to the old queue. Probe only the
     /// owner lock, never the request lock (which would cause a handoff).

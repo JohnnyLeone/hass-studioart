@@ -698,6 +698,60 @@ The USB capture ended before these transfers. The player logs establish
 digital onset timing, but cannot confirm physical unmute, acoustic sync
 or the length of the audible gap between sources.
 
+### Music Assistant transfer gaps with USB
+
+Three more round trips on the same build used Sendspin `--trace-start`
+and the receive-only A100 USB log. The largest clock half round trip was
+8.94 ms. All times below are milliseconds. The gap runs from the old
+stream's End or Flush to estimated first source PCM leaving ALSA. It
+excludes the time from the user's action to that event. USB timestamps
+mark receipt of controller messages. Neither measures acoustic silence.
+
+| Sendspin End → AirPlay | 1 | 2 | 3 |
+|---|---:|---:|---:|
+| End to sender connection | 956 | 1,022 | 1,116 |
+| Connection to buffered TCP | 396 | 393 | 393 |
+| Buffered TCP to play command | 2,595 | 2,648 | 2,742 |
+| Play command to first rendered source PCM | 206 | 191 | 194 |
+| **Total gap** | **4,153** | **4,254** | **4,444** |
+| Amplifier unmute before rendered PCM | 1,790 | 1,820 | 2,004 |
+| A100 radio unmute before rendered PCM | 1,585 | 1,616 | 1,782 |
+| Original deadline relative to play command | −503 | +190 | +193 |
+| Skipped source frames at 48 kHz | 33,952 | 0 | 0 |
+
+Derive the AirPlay render estimate from the first audio log timestamp
+plus the queue and block offset at 48 kHz. Map elapsed log time to the
+speaker clock using nearby setup, wake, claim and play timestamps.
+The `*_due` markers are deadlines and cannot calibrate log time.
+The first transfer skipped 707 ms despite a successful guarded handoff.
+Its first frame already appeared late when the anchor arrived. All
+three used zero local shift. The guard solves late output acquisition
+but cannot recover an expired timestamp without a sync tradeoff.
+
+| AirPlay Flush → Sendspin | 1 | 2 | 3 |
+|---|---:|---:|---:|
+| Flush to stream start | 1,297 | 1,281 | 1,623 |
+| Stream start to first PCM | 1,235 | 1,236 | 1,245 |
+| **Total gap** | **2,532** | **2,517** | **2,868** |
+| Amplifier unmute before PCM | 324 | 331 | 682 |
+| A100 radio unmute before PCM | 120 | 108 | 459 |
+
+Keep the 1,250 ms Sendspin lead. All returns preserved the first frame,
+with only 108 ms of radio margin in the tightest case. In the other
+direction the radio was already unmuted 1.38–1.59 s before the AirPlay
+play command. Prioritize the wait for that command.
+
+**Hypothesis to verify on the installed Music Assistant version.** The
+[development server](https://github.com/music-assistant/server/blob/dev/music_assistant/providers/airplay/stream_session.py)
+waits for audio and a receiver clock projection. Its
+[clock timeout](https://github.com/music-assistant/server/blob/dev/music_assistant/providers/airplay/constants.py)
+is 2.5 s. The [sender](https://github.com/music-assistant/airplay-cli/blob/main/src/ap2_client.c)
+uses a special path for Shairport Sync. Our RevoxA100 receiver follows
+PTP passively and sends no Delay_Req. Check the sender's clock readiness
+and audio readiness times before changing protocol behavior. Also log
+raw versus smoothed PTP offset to distinguish a stale receiver estimate
+from an early sender deadline on the first run.
+
 ## Open questions
 
 - Does shairplay pace `audio_process` at playback time or as fast as it
