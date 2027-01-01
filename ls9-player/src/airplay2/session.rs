@@ -62,6 +62,9 @@ pub struct Handler {
     /// The DACP worker, told about each sender's control server.
     pub dacp: Sender<super::dacp::Msg>,
     pub log: fn(&str),
+    /// The newest session's number. An older session ending (a format
+    /// change, a replaced connection) must not release the output.
+    pub current: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl AudioHandler for Handler {
@@ -87,7 +90,13 @@ impl AudioHandler for Handler {
             "airplay2: stream {} Hz, {} channel(s)",
             format.sample_rate, format.channels
         ));
+        let id = self
+            .current
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         Box::new(Session {
+            id,
+            current: Arc::clone(&self.current),
             tx: self.tx.clone(),
             clock: self.clock.get().cloned(),
             channels: usize::from(format.channels.max(1)),
@@ -145,6 +154,8 @@ impl AudioHandler for Handler {
 
 /// One stream: converts frames and times them with the anchor.
 pub struct Session {
+    id: u64,
+    current: Arc<std::sync::atomic::AtomicU64>,
     tx: Sender<ToAudio>,
     clock: Option<PtpClock>,
     channels: usize,
@@ -289,7 +300,9 @@ impl AudioSession for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.tx.send(ToAudio::Ended);
+        if self.current.load(std::sync::atomic::Ordering::SeqCst) == self.id {
+            let _ = self.tx.send(ToAudio::Ended);
+        }
     }
 }
 
@@ -309,6 +322,7 @@ mod tests {
                 let (_, at) = line.split_once(" unix_us=").unwrap();
                 assert!(at.parse::<i64>().unwrap() > 0);
             },
+            current: Arc::default(),
         };
         for stage in ["setup", "record", "buffered_setup", "buffered_tcp", "play"] {
             handler.on_playback_stage(stage);
@@ -319,6 +333,8 @@ mod tests {
     fn session(clock: Option<PtpClock>) -> (Session, mpsc::Receiver<ToAudio>) {
         let (tx, rx) = mpsc::channel();
         let s = Session {
+            id: 1,
+            current: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             tx,
             clock,
             channels: 2,
@@ -330,6 +346,18 @@ mod tests {
             last_timing: None,
         };
         (s, rx)
+    }
+
+    #[test]
+    fn only_the_newest_session_ending_releases_the_output() {
+        let (old, rx) = session(None);
+        // A newer session started (format change, replaced connection).
+        old.current.store(2, std::sync::atomic::Ordering::SeqCst);
+        drop(old);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let (newest, rx) = session(None);
+        drop(newest);
+        assert_eq!(rx.try_recv(), Ok(ToAudio::Ended));
     }
 
     /// A clock whose master time equals local time plus `offset` ns.

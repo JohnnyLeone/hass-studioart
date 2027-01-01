@@ -24,6 +24,13 @@ const BLOCK_FRAMES: usize = 1024;
 pub const HOLD_AFTER_PAUSE: Duration = Duration::from_secs(240);
 /// Wake the speaker this long before claiming the output (measured for
 /// Sendspin's starts: the controller needs it to unmute in time).
+/// A stream whose audio has drained and that sent nothing for this long
+/// is treated as ended (the sender left without a teardown).
+const STREAM_IDLE: Duration = if cfg!(test) {
+    Duration::from_millis(600)
+} else {
+    Duration::from_secs(10)
+};
 const WAKE_SETTLE: Duration = Duration::from_millis(400);
 
 pub struct Options {
@@ -122,11 +129,14 @@ where
     M: Fn() -> O,
 {
     let address = mdns::local_ipv4().map_err(|e| format!("network: {e}"))?;
+    // Only the speaker's name is read from its updates; the channel is
+    // dropped after, so later pushes are discarded instead of queued.
     let (update_tx, updates) = mpsc::channel();
     let speaker = options.speaker_host.as_deref().map(|host| {
         let tx = update_tx.clone();
         Speaker::start(host, move |u| drop(tx.send(u)), log)
     });
+    drop(update_tx);
     let name = match (&options.name, &speaker) {
         (Some(name), _) => name.clone(),
         (None, Some(_)) => speaker_name(&updates, Duration::from_secs(3)).map_or_else(
@@ -135,6 +145,7 @@ where
         ),
         (None, None) => "LS9 AirPlay".into(),
     };
+    drop(updates);
     if name.is_empty() || name.len() > 50 {
         return Err(format!("name must be 1-50 bytes: {name:?}"));
     }
@@ -150,6 +161,7 @@ where
         clock: Arc::clone(&clock),
         dacp: remote.clone(),
         log,
+        current: Arc::default(),
     });
     let signer = options
         .mfi_bus
@@ -442,6 +454,8 @@ fn audio_loop<F, O, C, M>(
     let mut timing = StartTiming::default();
     let mut woke = None;
     let mut paused_since: Option<Instant> = None;
+    // When the last frames arrived, for the idle watchdog.
+    let mut last_frames = Instant::now();
     // Who paused: a sender's pause ends with its next frames; the
     // speaker's own pause (touch, app, Home Assistant) only with its resume.
     let mut paused_by_speaker = false;
@@ -536,6 +550,7 @@ fn audio_loop<F, O, C, M>(
                     }
                 }
                 ToAudio::Frames { at_us, frames } => {
+                    last_frames = Instant::now();
                     if yielded
                         || frames.is_empty()
                         || preempted.as_ref().is_some_and(BufferedStart::active)
@@ -589,6 +604,9 @@ fn audio_loop<F, O, C, M>(
                     yielded = false;
                     pending = None;
                     streaming = false;
+                    // The sender confirmed the pause (perhaps the speaker's,
+                    // sent over DACP): its next frames are a resume.
+                    paused_by_speaker = false;
                     if let Some(p) = player.as_mut().filter(|p| p.state() == State::Playing) {
                         p.handle(Event::Control(Control::Pause));
                         paused_since = Some(Instant::now());
@@ -662,12 +680,30 @@ fn audio_loop<F, O, C, M>(
                 if paused_since.is_some_and(|t| t.elapsed() > hold_after_pause) {
                     log("airplay2: paused too long; releasing the output");
                     paused_since = None;
+                    // A sender that ignored the pause must not reclaim the
+                    // output with its next frames.
+                    yielded = streaming;
+                    streaming = false;
+                    timing.finish(&mut playout, "hold expired", log);
                     p.stop();
                 }
                 result
             }
             State::Idle => Ok(()),
         };
+        // A sender that vanished without a teardown (out of Wi-Fi range)
+        // leaves no Ended: release once its audio has drained and nothing
+        // new arrived for a while.
+        if streaming
+            && p.state() == State::Playing
+            && playout.queued_frames() == 0
+            && last_frames.elapsed() > STREAM_IDLE
+        {
+            log("airplay2: the sender stopped sending; releasing the output");
+            streaming = false;
+            timing.finish(&mut playout, "stream dried up", log);
+            p.stop();
+        }
         for event in p.focus_mut().take_events() {
             if priming.is_some() {
                 // Wake echoes must not issue transport commands to either queue.
@@ -695,11 +731,19 @@ fn audio_loop<F, O, C, M>(
                     }
                 }
                 // The speaker's controls steer the sender (DACP).
-                Event::Control(Control::Pause | Control::Stop) => {
+                Event::Control(Control::Pause) => {
                     if p.state() == State::Playing {
                         paused_by_speaker = true;
                         paused_since = Some(Instant::now());
                     }
+                    send(Command::Pause);
+                }
+                Event::Control(Control::Stop) => {
+                    // Stopped on the speaker: ignore this stream's frames
+                    // until the sender pauses, ends or starts anew.
+                    yielded = streaming;
+                    streaming = false;
+                    timing.finish(&mut playout, "stopped on the speaker", log);
                     send(Command::Pause);
                 }
                 Event::Control(Control::Resume) => {
@@ -756,6 +800,7 @@ fn audio_loop<F, O, C, M>(
 mod tests {
     use super::*;
     use crate::fake::{self, FakeFocus, FakeOutput};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -1114,5 +1159,166 @@ mod tests {
         );
         assert!(calls.contains(&Call::Report(Reported::Paused)), "{calls:?}");
         assert!(calls.contains(&Call::Release), "{calls:?}");
+    }
+
+    /// A focus service whose speaker controls the test injects.
+    struct Scripted(FakeFocus, Arc<Mutex<Vec<Event>>>);
+
+    impl crate::player::Focus for Scripted {
+        fn request(&mut self, source: u32) -> Result<bool, Error> {
+            self.0.request(source)
+        }
+        fn report(&mut self, state: crate::player::Reported) -> Result<(), Error> {
+            self.0.report(state)
+        }
+        fn release(&mut self) {
+            self.0.release();
+        }
+        fn notify_stopped(&mut self) {
+            self.0.notify_stopped();
+        }
+    }
+
+    impl FocusEvents for Scripted {
+        fn serve(&mut self, _timeout_ms: i32) -> Result<(), Error> {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        }
+        fn take_events(&mut self) -> Vec<Event> {
+            std::mem::take(&mut *self.1.lock().unwrap())
+        }
+    }
+
+    fn audio(ms: usize) -> ToAudio {
+        ToAudio::Frames {
+            at_us: unix_us() + 50_000,
+            frames: vec![[1, 1]; 48 * ms],
+        }
+    }
+
+    /// Run the loop while `script` feeds it, and return the backend calls.
+    fn scripted(
+        stop: &'static AtomicBool,
+        should_stop: fn() -> bool,
+        log_line: fn(&str),
+        script: impl FnOnce(&mpsc::Sender<ToAudio>, &Mutex<Vec<Event>>) + Send + 'static,
+    ) -> Vec<crate::fake::Call> {
+        let log = fake::log();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let injected = Arc::clone(&events);
+        let sender = std::thread::spawn(move || {
+            // Stop the loop even when the script's assertion fails.
+            struct StopOnExit(&'static AtomicBool);
+            impl Drop for StopOnExit {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _stop = StopOnExit(stop);
+            script(&tx, &injected);
+        });
+        let l = log.clone();
+        let connect = move || Ok(Scripted(FakeFocus::granting(&l), Arc::clone(&events)));
+        let l = log.clone();
+        let output = move || FakeOutput::new(&l);
+        let (remote, _commands) = mpsc::channel();
+        audio_loop(
+            &rx,
+            &connect,
+            None,
+            &output,
+            None,
+            &remote,
+            DEFAULT_SOURCE,
+            HOLD_AFTER_PAUSE,
+            should_stop,
+            log_line,
+        );
+        sender.join().unwrap();
+        log.borrow().clone()
+    }
+
+    fn sleep(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    /// Stream like a sender: 100 ms of audio every 100 ms.
+    fn stream(tx: &mpsc::Sender<ToAudio>, ms: u64) {
+        for _ in 0..ms / 100 {
+            tx.send(audio(100)).unwrap();
+            sleep(100);
+        }
+    }
+
+    #[test]
+    fn the_sender_resumes_after_confirming_a_speaker_pause() {
+        use crate::fake::Call;
+        use crate::player::Reported;
+        static STOP_RESUME: AtomicBool = AtomicBool::new(false);
+        let calls = scripted(
+            &STOP_RESUME,
+            || STOP_RESUME.load(Ordering::SeqCst),
+            quiet,
+            |tx, events| {
+                stream(tx, 600);
+                events.lock().unwrap().push(Event::Control(Control::Pause));
+                sleep(100);
+                tx.send(ToAudio::Paused).unwrap(); // the sender confirms (DACP)
+                sleep(100);
+                stream(tx, 400); // resumed on the phone
+            },
+        );
+        let paused = calls
+            .iter()
+            .position(|c| *c == Call::Report(Reported::Paused))
+            .expect("paused");
+        assert!(
+            calls[paused..].contains(&Call::Report(Reported::Playing)),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_speaker_stop_does_not_reclaim_for_the_same_stream() {
+        use crate::fake::Call;
+        static STOP_STOP: AtomicBool = AtomicBool::new(false);
+        let calls = scripted(
+            &STOP_STOP,
+            || STOP_STOP.load(Ordering::SeqCst),
+            quiet,
+            |tx, events| {
+                stream(tx, 600);
+                events.lock().unwrap().push(Event::Control(Control::Stop));
+                stream(tx, 500); // the sender ignored the pause
+                sleep(300);
+            },
+        );
+        let claims = calls
+            .iter()
+            .filter(|c| matches!(c, Call::Request(_)))
+            .count();
+        assert_eq!(claims, 1, "{calls:?}");
+    }
+
+    #[test]
+    fn a_vanished_sender_releases_the_output_after_its_audio_drains() {
+        static STOP_IDLE: AtomicBool = AtomicBool::new(false);
+        static RELEASED: AtomicBool = AtomicBool::new(false);
+        scripted(
+            &STOP_IDLE,
+            || STOP_IDLE.load(Ordering::SeqCst),
+            |line| {
+                if line.contains("the sender stopped sending") {
+                    RELEASED.store(true, Ordering::SeqCst);
+                }
+            },
+            |tx, _| {
+                tx.send(audio(100)).unwrap();
+                sleep(1500); // no teardown, no more frames
+                // Released by the watchdog while the loop still runs.
+                assert!(RELEASED.load(Ordering::SeqCst));
+            },
+        );
     }
 }

@@ -700,8 +700,15 @@ FairPlay, which iPhones require) with timed delivery
 - The speaker's controls reach the sender over DACP: the sender's control
   server comes from its RTSP headers and an mDNS SRV lookup, and the
   speaker's pause, resume, next, previous and volume changes go there.
-  A pause on the speaker stays until the speaker resumes. Tested with an
-  iPhone and Music Assistant.
+  A pause on the speaker stays until the speaker resumes, or until the
+  sender confirms it and then resumes from the phone. A stop on the
+  speaker ends this stream for the receiver. Volume changes in quick
+  succession go to the sender as the newest value only. Tested with an
+  iPhone and Music Assistant (before the 2027-01-01 hardening).
+- A sender that disappears without a teardown (out of Wi-Fi range) is
+  detected when its audio has drained and nothing arrived for 10 s; the
+  output is then released. AirPlay 1 requests are refused: this receiver
+  plays AirPlay 2 only.
 - It advertises model `RevoxA100` and manufacturer `Revox`. The receiver
   checks the A100's MFi coprocessor on startup.
 
