@@ -161,12 +161,19 @@ boot. Disabled and restored boots were simulated. Verify independent
 rollback before changing the setting. Physical radio reacquisition by
 the Rust host remains untested.
 
-The [boot watchdog rehearsal](LS9_BT_ROLLBACK.md#boot-watchdog-rehearsal)
-verified mode 3 twice through fresh Binder connections in RAM. SSH
-launched the reader. The stock watchdog is disabled. Firmware replay
-confirmed explicit launch of a synthetic service up to the executable
-boundary. Unattended cold start and persistent restore remain unproven.
-The setter was tested only with a simulated store.
+The [startup supervisor](LS9_BT_ROLLBACK.md#startup-supervisor-rehearsal)
+verified stock mode in 1,007 ms on three RAM-only runs and preserved
+the modeled two-second delay. A simulated hang timed out in 2,506 ms.
+Use a foreground check because the LS9 shell lost a completed job's
+status across a sleep. SSH launched the rehearsals on a running A100.
+The stock watchdog is disabled. Unattended cold start and persistent
+restore remain unproven. The setter was tested only with a simulated store.
+
+The [offline LS9 boot replay](LS9_BT_ROLLBACK.md#offline-ls9-boot-replay)
+ran the p3957 init parser and dispatcher through 100 commands. Both
+healthy trials reached the handler's Bluetooth setup after the supervisor
+returned. Five fault cases held the modeled launcher. The independent
+boot-complete marker still appeared. No live boot was attempted.
 
 ## Next steps
 

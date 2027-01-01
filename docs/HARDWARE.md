@@ -2729,7 +2729,13 @@ and a search for known formats (zImage, uImage, gzip, Android boot, FDT).
 | Post-bootloader (U-Boot, `683db813…`) | `mtd2` | uniform up to its fill bytes (256 KiB) | header only |
 | Kernel (`683db813…`) | `mtd7` at `0x20000` | chi-square **255** over 4.85 MB, neighbour correlation −0.0009 | header only |
 | Initrd | `mtd7` at `0x4E0000` | plain gzip (chi-square 111 413) | **no signed-object header** |
-| Image table | `mtd7` at `0x0` | — | **plain**: kernel load address `0x02008000`, object and initrd sizes, initrd load address, and the full kernel command line (`console=ttyS0,115200 root=/dev/mtdblock9 rootfstype=squashfs ro … mtdparts=…`) |
+| Image table | `mtd7` at `0x0` | — | Kernel load address `0x02008000`, object and initrd sizes, initrd load address and the command line including `root=/dev/mtdblock9 rootfstype=squashfs rw root_part_name=rootfs init=/sbin/init` |
+
+Both saved slots and the network update carry those arguments. The
+`rw` token in the header does not make the running SquashFS writable.
+The [offline boot replay](LS9_BT_ROLLBACK.md#offline-ls9-boot-replay)
+checks the three initrd inventories and the root filesystem's
+`/sbin/init` symlink.
 
 Every code stage, U-Boot and the kernel included, is encrypted, and each
 carries the signed-object header with its key identifier. A self-built kernel

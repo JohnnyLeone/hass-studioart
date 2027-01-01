@@ -2,9 +2,14 @@
  * LS9 p3957 only. Local Binder lookups and two fixed read operations.
  * No listener, network, settings writer, shell utility or reboot action.
  */
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "binder.h"
@@ -73,8 +78,87 @@ static int sample(void)
     return mode;
 }
 
+/* Only the supervisor's own child talks to Binder. Never signal a service. */
+static int probe(void)
+{
+    alarm(3);  /* secondary bound if the supervising process exits */
+    int mode = sample();
+    for (int i = 0; mode == UNAVAILABLE && i < 10; ++i) {
+        if (nanosleep(&(struct timespec){0, 100000000}, NULL))
+            return 1;
+        mode = sample();
+    }
+    if (mode < 0 || nanosleep(&(struct timespec){1, 0}, NULL) || sample() != mode)
+        return 1;
+    return mode == 3 ? 0 : 10;
+}
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now))
+        return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int supervise(void)
+{
+    /* Replace the simulated two-second sleep in the foreground. p3957 ash
+     * loses a completed background job's status across a foreground sleep. */
+    enum { MIN_MS = 2000, DEADLINE_MS = 2500 };
+    const int64_t start = monotonic_ms();
+    if (start < 0 || signal(SIGCHLD, SIG_DFL) == SIG_ERR)
+        return 1;
+    pid_t pid = fork();
+    if (pid < 0)
+        return 1;
+    if (pid == 0)
+        _exit(probe());
+
+    int status, result = 1, reaped = 0;
+    int64_t now, probe_ms = -1;
+    for (;;) {
+        if (!reaped) {
+            pid_t done = waitpid(pid, &status, WNOHANG);
+            if (done < 0 && errno != EINTR)
+                return 1;
+            reaped = done == pid;
+        }
+        now = monotonic_ms();
+        if (reaped && probe_ms < 0 && now >= start)
+            probe_ms = now - start;
+        if (now < start || now - start >= DEADLINE_MS) {
+            if (!reaped) {
+                kill(pid, SIGKILL);
+                /* Never wait indefinitely for a stuck kernel call. */
+                waitpid(pid, &status, WNOHANG);
+            }
+            if (now >= start)
+                result = 124;
+            break;
+        }
+        if (reaped && now - start >= MIN_MS) {
+            if (WIFEXITED(status)) {
+                int code = WEXITSTATUS(status);
+                if (code == 0 || code == 10)
+                    result = code;
+            }
+            break;
+        }
+        long ms = reaped ? MIN_MS - (now - start) : 10;
+        nanosleep(&(struct timespec){ms / 1000, (ms % 1000) * 1000000}, NULL);
+    }
+    printf("rehearsal check=%s probe_ms=%lld elapsed_ms=%lld\n",
+           result == 0 ? "stock" : result == 10 ? "disabled" :
+           result == 124 ? "timeout" : "unknown",
+           (long long)probe_ms, (long long)(now < start ? -1 : now - start));
+    return result;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--supervise"))
+        return supervise();
     int boot = argc == 2 && !strcmp(argv[1], "--boot-check");
     if (argc != 1 && !boot)
         return 2;

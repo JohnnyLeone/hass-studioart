@@ -1,6 +1,8 @@
 /* Compile alone. Run the real CLI against a synthetic clock and Binder service.
  * No driver, files, service registration, network or firmware required. */
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <stdlib.h>
 #define main check_main
 #define sleep fake_sleep
 #define alarm fake_alarm
@@ -28,6 +30,13 @@ unsigned fake_sleep(unsigned seconds)
 struct binder_state *binder_open(unsigned size)
 {
     assert(size && limit && *script);
+    if (*script == '!')
+        raise(SIGTERM);
+    if (*script == '~')
+        for (;;)
+            pause();  /* the parent must bound a hung read */
+    if (*script == 'x')
+        _exit(42);
     reads = 0;
     return (struct binder_state *)&handle;
 }
@@ -119,8 +128,13 @@ static void run(const char *samples, int expected)
     assert(!*script && !limit && elapsed + 1 == strlen(samples));
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--supervise")) {
+        script = getenv("SIMULATED_READS");
+        assert(script);
+        return check_main(argc, argv);
+    }
     run("33", 0);
     run("---00", 10);
     run("--------------33", 0);
