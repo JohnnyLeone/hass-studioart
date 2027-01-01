@@ -197,6 +197,9 @@ fn encrypted_phone_to_stereo_and_cleanup() {
     event(&mut s, 5, &[0, HANDLE, 0, 19]).unwrap();
     assert_eq!(s.state(), State::Closed);
     assert_eq!(s.next_packet(), None);
+    // Media still in flight after the close is dropped, not a failure.
+    let late = [2, HANDLE, 0x20, 4, 0, 0, 0, 0x41, 0];
+    assert_eq!(s.receive(&late, 1, 123456), Ok(()));
 }
 
 #[test]

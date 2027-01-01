@@ -122,8 +122,13 @@ pub(super) fn send(channel: &mut impl Write, packet: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// One H4 command followed by a matching Command Complete. The LS9
-/// backend supplies packet I/O with bounded waits.
+/// Unrelated packets skipped while waiting for a command's completion:
+/// after a link closes, Disconnection Complete, Number of Completed Packets
+/// and late media can still be queued ahead of it.
+const MAX_SKIPPED: usize = 64;
+
+/// One H4 command followed by its Command Complete, skipping other events
+/// and ACL data. The LS9 backend supplies packet I/O with bounded waits.
 fn command<const N: usize>(
     channel: &mut (impl Read + Write),
     opcode: u16,
@@ -133,15 +138,27 @@ fn command<const N: usize>(
     let mut packet = vec![1, a, b, params.len() as u8];
     packet.extend(params);
     send(channel, &packet)?;
-    let mut event = [0; 258];
-    let len = channel.read(&mut event)?;
-    if let [4, 0x0e, size, credits, lo, hi, 0, body @ ..] = &event[..len]
-        && *size as usize == N + 4
-        && *credits > 0
-        && (*lo, *hi) == (a, b)
-        && let Ok(data) = body.try_into()
-    {
-        return Ok(data);
+    let mut event = [0; 1100];
+    for _ in 0..=MAX_SKIPPED {
+        let len = channel.read(&mut event)?;
+        match &event[..len] {
+            [4, 0x0e, size, credits, lo, hi, 0, body @ ..]
+                if (*lo, *hi) == (a, b) && *size as usize == N + 4 && *credits > 0 =>
+            {
+                if let Ok(data) = body.try_into() {
+                    return Ok(data);
+                }
+                break;
+            }
+            // Our opcode completing with an error status, or a failed
+            // Command Status for it.
+            [4, 0x0e, _, _, lo, hi, ..] | [4, 0x0f, _, _, _, lo, hi, ..]
+                if (*lo, *hi) == (a, b) =>
+            {
+                break;
+            }
+            _ => {}
+        }
     }
     Err(io::Error::other("unexpected HCI command completion"))
 }
@@ -258,6 +275,31 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn reset_skips_events_queued_after_a_closed_link() {
+        let mut wire = Wire {
+            replies: [
+                vec![4, 0x05, 4, 0, 0x01, 0x00, 0x13], // Disconnection Complete
+                vec![4, 0x13, 5, 1, 0x01, 0x00, 2, 0], // Number of Completed Packets
+                vec![2, 0x01, 0x20, 4, 0, 0, 0, 0x41, 0], // late media
+                vec![4, 0x0e, 4, 1, 0x03, 0x0c, 0],    // Reset complete
+            ]
+            .into(),
+            ..Wire::default()
+        };
+        reset(&mut wire).unwrap();
+        assert_eq!(wire.requests, [1, 0x03, 0x0c, 0]);
+    }
+
+    #[test]
+    fn reset_reports_an_error_status() {
+        let mut wire = Wire {
+            replies: [vec![4, 0x0e, 4, 1, 0x03, 0x0c, 0x1f]].into(),
+            ..Wire::default()
+        };
+        assert!(reset(&mut wire).is_err());
     }
 
     const ACK: &[u8] = &[0, 0, 2, 0, 3, 1, 0x27, 0xac, 0, 0];
