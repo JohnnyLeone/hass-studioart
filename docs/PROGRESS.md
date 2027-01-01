@@ -161,6 +161,11 @@ boot. Disabled and restored boots were simulated. Verify independent
 rollback before changing the setting. Physical radio reacquisition by
 the Rust host remains untested.
 
+The [local settings diagnostic](LS9_BT_ROLLBACK.md#local-recovery-without-luci)
+verified mode 3 through Binder by name and ID on four runs. It needed
+SSH for launch. An unattended launch after boot and a persistent restore
+remain unproven. The setter was tested only with a simulated store.
+
 ## Next steps
 
 1. The defaults are now a 1,250 ms idle lead with wake before play, and a
