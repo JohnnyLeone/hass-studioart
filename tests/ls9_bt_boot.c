@@ -112,7 +112,17 @@ int binder_call(struct binder_state *bs, struct binder_io *msg, struct binder_io
     else
         assert(code == 2 && msg->data - msg->data0 == 4 &&
                !memcmp(msg->data0, "\104\0\0\0", 4));
-    data[4] = *script == '?' ? (code == 1 ? '3' : '0') : *script;
+    if (*script == '@') {
+        /* Offline replay only. Ask the parent for a fresh emulated getter. */
+        printf("read %u\n", code);
+        fflush(stdout);
+        int value = getchar();
+        if (value == EOF)
+            return -1;
+        data[4] = (char)value;
+    } else {
+        data[4] = *script == '?' ? (code == 1 ? '3' : '0') : *script;
+    }
     reply->data = data;
     reply->offs_avail = 0;
     reply->data_avail = sizeof(data);

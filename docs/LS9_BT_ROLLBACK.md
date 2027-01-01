@@ -228,8 +228,8 @@ the handler at `0x10fb6`, stubbed listener setup and stopped at its
 Bluetooth singleton call. The matching library replay continued from
 `instance()` through both mode reads and stopped before the driver.
 
-Mode 0, inconsistent reads, an unpublished service, a terminated reader
-and a hang each held the modeled launcher. The independent completion
+Without a pending restore, mode 0, inconsistent reads, an unpublished service,
+a terminated reader and a hang each held the modeled launcher. The independent completion
 marker appeared in every case. A separate offline ARMv7 run with the
 matching LS9 shell, synthetic Binder and printed service milestones
 also preserved the order for immediate and delayed success, and held
@@ -239,6 +239,40 @@ on mode 0, changed mode and timeout.
 The hold exists only in the offline test. An actual trial still needs
 an independently verified way to return to stock and a test of
 cold-boot readiness and control health.
+
+### Automatic restoration in the emulator
+
+The [boot replay](../tests/ls9_boot_replay.py) accepts a single pending
+trial with a saved stock `BT_CONTROLLER` value of `3`. The real C
+supervisor remains read-only. Its synthetic Binder requests use the same
+in-memory setting as the emulated firmware getter and setter.
+
+1. If the supervisor verifies stock mode, continue without writing.
+   Only a stable disabled result (10) can trigger a restore.
+2. Consume the attempt before any further I/O. Read the setting again by
+   name and ID `0x44`. Both must still say `0` before writing `3` once.
+3. Check both the dispatch and store results. An explicit error holds
+   startup. After success or a missing reply, run the supervisor again.
+   Both pairs of reads, one second apart, must report `3` to resume.
+
+Run the restore cases with the same prerequisites as the boot replay.
+The policy tests also run without private firmware.
+
+```sh
+python -m pytest -q -s tests/test_ls9_bt_lifecycle.py -k restore
+```
+
+The native and ARMv7 supervisor builds passed all eight scenarios. A
+successful write and a write with a lost reply both resumed startup
+at about 23 s with fresh markers. Verification added about two seconds,
+excluding setter latency. Every launch request from `mediaserver` onward
+kept its stock order and spacing. A lost request, ignored write, changed
+value, conflicting reads, read timeout or store error held startup.
+
+On a second simulated boot with the same trial, retained mode `3` started
+normally. Reversion to `0` held startup without another write. The trial
+state and setting exist only in memory. This does not establish flash
+durability, unattended recovery on the A100 or physical radio readiness.
 
 ### Firmware evidence and remaining work
 
