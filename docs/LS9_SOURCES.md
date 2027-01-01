@@ -752,6 +752,804 @@ and audio readiness times before changing protocol behavior. Also log
 raw versus smoothed PTP offset to distinguish a stale receiver estimate
 from an early sender deadline on the first run.
 
+## Stock A100 Bluetooth negotiation (2026-12-30)
+
+The stock receiver on LS9 build 3957 offered the iPhone **one SBC sink**.
+The phone had no AAC option. A receive-only observer on the A100 followed
+AVDTP during a reconnect with the existing pairing. It logged codec
+fields and packet statistics only. No persistent changes were made.
+
+| Exchange | Observation |
+|---|---|
+| Discover | One available sink, SEID 1 |
+| Get Capabilities for SEID 1 | SBC `3f ff 02 fa`, bitpool 2–250 |
+| Set Configuration from iPhone, accepted by A100 | SBC `21 15 02 35`, bitpool 2–53 |
+| Media | 44.1 kHz joint stereo, 16 blocks, 8 subbands, loudness allocation, bitpool 53 |
+
+The first frame header in each of 1,647 packets gave the same bitpool.
+Every media payload length matched the frame count times 119 bytes
+(13,176 frames total). The encoded rate was
+`119 × 8 × 44100 / (16 × 8) = 327993.75 bit/s`, excluding transport
+overhead. This matches the [Bluetooth SIG high-quality SBC setting, Table 4.7 and Appendix B.9](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/a2dp_v1-4-1_1752513648/A2DP_v1.4.1/out/en/index-en.html).
+Raising the receiver's advertised maximum would not raise the phone's
+chosen maximum here.
+
+### Why the AAC decoder stayed unused
+
+The live `bluetooth.default.so` matched all three extracted images
+(SHA-256 prefix `9dc82582a5ecbe4b`). In the Thumb registration path:
+
+- The load at `0xb66fe` resolves through `0x1c04fc` to `bta_av_a2d_cos`.
+  The first callback is `bta_av_co_audio_init` at `0x8a150`.
+- The registration calls at `0xb67f2` and `0xb6874` pass indices 1 and
+  2. Index 1 uses `bta_av_co_sbc_sink_caps` at `0x1ab1be` and builds
+  the exact SBC fields seen above. Index 2 returns failure before a
+  second stream can be registered.
+- A separate table, `bta_avk_a2d_cos`, has an initializer at `0x90e38`
+  that can build AAC capabilities. The active path does not use it.
+  The `AUDIOFORMAT` handler in `libbluetooth.so` reads the current
+  format and sends a LUCI `0xd1` reply (`0x1296a–0x129ca`).
+  No codec selection setting was found.
+
+The [independent receiver](#aac-lc-negotiation-and-decoding) advertises
+a second endpoint. The stock service on the A100 still owns Bluetooth
+and continues to offer only SBC.
+
+### Independent Bluetooth receiver
+
+Keep the stock receiver as the
+reference for pairing, controls, gain, timing and reconnection. A change
+to the stock AAC registration would still leave us dependent on the
+vendor stack and would tell us little about controlling the radio.
+
+The opt-in `bluetooth` feature builds the [receiver](../ls9-player/src/bluetooth.rs).
+`SbcConfig::parse` takes the negotiated Media Codec value. Pass complete,
+unfragmented media payloads after RTP removal to [`SbcDecoder::push`](../ls9-player/src/bluetooth/decoder.rs).
+It checks frame boundaries, parameters, bitpool and SBC header/side
+information CRCs for the whole packet before advancing the filters.
+The bitpool can change between frames.
+
+The decoder feeds the existing 48 kHz stereo S32_LE `Playout` queue.
+48 kHz input bypasses resampling. At 44.1 kHz a [96-tap converter](../ls9-player/src/bluetooth/rate.rs)
+keeps phase and history between packets, with 48 input samples (1.09 ms)
+of lookahead. Call `finish` once to drain it at a clean end. Deadlines
+use the first timestamp plus the cumulative output sample count. Start
+a new decoder after a discontinuity. A future transport must still
+handle sender clock drift and packet timing.
+
+The SBC codec uses only the Rust standard library. The stock stack still owns
+the [88W8887 radio](HARDWARE.md), pairing, negotiation and remote controls.
+Enabling this feature alone leaves live Bluetooth playback unchanged.
+
+#### Exclusive Bluetooth startup
+
+The target is one Bluetooth host on the existing Marvell driver and
+controller firmware. Leave `MessageBoxHandler` running for shared speaker
+controls. Starting a second host against the live stock stack or restarting
+the handler to free the controller would risk another loss of controls.
+
+The opt-in player build has two separate LS9 diagnostics.
+
+| Command | Behavior |
+|---|---|
+| `bluetooth-check` | Read the stock setting first. Refuse unless it explicitly reports zero. Check for one shared handler, no stock HCI worker, idle PCM, both control listeners and exactly one down controller at index 0. Never bind |
+| `bluetooth-probe` | After the same checks, request the exclusive [HCI user channel](https://manpages.debian.org/unstable/libbluetooth-dev/hci.7.en.html) once. Recheck services, read [local version and buffer sizes](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html) and release the descriptor. Verify the idle state on success |
+
+Neither command changes the setting, loads a driver, starts discovery,
+reads bonds or pairs. The supervisor rejects both commands. The
+[ownership code](../ls9-player/src/bluetooth/controller.rs) uses a simulated
+radio in tests. The [LS9 backend](../ls9-player/src/sys/bluetooth.rs)
+reads the setting over loopback LUCI. It fails closed if the value
+cannot be confirmed. See the [rollback rehearsal](LS9_BT_ROLLBACK.md).
+
+On 2026-12-31 the temporary ARMv7 build ran `bluetooth-check` on an
+idle A100. It reported `BT_CONTROLLER=3` and exited with status 1 before
+opening an HCI socket. The shared handler and LUCI PIDs stayed unchanged.
+Before and after the check, the stock HCI worker and local BLE connection
+were present, LUCI anonymous memory was 956 KiB and both control paths
+reported volume 20. The temporary binary was removed. The exclusive
+probe has only been tested against a simulated controller.
+
+**Candidate persistent change, awaiting approval.** The proposed boot test
+changes only `BT_CONTROLLER` (NV item `0x44`) from 3 to 0 and requires a
+reboot. Stock Bluetooth would be unavailable. Its initialization also
+loads `bt8xxx`, so the radio may be absent. A reboot alone would keep
+the new value. Before writing, verify a recovery route independent of
+LUCI and the temporary player, including the ability to restore 3 and
+reboot if network controls fail. Temporary SSH does not survive a reboot.
+Keep the original pairing database untouched and avoid pairing the phone
+during the trial. Check the two control interfaces and watch LUCI memory
+for at least 15 minutes after boot before attempting a radio bind.
+
+#### RAM-only iPhone trial on p3957
+
+**No verified handover of the built-in controller yet.** With the A100
+idle, two reads returned mode 3. The stock HCI worker, local BLE peer
+and both speaker controls were present. Linux exposed only `hci0` and
+the `bt8xxx` module. USB interfaces used `hub`, `cdc_ether` and `usbhid`.
+Neither a registered USB Bluetooth driver nor a second controller was
+visible. The [rear service USB](HARDWARE.md#a100-usb-boot-evidence)
+connects to the A100 controller console. No command was sent to change
+the radio, the paired devices or the speaker configuration.
+
+The [command replay](../tests/test_ls9_bt_commands.py) runs the matching
+`libbluetooth.so` Thumb dispatcher at `0x12454` with Unicorn. It substitutes
+external calls, including the NV writer. It runs the actual disconnect,
+playback exit and GATT finalizer functions. A fifth case enters the
+source-switch callback directly with a simulated connected A2DP sink.
+It requires the private p3957 image and skips cleanly without it. LLVM
+disassembly and the replay agree on the following call boundaries.
+
+| Candidate | Observed path | Implication |
+|---|---|---|
+| `OFF` / `ON` | `0x12948` disconnects and exits playback. `0x12908` initializes playback and notifies the stack | No direct adapter release or acquisition observed |
+| Source switch | `OnSourceSwitchEvent` at `0x15dec` sets `BTSourceSwitch=1`, requests STOP, notifies the stack and calls `DisconnectBTDevice` | The connected A2DP sink at object offset `0xc0` gets the disconnect call. Playback control follows. The callback never directly requests adapter shutdown |
+| `DISABLEBLE` | `0x12c40` calls `Finalize` at `0xfea8`. It unregisters two GATT roles and cleans up the profile stored at object offset `0x6c` | `BleInitialize` obtains this profile using the string `gatt` at `0x1d3de`. The top-level adapter interface is separate at `0xbc` |
+| `BTOUT` | `0x12b06` requests NV item `0x44` be set to ASCII zero | Persistent, excluded from a RAM-only trial |
+| Stop or replace the shared handler | [Restart-only trials](#instrumented-restart-and-ble-control-channel-2026-12-31) lost the control tunnel and rebooted the LS9 | Keep the stock process and its BLE connection alive |
+
+These are bounded observations. The simulated calls cannot establish
+all downstream HAL effects. The normal player still requires the stock
+stack to be disabled and a single down controller before a bind. An idle
+PCM, a disconnected phone or a paused process does not satisfy those checks.
+
+**Live baseline.** The [status helper](../tools/ls9_hci_trial.c) with
+`--flags` opens an unbound socket, reads the kernel controller list and
+exits without inspecting the stock process or pairing data. In three
+RAM-only samples one second apart on the idle A100, the result was
+`hci0 flags=0x5 up=1 running=1`. Both control paths reported volume 20
+before and after. The PIDs stayed unchanged and the temporary file was
+removed. Flags alone do not identify the owner.
+
+**Next test with the existing hardware.** Observe a normal Bluetooth
+session on the stock receiver and a switch to an already configured
+network source. Compare the same boot, handler PID, HCI worker, BLE
+peer, controller listener and adapter flags before, during and after.
+Use the [read-only control checks](LS9_BT_ROLLBACK.md#rehearse-without-changing-the-speaker).
+The service checker reports worker and BLE state. Record `--flags`
+separately. No pairing or service restart
+is required for this comparison. A loss of the control tunnel or BLE
+peer is a failure, even if the radio becomes available.
+
+Before any phone test on the built-in adapter, verify a reversible
+release and reacquisition by the stock service while both controls
+stay healthy. First test without pairing. The phone could replace its
+stored bond for the same adapter even if the receiver saves nothing.
+Keep the current pairing until that risk is explicitly accepted.
+
+#### SBC receiver pipeline
+
+The [AVDTP sink](../ls9-player/src/bluetooth/avdtp.rs) accepts single-packet
+signalling for SBC (SEID 1) and AAC (SEID 2), with one active stream.
+An incoming OPEN waits for a separate
+media channel before START. Suspend and disconnect clear only the
+Bluetooth queue. The [RTP receiver](../ls9-player/src/bluetooth/media.rs)
+handles the fixed RTP header, sequence and timestamp wrap, duplicate
+suppression and one bounded fragmented frame following
+[A2DP §§4.3.3–4.3.4](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/a2dp_v1-4-1_1752513648/A2DP_v1.4.1/out/en/index-en.html).
+Short RTP gaps preserve sender time and restart the decoder. Gaps over
+250 ms or a queue reaching one second start a fresh timeline.
+
+The sender can also stop delivering media without advancing the RTP
+clock or sending SUSPEND. In a replay, a 350 ms pause left every resumed
+packet behind the render cursor. The receiver now starts a new timeline
+when the queue is empty, the next packet would start more than 1 ms
+behind that cursor and its new deadline is still ahead. The packet must
+pass sequence, timestamp and codec checks first. The runtime test checks
+that audio resumes on the original focus lease. The one-second stall
+timeout still releases focus. These thresholds need live measurements.
+
+#### AAC-LC negotiation and decoding
+
+The phone chooses the codec. The [AAC endpoint](../ls9-player/src/bluetooth/aac.rs)
+advertises `c0 01 8c 87 d0 00` after the media type and codec ID.
+It accepts MPEG-2 or MPEG-4 AAC-LC, 44.1 or 48 kHz, mono or stereo, with
+CBR or VBR and a maximum advertised bitrate of 512 kb/s. This ceiling
+does not predict the phone's bitrate. Invalid configurations leave SBC
+available. Reconfiguration can change settings on the open endpoint.
+Changing codecs requires releasing the stream.
+
+Following [A2DP §4.5](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/a2dp_v1-4-1_1752513648/A2DP_v1.4.1/out/en/index-en.html)
+and [RFC 6416 §6](https://www.rfc-editor.org/rfc/rfc6416.html#section-6),
+the receiver expects in-band LATM configuration and a marker on the
+final RTP fragment. It buffers one element of up to 2,048 bytes. The
+implemented subset uses mux version 0 or 1, one program, one layer and
+one 1,024-sample AAC-LC frame. The sample rate and channel count must
+match negotiation. Extra data, CRC, HE-AAC and multiple subframes are
+unsupported. A new START requires fresh mux configuration.
+
+Symphonia decodes raw AAC access units. Bluetooth uses the same locked
+decoder as AirPlay and builds independently of the AirPlay receiver.
+Mono is duplicated. Both codecs use the same timeline, rate converter
+and 48 kHz stereo output. In the simulated event loop, missing mux
+configuration left audio focus untouched and a 350 ms delivery pause
+recovered without a second focus request.
+
+#### Single-phone Bluetooth host (2026-12-31)
+
+The [packet interface](../ls9-player/src/bluetooth/host.rs) connects a
+selected Classic Bluetooth peer to the negotiated sink in memory. It expects
+an initialized controller with Secure Simple Pairing enabled. Pass the
+selected peer and its incoming connection request to `Incoming::accept`.
+After the matching status and connection complete events, feed H4 packets
+to `Session::receive`, advance `tick` with monotonic milliseconds even
+when idle, and drain `next_packet` after every input. Playback deadlines
+use microseconds on the existing playout clock. Discard the session
+after a failed send or terminal disconnect.
+
+- [Pairing](../ls9-player/src/bluetooth/pairing.rs) requests Numeric
+  Comparison with no bonding. A trusted display and explicit user
+  confirmation are required. The request expires after 30 seconds.
+  The host checks the controller's authenticated key type and encryption
+  event. It does not retain link keys, read stock bonds or accept legacy
+  PIN pairing. See [HCI commands and events](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-60/out/en/host-controller-interface/host-controller-interface-functional-specification.html).
+- [L2CAP](../ls9-player/src/bluetooth/l2cap.rs) accepts incoming Basic
+  Mode channels. Discovery is available before authentication. Audio and
+  remote control require encryption. Both configuration directions must
+  complete. The receive MTU is 1,024 bytes. The host tracks controller
+  credits, keeps one partial inbound frame and queues at most 32 outbound
+  frames. A stalled channel setup or missing media connection closes the
+  session after ten seconds. See [Core, Vol 3, Part A](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/logical-link-control-and-adaptation-protocol-specification.html).
+- [SDP](../ls9-player/src/bluetooth/sdp.rs) serves Audio Sink, AVRCP
+  Target and Controller records. Service search, attribute reads and
+  combined queries support attribute ranges and paged results. See
+  [Core, Vol 3, Part B](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/service-discovery-protocol--sdp--specification.html).
+- [AVRCP](../ls9-player/src/bluetooth/avrcp.rs) sends press and release
+  packets for play, pause, stop, next and previous. It accepts volume
+  keys and absolute volume, mapping 0–127 to 0–100. A remote absolute
+  change leaves the subscription pending for the next local change
+  ([AVRCP §6.13](https://files.bluetooth.com/wp-content/uploads/dlm_uploads/2024/10/AVRCP_v1.6.3.pdf#page=94)).
+  Only single-packet AVCTP control is implemented. Browsing, metadata
+  and tracking acknowledgements for outgoing keys remain open.
+
+The [simulated phone](../ls9-player/src/bluetooth/tests/session.rs) uses
+synthetic controller events, SBC frames with the observed iPhone
+configuration and fragmented AAC test signals. It exercises host
+packet handling through stereo PCM.
+The controller performs the actual pairing protocol over the air, which
+the replay cannot verify. The [interactive receiver](#interactive-bluetooth-receiver)
+is a separate command and stays off during normal player startup.
+
+**Replay results.** On 2026-12-31 all 248 desktop player tests passed
+with all features enabled, and 106 library tests passed under ARMv7
+emulation with only Bluetooth enabled. On an idle A100 the same static
+ARM test binary ran the 26 `bluetooth::` tests in 0.10 s from a temporary
+RAM directory, then was removed. This verified execution on the LS9 CPU.
+The tests used simulated packets exclusively. PCM was closed, the
+shared handler and LUCI kept their PIDs, and `BT_CONTROLLER` remained 3.
+Both control paths reported volume 20 afterward. The stock HCI worker
+and local BLE control connection were present.
+
+#### Interactive Bluetooth receiver
+
+The opt-in command is `ls9-player bluetooth --peer XX:XX:XX:XX:XX:XX`.
+It accepts the phone's Classic Bluetooth address in display order. It
+requires an interactive terminal and the [exclusive startup checks](#exclusive-bluetooth-startup).
+The command refuses stock mode, unknown settings and supervision.
+It never changes `BT_CONTROLLER`, stops the shared handler, loads drivers
+or reads the stock pairing database. Do not pair an existing stock phone
+for an initial trial. Non-bonding mode cannot guarantee how a phone
+will handle its previously saved pairing.
+
+1. The [controller](../ls9-player/src/bluetooth/controller.rs) resets
+   the exclusively owned adapter, reads its version and buffer limits,
+   selects events and enables Secure Simple Pairing with readback. It
+   sets the speaker class and local name `Studioart LS9 trial` before
+   enabling inquiry and page scan.
+2. The [event loop](../ls9-player/src/bluetooth/runtime.rs) allows 60 s
+   for the selected peer to request a connection. It disables scanning
+   before accepting, allows 10 s for connection setup and 30 s for
+   pairing. A pending session command has a two-second deadline.
+   The [terminal](../ls9-player/src/sys/bluetooth.rs) asks the user to
+   compare both displays and enter the six digits including leading
+   zeros. A mismatched or already queued line declines the request.
+   The receiver handles one connection, attempts a reset on exit, closes
+   its HCI socket and checks for a return to the idle state.
+3. [Bluetooth audio](../ls9-player/src/bluetooth/audio.rs) requests the
+   same source 31 lease as Sendspin and AirPlay on the first decoded
+   media. The first deadline is 120 ms after arrival. This provisional
+   lead and the target of two to three 1,024-frame periods in ALSA
+   need hardware timing measurements. The initial software level is
+   50 out of 100. AVRCP controls linear PCM gain independently of the
+   speaker's DSP volume. The receiver sends no master volume writes.
+4. Suspend and disconnect release focus. Denial, focus loss, a local
+   handoff or a one-second stall past the last buffered deadline suppress
+   further claims until a fresh stream. The receiver forwards transport
+   keys to the phone while it holds focus.
+
+The [runtime replay](../ls9-player/src/bluetooth/tests/runtime.rs) uses
+the same loop with a scripted HCI device, virtual clock, simulated
+terminal decisions, focus callbacks and a PCM backend that accepts
+partial writes. It covers discovery timeout, missing command replies,
+pairing refusal, suspend/resume, mute, handoff and output failure.
+It does not exercise over-the-air pairing, real audio focus or audible
+startup on an A100.
+
+**Validation on 2026-12-31.** All 255 desktop player tests and 113
+ARMv7 library tests passed. An idle A100 ran the 33 Bluetooth tests
+from RAM in 0.23 s. Both `bluetooth-check` and the receiver with a
+dummy peer refused stock mode before the HCI bind. Both temporary
+directories were removed. The shared handler and LUCI kept their PIDs,
+PCM stayed closed and both control paths returned volume 20.
+
+A separate shell invocation of the stock `getenv BT_CONTROLLER` printed
+3 and then exited with a segmentation fault after the receiver had
+already exited. The cause is unknown. A read via LUCI independently
+returned 3. No crash directory existed. The
+[firmware trace](LS9_BT_ROLLBACK.md#why-the-player-stopped-using-getenv)
+shows the stock client still has cleanup work after printing the value.
+The player no longer launches it.
+
+#### Sustained AAC replay
+
+Run from `ls9-player` with the Bluetooth feature alone.
+
+```sh
+cargo test --locked --release --no-default-features --features bluetooth \
+  --lib sustained_aac_playout -- --ignored --nocapture
+```
+
+The [AAC tests](../ls9-player/src/bluetooth/tests/aac.rs) strip the LOAS
+headers from [synthetic FFmpeg fixtures](../ls9-player/src/bluetooth/tests/fixtures/README.md)
+and compare selected output samples against FFmpeg decoding. A separate
+desktop comparison used 0.8 s frequency sweeps at both rates with mono
+96/192 kb/s and stereo 128/256/320 kb/s encoding targets. With the same
+rate converter on both decoders, differences stayed below one 16-bit
+sample step throughout. With FFmpeg's own resampler the largest difference
+at 44.1 kHz was about 110 steps near the abrupt end of a sweep.
+These comparisons measure decoder agreement on the same compressed input.
+
+The timing test repeats 1,176 stereo access units
+at each rate, splits payloads above 660 bytes, wraps the sequence number
+and varies arrival by ±8 ms. It renders all available PCM, leaving the
+44.1 kHz converter's 48 input samples of lookahead in place. The same
+[virtual clock limitations](#sustained-sbc-replay) apply as for SBC.
+
+**A100 p3957, RAM-only results.** Three runs of the static ARMv7 release
+harness per condition, with audio output closed. Each replay processes
+44.1 kHz first, then 48 kHz. A fresh process therefore includes first use
+of the decoder and rate converter in the 44.1 kHz row. For the warmed
+replay, the five other AAC tests ran first in the same process using
+`--test-threads=1 --include-ignored --nocapture bluetooth::tests::aac::`.
+
+| Input and condition | Audio duration | Elapsed per run | Access unit p99 | Slowest unit | Peak queued frames |
+|---|---:|---:|---:|---:|---:|
+| 44.1 kHz, fresh process | 27.31 s | 1.884–1.901 s | 1.965–2.181 ms | 18.767 ms | 6,688 |
+| 44.1 kHz, warmed | 27.31 s | 1.867–1.880 s | 1.995–2.025 ms | 5.832 ms | 6,688 |
+| 48 kHz, after 44.1 kHz in all six runs | 25.09 s | 0.872–0.881 s | 0.882–0.944 ms | 4.291 ms | 6,144 |
+
+Every replay produced 1,310,668 and 1,204,224 frames respectively, with
+zero late chunks, inserted silence or underruns. Timing includes RTP
+assembly, decoding, conversion and any render work due. The lower maximum
+after warmup suggests a startup cost. The test does not isolate the
+specific initialization step or measure end-to-end Bluetooth latency.
+
+All 41 regular Bluetooth tests, the sustained SBC test and the player
+self-test also passed on the LS9. Both readiness and interactive commands
+refused stock mode before binding. Temporary files were removed from
+tmpfs. The shared services kept their PIDs and both controls reported
+volume 20. The iPhone's codec choice and live playback remain untested.
+
+#### Sustained SBC replay
+
+Run the opt-in test from `ls9-player` with the release profile.
+
+```sh
+cargo test --locked --release --no-default-features --features bluetooth \
+  --lib sustained_sbc_playout -- --ignored --nocapture
+```
+
+Each rate uses 1,176 synthetic RTP packets of eight SBC frames. The
+sequence number wraps, simulated arrivals vary by ±8 ms and the renderer
+works two periods ahead. The test checks the exact 48 kHz stereo output
+frame count, a bounded queue, no late chunks, no silence inserted by the
+renderer and no underruns. The virtual arrival clock is independent of
+wall time. A slow CPU can still pass these correctness checks.
+
+Elapsed time covers packet creation, decoding, conversion, rendering
+and final drain. Per-packet timings include any due render blocks.
+The test excludes real radio traffic, controller scheduling, audio
+focus, ALSA and the physical speaker. It provides a throughput estimate
+for this part of the receiver only.
+
+**A100 p3957, RAM-only results.** Three runs of the static ARMv7 release
+test on the LS9, after restoring normal idle CPU usage, gave these ranges.
+The times are wall time per run and per packet, including scheduler delays.
+
+| Synthetic input | Stereo output frames | Audio duration | Elapsed per run | Packet p99 | Slowest packet | Peak queued frames |
+|---|---:|---:|---:|---:|---:|---:|
+| 44.1 kHz joint stereo, bitpool 53 | 1,310,720 | 27.31 s | 1.929–1.938 s | 1.917–2.041 ms | 10.197 ms | 6,688 |
+| 48 kHz stereo, bitpool 49 | 1,204,224 | 25.09 s | 0.925–0.928 s | 0.879–1.005 ms | 1.267 ms | 6,144 |
+
+Both rates passed every run. The same test binary passed 34 Bluetooth
+tests on the LS9, including the 350 ms delivery pause. The separate
+player self-test passed. Both `bluetooth-check` and the interactive
+receiver with a dummy address refused stock mode before the radio bind.
+Temporary files were removed. The shared services kept their PIDs,
+PCM stayed closed, both controls reported volume 20 and the paired list
+still contained an A100 and a B100.
+
+An earlier set of three runs under [background CPU load](LS9_BT_ROLLBACK.md#check-cpu-load-after-ssh-recovery)
+took 3.87–3.92 s and 1.85–1.87 s respectively. The worst 44.1 kHz
+packet took 29.72 ms, longer than the 23.22 ms of audio in that packet.
+The simulated clock cannot establish actual device underrun rates.
+
+#### Offline checks (2026-12-30)
+
+- Run `cargo test --locked --no-default-features --features bluetooth bluetooth`
+  in `ls9-player` for the regression tests. The synthetic iPhone configuration
+  gave identical PCM in groups of one and eight SBC frames. After draining,
+  147 SBC frames produced exactly 20,480 stereo PCM frames.
+- A separate comparison with FFmpeg 9.1 used 60 synthetic frames with
+  varying bitpools for each of 128 combinations of rate, mode, blocks,
+  subbands and allocation. Peak absolute difference was under 3.1 units
+  of signed 16-bit PCM. The 44.1 kHz reference used the same resampling
+  filter calculated separately in double precision. FFmpeg is only a
+  reference for testing. This was not a Bluetooth qualification test.
+- The isolated codec and playout suites passed in a static ARMv7 build
+  under emulation. See [on-device timing](#sustained-sbc-replay) above.
+  Live Bluetooth audio through this implementation remains untested.
+
+#### Bluetooth controller ownership (2026-12-30)
+
+**Status.** A temporary ARM helper took exclusive ownership of `hci0`
+on one idle A100. Stock Bluetooth returned on the first launch, with the
+same adapter identity and pairing file. **The LS9 subsequently rebooted
+unexpectedly.** The iPhone reconnected after that reboot. Long-term
+recovery without a reboot is unverified. The trial used the running
+driver and left `BT_CONTROLLER` at 3.
+
+On the A100 running `3.8.13-mrvl`, `MessageBoxHandler` mapped the
+Bluetooth libraries and ran the HCI threads even with the PCM closed.
+`bt8xxx` and the Wi-Fi driver `sd8xxx` were both loaded. A temporary
+static ARM probe made two local queries without binding the user channel.
+
+| Read-only query | Result with the stock stack running |
+|---|---|
+| `HCIGETDEVLIST` on an unbound HCI socket | One controller, `hci0`, flags `0x05` (up and running) |
+| Management Read Controller Index List (opcode 3, index `0xffff`, control channel 3) | Success, zero managed controllers |
+
+This is consistent with exclusive userspace ownership. The index list
+alone cannot prove it. [Linux also omits controllers during setup and configuration](https://github.com/torvalds/linux/blob/v4.9/net/bluetooth/mgmt.c#L357-L366).
+That upstream source is a comparison for the vendor kernel. The strongest
+evidence is the actual [HCI channel](https://manpages.debian.org/unstable/libbluetooth-dev/hci.7.en.html)
+selected by the matching stock library.
+
+The following Thumb offsets refer to the extracted files whose SHA-256
+hashes matched the live copies. These are static observations.
+
+- `libbt-vendor.so` (`16335cdb24e0`) opens an HCI socket at `0xe38`,
+  binds a separate management socket at `0xd50`, and sets channel 1
+  at `0xd00–0xd1a` for the controller bind at `0x1030`. The close path
+  at `0xe84–0xe90` closes the saved descriptor.
+- `libbluetooth.so` (`dc711ebfa398`) handles LUCI BT `OFF` at
+  `0x12948–0x12968` with disconnect and playback exit. `ON` at
+  `0x12908–0x12946` initializes playback and notifies the stack. Neither
+  branch directly disables or reinitializes the Bluetooth HAL. Avoid
+  `CLEARALL` (`0x12aaa`), which requests the bonded device list for
+  clearing and writes the remembered peer setting.
+- `MessageBoxHandler` (`43cd88a28895`) obtains the Bluetooth singleton at
+  `0x10fc2` and skips audio attachment if it returns null. The two
+  source-selection calls at `0x144ec` and `0x15192` also check for null.
+  Stopping this shared process would affect more than Bluetooth.
+
+**Candidate startup path.** [Libre's LS9 guide, section 5.21](https://fcc.report/FCC-ID/2ADBM-LS9-AC11DBT/2974256.pdf#page=41)
+describes disabling Bluetooth with `BT_CONTROLLER=0`. The live value was
+**3**. The [LibreEnv table](../tools/revox_cli.py) maps ID `0x44` to
+that setting. In `libbluetooth.so`, `BtENVCheck` at `0x1181a–0x11848`
+returns false on ASCII zero. `initialize` then exits at `0x110f0`,
+before both the driver load and the HAL open. For value 3, the command
+selected at `0x11230` loads `bt8xxx` with `mrvl/sd8887_bt_a2_new.bin`
+and `bt_fw_serial=0`. The firmware filename was inferred from code.
+The live sysfs parameter was unavailable. Disabling stock initialization
+may therefore leave no `hci0` until the stock driver is loaded separately.
+
+**Pairing and rollback.** The stock database resolves to
+`/lsync/data1/misc/bluedroid/bt_config.conf`. It held one classic bond.
+The file checksum was unchanged across the probe. No keys were exported.
+The helper was removed and the service and player PIDs were unchanged.
+Preserving stock bonds and using those bonds in a new stack are separate
+problems. Re-pairing the same phone to the same controller could replace
+the phone's saved bond even if the speaker's file remains intact.
+
+#### Live ownership and automatic recovery
+
+`/system/bin/startup.sh` starts `./MessageBoxHandler` directly from
+`/system/bin`. The process inherits Android's property workspace. Its
+descriptor points to a deleted file, so recovery must hold it open
+**before** the original process exits.
+
+The [one-shot helper](../tools/ls9_hci_trial.c) now permits only
+`--flags` and `--check PID` outside its disposable test fixture. The remaining details
+describe the historical experiment. **The service restart lost the
+controller tunnel and was followed by an [unexpected reboot](#restart-without-claiming-bluetooth).**
+Stopping the shared service also interrupts Bluetooth.
+The helper verifies the executable, preserves its environment and
+property descriptor locally and checks that the PCM is closed.
+
+A separate worker requests stock shutdown, waits for the controller
+to go down and binds the HCI user channel for 200 ms. It sends no
+controller commands. The parent gives it seven seconds, then stops
+the worker if necessary. After any worker exit the parent checks for
+an existing service, makes at most two launch attempts and verifies
+stable controller flags and the original adapter identity. This covers
+worker failure. It cannot recover if the guard itself is killed.
+
+| Live observation | Result |
+|---|---|
+| Before the stop | One stock process, PCM closed, HCI flags `0x05` |
+| During our bind | User channel 1 on controller 0 succeeded, flags `0x05` |
+| After close | Close returned 0, flags `0x00` |
+| After automatic restart | New stock PID, flags `0x05`, same adapter, HCI threads and property workspace present |
+| External checks | Same database checksum and one classic bond, NV value 3, temporary helper removed |
+
+The helper did not issue a reboot, reload the driver, pair a device or
+write NV settings. Its success criterion was only two seconds of stable
+flags and adapter identity. The experimental network players were absent
+before this trial, so coexistence with them remains untested.
+
+The [Linux fixture](../tests/ls9_hci_trial.sh) passed on native ARM64
+in a disposable Alpine 3.25 container with GCC and musl headers. It
+refused an active PCM and restored a mock process after success, a
+simulated busy socket, a crash and a hung worker. Use a native Linux
+container because user-mode QEMU reports its own path in `/proc/PID/exe`.
+The fixture also checks that both non-fixture builds refuse their
+respective restart action before touching the service.
+
+#### Reconnect and unexpected restart
+
+The iPhone reconnected without pairing again and the listener confirmed
+audio. On the LS9 clock, A2DP started at 11:44:06.832, AVRCP reported
+playing at 11:44:06.862 and paused at 11:44:38.572. The stream stopped
+at 11:44:42.102. The log belongs to a different process than the one the
+guard launched. At 11:45:21 uptime was 277.70 seconds, down from over
+16,000 seconds after the trial. That places a new boot around 11:40:43,
+assuming the clock was stable. The operator did not restart the speaker.
+The cause is unknown. No previous kernel log or reset reason was available.
+The one recorded process crash was an earlier Telnet process.
+
+The matching `luci_service` (`3894bc688521`) has a conditional 60-second
+timer for LUCI `0x72` at `0x9bf8–0x9c18`. Its callback at `0xbbf0` sends
+local `0x73` with `reboot` when the host does not respond. This is a
+specific fallback after a reboot request. No capture establishes that
+the timer fired or that a missing heartbeat caused this restart.
+
+#### Restart without claiming Bluetooth
+
+The A100 rebooted again with the HCI bind compiled out. The
+[helper](../tools/ls9_hci_trial.c) built with `-DRESTART_ONLY` rejects
+`--trial`. It restarted only `MessageBoxHandler`, leaving the controller
+unclaimed for the same 200 ms. The guard saw the original adapter and
+flags on its first launch attempt. The pairing file checksum matched
+immediately afterwards. No pairing, NV write or speaker reboot was
+requested.
+
+Times are relative to the guard returning, with Linux uptime and boot ID
+checked separately from the [USB ready message](A100_BOOT.md#ls9-handshake-and-audio-startup).
+
+| Elapsed | Evidence |
+|---|---|
+| Before | Bluetooth idle, volume 20, both LUCI and port 50007 replied |
+| 0–390 s | New handler PID, same Linux boot and companion services. All 40 LUCI volume queries succeeded. All 40 playback queries got connection refused. The local TCP listener for 50007 was missing. USB printed `LS9 Reboot OK` within the first second |
+| ~400 s | SSH and LUCI started timing out |
+| ~427 s | At kernel uptime 1466.36 s the OOM killer killed `luci_service` (PID 1040), with 128,360 KiB anonymous RSS and 237,744 KiB virtual size |
+| 437 s | Same boot and replacement handler, both ports refusing connections. SSH confirmed the LUCI process had disappeared |
+| ~453 s | Estimated new Linux boot from the next uptime sample. USB printed the ready marker again around 483 s |
+| 498 s | SSH restored, new boot ID, uptime 45 s, new service processes, both replies back at the original volume and source. One classic bond remained |
+| 498–918 s | Both control queries succeeded in all 43 samples after the boot change. The same processes remained up. Two independent SSH logins worked concurrently |
+
+Monitoring ran for **15 min 18 s** after the helper returned. Across 26
+separate SSH samples from uptime 81 to 456 s on the fresh boot,
+`luci_service` stayed at 2,908–2,912 KiB RSS, 11 threads and 23 open
+descriptors. The control queries continued during this period. The fresh stock
+stack was observed for less than eight minutes.
+
+This rules out a user-channel bind as a necessary condition for the
+failure. The kernel identified the OOM victim. We did not record the
+allocation history before the kill or the reset reason. The controller's
+[missing network status timer](A100_BOOT.md#recovery-paths) can pulse
+PB07 after 60 seconds without `0x7C`. The estimated reset was only about
+27 seconds after the kill. The last successful status message is unknown.
+The capture did not retain `Libre rst` and the SSH log stream could not
+cover the network outage. Neither this path nor the LUCI reboot timer
+above is confirmed.
+
+The [tunnel](HARDWARE.md#traffic-observed-on-the-link) needs its own
+recovery check. In the matching handler, `0x1288a` reads a remote message,
+`0x128a0` parses the decimal port and `0x128b0` calls tunnel init at
+`0x1b478`. It returns 1 immediately after `pthread_create` at `0x1b4ce`.
+Registration or a success log cannot establish that the TCP socket is
+listening. We could not tell whether the restart missed `Tunnel Start`
+or the listener failed later.
+
+#### Monitoring restart stability
+
+Use the [root shell procedure](HARDWARE.md#root-shell-on-the-ls9) on
+the identified speaker. During live checks, make SSH available to both
+operators after each boot and verify a second login. Keep the known
+host key in the local, ignored `fw/known_hosts`. Repeated Telnet checks
+left busy shell processes on this build, including the SSH activation
+shell. Those checks and the associated CPU load are a confounder in the
+restart test. Use SSH for polling.
+
+```sh
+python3 -m tools.ls9_control_check SPEAKER_IP --samples 91 --interval 10
+```
+
+The [checker](../tools/ls9_control_check.py) compares kernel boot ID,
+uptime and service PID/start ticks. It checks both TCP listeners via
+`/proc/net` and reports LUCI resident memory, thread and file descriptor
+counts, free memory and LUCI kills in the kernel ring buffer. Add
+`--probe-controls` to query volume and playback on each sample. The
+interval is a delay between samples. Outages, service replacement,
+LUCI OOM evidence or a reboot fail the run even after recovery. Boot
+IDs, track metadata and pairing data stay out of the report.
+
+The checker also samples peak RSS, anonymous memory from `smaps`, CPU
+ticks, UART0 bytes and aggregate TCP queues for established LUCI clients.
+UART counters are cumulative. Worker ticks sum **currently live** threads
+in each group and can drop when a client disconnects. The TCP figures
+are kernel socket buffers, not the in-process queues below.
+
+#### LUCI listener and queue lifetime
+
+The installed binaries matched the local build 3957 images by SHA-256.
+Addresses below are ELF virtual addresses with the Thumb bit cleared.
+
+| Component | Observed path |
+|---|---|
+| `libluci_helper.so` (`0a6ddc0fe302`) | `0x6ab0` registers a shared transport listener with the service, then de-duplicates the process-local alert pointer. `0x6c28` and `0x6c74` deliver notifications to local listeners. |
+| `luci_service` (`3894bc688521`) | `0xe214` indexes by message ID and compares Binder identities. A repeat increments a counter in the 16-byte entry. After inserting entries it calls `linkToDeath` at `0xe534`. The death callback at `0xe958` → `0xe818` removes the matching identity from each vector. |
+| `libbinder.so` (`da60e52ee88f`) | The helper proxies call transaction 1 with flags zero at `0x88e0` and `0x8970` in the helper. Binder waits for a response via `0x183f4`. A known dead peer returns `-32` at `0x159f8`. A late death subscription can also return `-32` at `0x15a5c`. |
+| `MessageBoxHandler` (`43cd88a28895`) | The callbacks at `0xcf24` and `0xd414` enqueue accepted events under a separate mutex at object offset `0x130`. The worker unlinks a node at `0x11678` and unlocks at `0x1169c` **before** dispatching the command, including tunnel startup. This queue lives in the handler process. |
+
+**Service queue.** `0xbe9c` takes the queue mutex at offset `0xd4`,
+allocates a 12-byte node, holds a strong reference and signals the
+consumer. There is no depth check in that append routine. The consumer
+at `0xa2f0` deletes the node and unlocks at `0xa428` before dispatch.
+The notification paths `0xe960` and `0xea64` hold a different mutex
+at offset `0x18` across the synchronous Binder call. A stalled listener
+can delay dispatch and death cleanup while producers keep queueing.
+A dead peer that promptly returns an error is a different case.
+
+**Storage.** The mailbox setters at `0x9ac0` and `0xbd54` cap the value
+at 5,120 bytes, reuse capacity and free the old allocation when growing.
+TCP client traffic has another queue at `0xc648`. Each item holds an
+8-byte descriptor and a byte copy. The worker at `0xc23c` frees both
+after handling the item or drains pending items on exit. These paths
+alone do not establish which allocations were resident during the OOM.
+
+**Offline check.** With the local image and optional Unicorn available,
+run `python -m pytest -q tests/test_ls9_luci_replay.py`. The [test](../tests/test_ls9_luci_replay.py)
+executes the service's registration, death, queue and notification code
+for one ID (`0x40`). It substitutes Android vectors, allocation, reference
+operations, mutexes and Binder calls. It does not simulate the kernel,
+real scheduling, network clients or total heap use.
+
+- Death cleanup before or after replacement kept the new listener.
+  Registering the same identity twice produced one entry with count two.
+- A simulated failed `linkToDeath` left the old entry installed. Both
+  callbacks were attempted on subsequent notifications. This requires
+  a failed subscription and was not observed on the speaker.
+- Pausing one notification allowed 40 more nodes to accumulate. After
+  resuming, all 41 messages reached the replacement, all 40 pending
+  nodes were deleted, the message references balanced and the two-byte
+  mailbox value reused a single three-byte buffer in all three cases.
+
+**Scale check.** On the healthy boot, between uptime 949.6 and 41,589.4 s,
+UART0 RX rose from 72,741 to 3,079,676 bytes (74 B/s). The same LUCI
+process still had 2,912 KiB current and peak RSS, 11 threads and 23 file
+descriptors. At that rate, 427 s gives about 32 KB of input. Even with
+one 44-byte message and one 12-byte queue node per minimum 10-byte
+frame, the direct object and node storage would be under 180 KB before
+allocator and reference overhead. The earlier 128,360 KiB anonymous
+RSS was a single measurement at the kill. The traffic rate during that
+failure and the starting RSS were never measured.
+
+**Live comparison (2026-12-31).** On the same boot, seven samples with
+volume and playback probes over 62 s all returned source 19 idle and
+volume 20. Anonymous memory held at 964 KiB and peak RSS at 2,912 KiB.
+The LUCI process accumulated six CPU ticks. At each sample one LUCI
+client was established, with zero kernel queue bytes in both directions.
+The probes run after the socket sample, so short spikes can be missed.
+These results cover the healthy process only.
+
+#### Instrumented restart and BLE control channel (2026-12-31)
+
+**Keep the stock handler running.** The repeat linked the rapid memory
+growth to the local BLE control connection. HCI ownership, phone pairing
+and music playback were unnecessary. The earlier listener replay explains
+how callbacks can stall. The live counters point elsewhere.
+
+The A100 was idle on Bluetooth at volume 20. The restart-only build ran
+once, with no user-channel bind. Stock HCI returned on the first attempt,
+the adapter identity and pairing file checksum matched, and the temporary
+helper was removed. The Mac recorded USB markers and polled over SSH.
+This run used passive counters during failure, without repeated volume
+or playback requests or a continuous log reader. Two bounded log samples
+identified the busy thread. Times start at the guard's return.
+
+| Time | Measured state |
+|---|---|
+| Before | LUCI anonymous memory 968 KiB, RSS 2,912 KiB. Both listeners present |
+| 0 s | Handler replaced, original Linux boot. Anonymous memory already 6,948 KiB. Port 50007 gone, 7777 still listening |
+| 0–82 s | 39 samples. Anonymous memory reached 157,164 KiB, growing at 1.79 MiB/s by linear fit. LUCI used 8,046 CPU ticks. Binder and dispatch each added zero ticks, UART added three, network workers one. UART received just 382 bytes. Both TCP queue counters stayed at zero |
+| 84 s | First unsuccessful SSH sample. No subsequent pre-reset memory or kernel log was available |
+| 146 s | USB `Libre rst`, the [controller's missing network status path](A100_BOOT.md#recovery-paths) |
+| ~152 s | New LS9 boot estimated from 50.87 s uptime at the first successful SSH sample. USB `LS9 Reboot OK` followed at ~183 s |
+| 203 s | Different kernel boot ID, both listeners back, anonymous memory 848 KiB. SSH reactivated for this boot and two simultaneous logins verified. The stock pairing database still held one bond |
+
+Monitoring ended after 15 min 13 s with no further reboot. All 143
+post-recovery samples showed both listeners. LUCI anonymous memory
+settled at 944 KiB. The final check showed one connected local BLE
+control socket and zero CPU ticks for unnamed workers. Both control
+interfaces reported volume 20. The speaker remained idle on Bluetooth.
+
+**Attribution.** A non-leader thread named `luci_service` went from zero
+CPU ticks before the restart to 1,823 at the first thread snapshot.
+The next snapshot showed 3,021 ticks. Filtering logcat by that process
+and thread ID gave 2,586 `BLE_CONTROL` lines beginning with `Receiving`
+and 1,836 beginning with `size` in a bounded read that included buffered
+logs. These are counts, not rates. The checker now reports CPU ticks
+for unnamed workers separately. The BLE socket count is for the local
+control connection, independent of any phone connection.
+
+**Firmware evidence.** The installed `libbluetooth.so` (`dc711ebfa398`)
+and `luci_service` matched the local images. The stock handler's
+`BleControllerSocketHandler` connects over a local stream socket.
+LUCI accepts the peer and starts a detached receive worker. Its header
+read loop allocates a fresh buffer each pass. On end of stream the worker
+returns to the header state while the descriptor remains positive,
+skipping the buffer release and the normal exit. This fits the log
+messages, the CPU concentration and growth in anonymous mappings.
+No live allocation trace or exact receive return value was captured.
+
+The USB marker identifies the reset path. The earlier run captured
+the OOM kill. This run lost SSH before an OOM kill could be verified.
+Port 50007 also needs separate recovery, since it disappeared before
+memory pressure became severe.
+
+**Design consequence.** Preserve the local BLE peer and controller
+tunnel when changing Bluetooth audio ownership. A replacement transport
+must treat end of stream as disconnection, release pending buffers and
+return to waiting for a peer. A successful HCI check alone cannot certify
+recovery. Validate the new lifecycle offline before further live handovers.
+
+#### Keeping shared controls available
+
+An offline Unicorn replay of selected Thumb blocks in the matching
+firmware compared `BT_CONTROLLER=3` and `0`. It mocked environment reads,
+allocation, Android services and external calls. It tested the enable
+decision and dispatch paths, without emulating the radio or running a
+full Linux boot.
+
+| Firmware path | Result |
+|---|---|
+| `MessageBoxHandler` at `0x10fb8` → `0xd6cc` | Registers the shared LUCI listener at `0xda12` and network listener at `0xdaa2` before obtaining the Bluetooth instance. The two runs built identical lists of 49 LUCI IDs, including volume `0x40` and tunnel `0x6f/0x70` for the simulated customer profile. |
+| `libbluetooth.so` at `0x110ea` and `0x10fa0` | With zero the enable check returns early and the singleton accessor returns null. This skips the separate Bluetooth listener, including `0xd1` at `0x11b68`. |
+| `MessageBoxHandler` at `0x10fca`, `0x144ec` and `0x15192` | Zero skips Bluetooth audio attachment and both source selection calls. Both runs reach the two AUX registrations at `0x11000` and `0x1101c`. |
+
+This makes the stock disabled-Bluetooth startup path a candidate for
+retaining LUCI, volume and AUX while our player owns HCI. The player
+would still need to handle Bluetooth-specific commands and state.
+The `BTOUT` command writes zero to NV item `0x44` at `0x12b06` and
+returns. It is persistent and does not directly release the live socket.
+No configuration change was made. Verify restart stability and independent
+rollback before trying that startup path on hardware.
+
+#### Next steps for Bluetooth
+
+1. Observe the [built-in controller across a source change](#ram-only-iphone-trial-on-p3957).
+   Check stock ownership and shared controls without disturbing the phone bond.
+2. Verify independent rollback before the [exclusive startup trial](#exclusive-bluetooth-startup).
+   Confirm that the controller tunnel survives cold startup without
+   the stock [BLE peer](#instrumented-restart-and-ble-control-channel-2026-12-31).
+3. Match stock playback and pause, including speaker controls and the
+   A100 pair. Verify the source-specific gain before comparing levels.
+4. Repeat the iPhone negotiation test with both endpoints advertised.
+   Record the selected codec. Compare quality at matched volume and measure
+   CPU load, latency and dropouts before preferring either codec.
+
 ## Open questions
 
 - Does shairplay pace `audio_process` at playback time or as fast as it

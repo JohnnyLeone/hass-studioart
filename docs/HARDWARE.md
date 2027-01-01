@@ -1623,7 +1623,7 @@ platform features the A100 builds on.
 
 | Method | How | A100 relevance |
 |---|---|---|
-| PC / laptop | Hold the module's **USB device boot button** while powering up, run Marvell's `usb_boot` package (`usb_boot_bin_a0_m1_ACast_042715`), then `l2nand -m 83_IMAGE` at the bootloader shell | The mask-ROM recovery path. The button sits **on the LS9 module** (figure 2-2), so the controller is not involved. |
+| PC / laptop | Libre's evaluation kit samples a USB boot control during power-up. Its upgrade procedure continues with a host package and a NAND write. | The [A100 boot control and USB route](#a100-usb-boot-evidence) are unverified. The EVK upgrade procedure changes persistent storage. |
 | USB stick | `83_IMAGE` in the root of a USB stick, then `usb_update` or the web page | Needs a working LS9 and a USB storage port behind the hub |
 | Network | Web page "Network" method, image fetched from an SMB share | The `network_update_xmodem.sh` / `mount -t cifs` path in the firmware |
 | **Host only** | Web page "Network (HOST ONLY)", host binary fetched from an SMB share and sent to the controller by XMODEM | **Controller firmware update through the LS9**, see below |
@@ -1655,11 +1655,10 @@ tech note, "LS_Light_Weight_Universal_Control_Interface", which we do not have.
 | `ACPpresent` | 1 | 1 |
 | `BT_CONTROLLER` | 1 | 3 |
 
-The internal photos of the 2017 filing show the two Marvell chips, a Toshiba
-TC58NVG1S3HTA00 NAND and the small boot button between the shield sections.
-The user guide's module also carries a printed "Module version number". Check
-the A100's module for that marking. It would confirm the revision 1.2
-inference below.
+The internal photos of the 2017 filing show two Marvell chips, Toshiba
+TC58NVG1S3HTA00 NAND and a component marked `SW1` inside the shielded
+area. The [revision comparison](#a100-usb-boot-evidence) explains why its
+function on the A100 remains an open question.
 
 ### LS9-AC11DBT connector J1
 
@@ -1683,12 +1682,11 @@ match it. A replacement DSP stage has to accept a 12 MHz master clock with
 | 49 / 51 | UART0 TXD / RXD | **Host link on module revision 1.2** |
 | 53, 55, 59, 65 | SPI or GPIO 8, 9, 10, 5 | Unused by the A100 firmware so far |
 
-The A100 runs its controller link on UART0 and the second UART has no
-hardware behind it. That points to a **revision 1.2 module with the link on
-J1 pins 49 (TX) and 51 (RX)**, which a continuity check can confirm. The
-datasheet's reference design puts the host MCU on that UART next to an FT232RL
-USB-serial bridge and a reset supervisor on `RESET#`. The A100's FTDI service
-port follows the same pattern.
+Linux uses UART0 for the controller and reports UART1 as `unknown`.
+This is consistent with the revision 1.2 pin assignment. Neither the
+module revision nor the physical routing follows from the Linux device
+number alone. Figure 8-1 in the datasheet shows a UART selection switch
+on the evaluation board. The A100 rear FTDI reaches the V44 console.
 
 **Volume is not applied on the LS9.** The LS9's ALSA `Master Volume` and
 the WM8904 `Digital Playback Volume` both read 42, but they stayed at 42 when
@@ -2764,19 +2762,82 @@ which cannot be overwritten.
    `79_IMAGE` script instead loads a kernel (`0x81`) and ramdisk (`0x82`) into
    RAM and boots `init=/bin/sh` without touching NAND.
 
-The same route looks feasible for the A100, but two board-level questions
-are open.
+### A100 USB boot evidence
 
-- **USB access.** The A100's service USB belongs to the controller's FTDI
-  chip. The LS9's own USB is J1 pins 17 (VBUS), 21 (D+), 23 (D−) and 67
-  (`USB_ID`). In normal operation it runs as host to the Exar hub, which is
-  probably on the A100 mainboard. USB boot makes the SoC a USB device, so the
-  recovery host has to reach D+/D− without the hub in the way, for example
-  through a wire at the module connector.
-- **Entering USB boot.** The LS9 user guide puts a "USB device boot button"
-  on the module itself. Holding it while power comes up starts the mask-ROM
-  USB boot, so no controller cooperation is needed. The Invoke reaches the
-  same state through its reset pinhole and a mic-mute sequence.
+On 2026-12-31 the A100 with V44 and p3957 showed two separate USB
+connections. The diagram shows the running topology. Physical component
+locations and any factory routing switch remain unknown.
+
+```text
+Mac USB host
+  └─ Rear service port → FTDI 0403:6001 → V44 service console
+                                            │
+                                       LUCI UART
+                                            │
+                                LS9 (ttyS0, 115200 baud)
+                                            │
+                                berlin-ehci, one root port
+                                            │
+                                XR22800 hub 04e2:0800
+                                ├─ 1-1.1  04e2:1300  Ethernet (eth0)
+                                ├─ 1-1.6  04e2:1100  I²C (HID)
+                                └─ 1-1.7  04e2:1200  EDGE (HID)
+```
+
+The [Revox manual, p. 6 of the PDF](https://www.hifi-regler.de/fm/products/revox/downloads/revox_a100_bedienungsanleitung.pdf#page=6)
+identifies the rear socket as a factory service port. The live USB sysfs
+paths and driver bindings show the LS9 acting as host at 480 Mbit/s.
+The [XR22800](https://www.maxlinear.com/product/interface/bridges/usb-ethernet-bridges/xr22800)
+reports seven hub ports but implements three downstream functions. The
+unused port numbers do not establish that there are four available sockets.
+
+**What the board evidence supports**
+
+| Evidence | Finding |
+|---|---|
+| Libre LS9 user guide 3.3.1, FCC exhibit 2974256, p. 11, figures 2-1 and 2-2 | For v1.0, the USB boot button is on the evaluation carrier. For v1.1, the callout points to the blue module near the edge beside the flash. The separate Setup button is on the carrier. Page 15 describes holding the designated boot control at power-up with the EVK USB connection. |
+| 2017 LS9-AC11DBT FCC exhibits 3586807 and 3586810, report CCISE170709401, pp. 36–38 | The exterior shows a shield and three antenna connectors. The internal view shows `SW1` near the flash under the shield, and an `SW2` marking near the antenna side. No function is assigned to either in the photographs. These are module samples, not photos of the A100 carrier. |
+| [LS9 datasheet v2.3, pp. 11–17](https://fcc.report/FCC-ID/2ADBM-LS9-AC11DBT/3586795.pdf#page=11) | Two opposing 70-pin connectors. Figure 6.1-2 is the **bottom** view. J1 carries USB VBUS, DP, DM and ID on 17, 21, 23 and 67. Pin 11 is reset. No named USB boot-select signal appears in either connector table. Neither reset nor ID has been verified as a boot selector. |
+| Live readback and CRC-checked factory templates | `HardwarePlatform`, `ro.product.board` and `ro.boot.hardware` agree on `LS9AC11DBT`. `Hardware_version` and `Model_num` both read `LS1.5`. The ATMEL A100, ST32 A100 and S100 templates share those values. They cannot select a board diagram. |
+
+**Closed-unit cross-check.** [Libre's EVK block diagram, figure 8-1](https://fcc.report/FCC-ID/2ADBM-LS9-AC11DBT/3586795.pdf#page=19)
+shows three distinct paths. USB 2.0 connects directly to the module.
+The USB Type B socket goes through an FT232RL serial bridge and a UART
+selector. The reset switch drives a MAX811 reset supervisor. The
+[EVK guide, figures 2-1 through 2.1-1](https://fcc.report/FCC-ID/2ADBM-LS9-AC11DBT/2974256.pdf#page=11)
+also shows a separate bridge board. None of these drawings describes
+the Revox carrier.
+
+With the antenna connectors aligned on the right, the v1.1 photo places
+the labeled button near the bottom edge beside NAND. The 2017 sample
+places `SW1` farther inboard between the flash and Marvell packages, under
+the shield. The area marked `SW2` beside the antenna trace has no obvious
+pushbutton. Neither location establishes the boot switch on a production
+A100. The revision-specific EVK photo cannot identify one by position.
+
+After recovery, the A100 still reported UART0 at `0xF7FC9000` as 16550A,
+UART1 at `0xF7FCA000` as unknown, and the same XR22800 hub below
+`f7ed0000.usb`. This is consistent with the [revision 1.2 UART assignment](#ls9-ac11dbt-connector-j1).
+It does not establish a board revision or a path from the external
+FTDI socket to the module's OTG interface.
+
+**Linux and boot USB are separate observations.** The boot arguments
+name `ttyGS0`, `ttyS0` and `ttyUSB0`. Only `ttyS0` appeared in
+`/proc/consoles`. The other two had neither device nodes nor tty class
+entries. Stock `init.rc` lines 80–86 reference a Linux gadget called
+`MRVL USB SDK` with product ID `0d02`. The corresponding Android USB
+and UDC sysfs classes were absent. This does not establish a working
+device connection or a boot-ROM ID.
+
+**Next physical evidence.** Look for an existing service drawing or
+board photos identifying the LS9 revision, carrier revision, boot control
+and the routing between J1, the hub and any factory connector. A direct
+device-mode connection and the designated power-on control both need
+verification on this assembly. Do not infer a wiring procedure from EVK
+photos, bridge pins, drive VBUS or use the speaker's reset controls to
+try to enter boot mode. Keep the battery-powered unit closed until a
+qualified service inspection is available. The [passive Mac watcher](LS9_BT_ROLLBACK.md#passive-usb-enumeration)
+can observe enumeration without transferring a boot image.
 
 For an A100 recovery set, prefer the A100's own boot objects from its
 `mtd1`, not the Invoke files. The Invoke kit's `99_IMAGE` is documented as
@@ -2784,6 +2845,48 @@ permanently bricking the device. Never use it.
 
 The [backup inventory](LS9_USERSPACE.md#backup-inventory) records what
 has been verified and which live partitions are still missing.
+
+### A100 rear button
+
+**Treat a brief press as a factory reset on V44/p3957.**
+The [manual, p. 6](https://support-revox.de/download/166/studioart-a100-english/1249/en-user-manual-studioart-a100_v1-8m2.pdf#page=6)
+describes retaining settings. The test unit has an unlabeled pinhole
+obstructed by the service plug. Do not use it as an LS9 boot button.
+
+* With power connected, [unplugging USB alone](LS9_BT_ROLLBACK.md#passive-usb-enumeration)
+  left the temporary player clock and stock controls running.
+* During one brief press with USB disconnected, the network player
+  stopped responding. The FTDI adapter was absent for about 25 seconds.
+  After reconnection only the normal service interface returned. The
+  controller reported `LS9 Reboot OK`, volume 20 and amplifier unmute.
+  The original identity and stock Bluetooth mode were briefly readable
+  twice over LUCI, then the original address stopped responding again.
+* Standalone `getvalue` showed a default-style name, empty SSID and no
+  valid IP address. These are controller observations. The `powerflag`
+  print at `0x324AE` reads `0x20001BC7`, distinct from the main state
+  byte at `0x20000151`. It cannot by itself establish shutdown.
+* Wi-Fi had to be set up again. After setup the controller reported an
+  empty KleerNet `paired[]` array. The original name and address returned
+  but the old identity check failed. Two reads over the physical service
+  link and two over the network agreed on a changed LS9 UUID. Firmware
+  p3957 and `BT_CONTROLLER=3` were unchanged. Keep the old baseline
+  and verify the physical unit before recording a new one.
+* After normal power-on and network setup, SSH was restored for the
+  current boot. The Linux boot fingerprint changed. A temporary ARM
+  player passed its probe, in-memory self-test and three clock reads.
+  During manual re-pairing, group 3 `0x03` went from empty to A100
+  and then A100 plus B100. Both entries had IDs. The controller reported
+  volume 20. Even after re-pairing, legacy LUCI volume query `0x40`
+  timed out despite a successful subscription and working settings reads.
+  [Overlapping LUCI connections](PROTOCOL.md#volume-replies-with-multiple-connections)
+  reproduced the failure. Five consecutive stock checks passed with a
+  single local subscriber, and two more passed after the controlled
+  reproduction on the same Linux boot.
+
+This sequence is consistent with the [delayed V44 factory reset](A100_BOOT.md#recovery-paths).
+The cable gap hid the initial reset cause. Neither the factory command
+nor a boot-ROM USB device was captured. A normal handshake does not
+establish that settings survived. No boot image was transferred.
 
 ### Factory settings file
 
@@ -3167,10 +3270,9 @@ for the current implementation priorities.
 9. **Open implementation.** Make a local speaker simulator from synthetic
    status, playback and volume fixtures. A first milestone is volume sync in
    both directions with the physical speaker disconnected.
-10. **USB recovery.** Open the speaker, read the module's version marking,
-    find the boot button on the LS9 and tap J1 pins 17/21/23 (VBUS, D+, D−)
-    past the Exar hub. Hold the button at power-up and check, without
-    flashing, whether a PC sees `1286:8174`.
+10. **USB recovery.** Identify the carrier and module revisions, then verify
+    the [A100 boot control and factory USB route](#a100-usb-boot-evidence)
+    before considering an enumeration-only service test.
 11. **Recovery first.** Before any on-device firmware trial, establish a
     documented recovery path and a restorable backup for that exact board.
     The network image alone cannot restore the complete speaker. The

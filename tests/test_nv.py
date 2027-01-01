@@ -18,6 +18,7 @@ ANCHORS = {
     0x12: "uuid",
     0x1F: "zoneid",
     0x20: "ddms_sp_type",
+    0x44: "BT_CONTROLLER",
     0xCA: "StereoPairMode",
     0xCB: "StereoPairTimeOut",
 }
@@ -61,6 +62,16 @@ def test_non_secret_values_pass_through(cli):
 def test_network_critical_items_are_write_guarded(cli):
     for name in ("ssid", "passphrase", "netif", "staticip", "factory_reset"):
         assert name in cli.NV_DANGEROUS
+
+
+def test_bluetooth_write_requires_force(cli, monkeypatch, capsys):
+    def unexpected_connection(host):
+        raise AssertionError("unapproved write reached the speaker")
+
+    monkeypatch.setattr(cli, "event_connect", unexpected_connection)
+    for mode in ("0", "3"):
+        cli.nvwrite("unused", "BT_CONTROLLER", mode)
+        assert "--force" in capsys.readouterr().out
 
 
 def test_name_validation_and_suggestions(cli):

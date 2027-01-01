@@ -125,21 +125,50 @@ flash layout. Never install an Invoke image on an A100.
 
 ## Backup inventory
 
-Status for the chief A100 on 2026-12-22, based on the saved partition
-map and private backup files. All nine entries in the private
-`fw/a100-mtd-20261219/SHA256SUMS` manifest passed verification.
-This checks file integrity only.
+Status for the chief A100 on 2026-12-31. All nine entries in
+`fw/a100-mtd-20261219/SHA256SUMS` passed verification and matched fresh
+device checksums. The live partition map also matched the saved map.
+The second private set in `fw/a100-recovery-20261231/` contains the map,
+three new data-area images and their SHA-256 manifest. Each image matched
+its expected length, a second read of the read-only MTD node and the
+saved file's checksum.
 
 | Local evidence | Contents |
 |---|---|
 | Checksums verified | `mtd0–3` (block 0 and bootloaders), `mtd5–6` (trusted components), `mtd7` (boot image), `mtd11` (BSL) and a separate `lsync_FENV.bin` |
-| Earlier files outside that manifest | `mtd4` (factory settings), `mtd13–15` (environment) |
-| Missing live partition copies | `mtd8` bootimgs_B, `mtd9` rootfs, `mtd10` app, `mtd12` fw_stat and `mtd16` localstorage |
+| New copies verified | `mtd8` bootimgs_B (10 MiB), `mtd9` rootfs (40 MiB), `mtd12` fw_stat (128 KiB) |
+| Earlier files outside both manifests | `mtd4` (factory settings), `mtd13–15` (environment) |
+| Missing live partition copies | `mtd10` app and `mtd16` localstorage, both mounted read-write as YAFFS2 |
+
+All 25,110,927 bytes of the SquashFS 4 filesystem matched the private
+`83_IMAGE_NETWORK` at offset `0x8402C0`. The comparison excludes partition
+padding. Offline extraction of `init.rc`, `testenv` and `luci_service`
+also matched the p3957 firmware files.
+The two boot images differ. The device reports 2,048-byte pages and
+64-byte spare areas. The copies omit spare bytes, and bad-block and ECC
+counters were unavailable. No NAND restore or alternate slot boot was tested.
 
 The 256 MiB `mtd17` device overlaps the partitions. The partition map
 shows two boot image slots and one 40 MiB root filesystem. There is no verified
 automatic rootfs rollback. The [network update](HARDWARE.md#shared-firmware-container)
 contains boot and rootfs regions and cannot restore a whole speaker.
+
+## Closed-speaker recovery checks
+
+The [USB diagnostic](LS9_BT_ROLLBACK.md#recovery-from-the-rear-service-usb)
+reaches V44 independently and reads settings over the internal LUCI UART.
+On the running A100, Linux reported `ttyS0` as the active console, shared
+with the host MCU. The console service was stopped, UART1 reported
+`unknown`, and `adbd` was disabled in the matching `init.rc`. The LS9
+was USB host to the Exar hub. No USB gadget controller or serial gadget
+was visible. The Mac saw the Revox FTDI adapter only.
+
+The [LS9 datasheet, pp. 14–15](https://fcc.report/FCC-ID/2ADBM-LS9-AC11DBT/3586795.pdf#page=14)
+distinguishes the USB interface, debug UART and host UART. Board revision
+and routing still need physical confirmation. A module specification
+alone does not establish a usable port on this speaker. The next evidence
+needed is a board photo or service schematic identifying the installed
+module revision and any direct factory service connection.
 
 ## Before any flash trial
 
@@ -151,8 +180,9 @@ contains boot and rootfs regions and cannot restore a whole speaker.
 - [ ] Identify the installed LS9 revision and its USB recovery interface.
       The external service USB is the controller's serial console. The
       [Libre guide](https://fcc.report/FCC-ID/2ADBM-LS9-AC11DBT/2974256.pdf#page=15)
-      documents USB boot on an evaluation kit. The A100's internal hub
-      and access to the module still need verification.
+      documents USB boot on an evaluation kit. The [live USB tree](HARDWARE.md#a100-usb-boot-evidence)
+      confirms the internal hub. A direct factory USB connection and
+      boot control on this assembly remain unverified.
 - [ ] Confirm an independent recovery environment can start without the
       installed Linux system or network and read the expected partitions.
       USB enumeration alone only establishes device detection.

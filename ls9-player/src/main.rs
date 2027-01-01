@@ -49,12 +49,18 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "tone" | "supervise" | "play" | "sendspin" | "airplay2" => speaker_command(&command),
+        #[cfg(feature = "bluetooth")]
+        "bluetooth-check" | "bluetooth-probe" | "bluetooth" => speaker_command(&command),
         "test-clip" => test_clip(),
         "--version" | "-V" => {
             println!("ls9-player {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         _ => {
+            #[cfg(feature = "bluetooth")]
+            eprintln!(
+                "ls9-player bluetooth-check | bluetooth-probe | bluetooth --peer XX:XX:XX:XX:XX:XX"
+            );
             eprintln!(
                 "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start|--trace-controls] | airplay2 [--name N] [--port P] [--state DIR] [--no-speaker] [--no-mfi] [--hold SECONDS] | --version"
             );
@@ -115,6 +121,28 @@ fn speaker_command(command: &str) -> ExitCode {
         "sendspin" => ls9::sendspin(),
         #[cfg(feature = "airplay2")]
         "airplay2" => ls9::airplay2(),
+        #[cfg(feature = "bluetooth")]
+        "bluetooth" => ls9::bluetooth(),
+        #[cfg(feature = "bluetooth")]
+        "bluetooth-check" | "bluetooth-probe" => {
+            if std::env::args_os().len() != 2 {
+                eprintln!("usage: ls9-player {command}");
+                return ExitCode::from(2);
+            }
+            use ls9_player::sys::bluetooth;
+            let result = if command == "bluetooth-check" {
+                bluetooth::check().map(|()| println!("exclusive preflight passed, no bind"))
+            } else {
+                bluetooth::probe().map(|info| println!("{info:?}, released hci0"))
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("ls9-player {command}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
             eprintln!("ls9-player {command}: not in this build");
             ExitCode::from(2)
@@ -167,7 +195,7 @@ mod ls9 {
         })
     }
 
-    #[cfg(any(feature = "sendspin", feature = "airplay2"))]
+    #[cfg(any(feature = "sendspin", feature = "airplay2", feature = "bluetooth"))]
     fn connect_stream() -> Result<BinderFocus<LinuxBinder>, ls9_player::player::Error> {
         connect()?.with_handoff(std::path::Path::new(ls9_player::transport::OUTPUT_DIR))
     }
@@ -292,6 +320,27 @@ mod ls9 {
             }
             Err(error) => {
                 log(&format!("error: {error}"));
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    #[cfg(feature = "bluetooth")]
+    pub fn bluetooth() -> ExitCode {
+        use ls9_player::{bluetooth::runtime::peer_address, source::Host};
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let [flag, address] = args.as_slice() else {
+            return usage_error("bluetooth", "expected --peer XX:XX:XX:XX:XX:XX");
+        };
+        let Some(peer) = peer_address(address).filter(|_| flag == "--peer") else {
+            return usage_error("bluetooth", "invalid --peer address");
+        };
+        sys::catch_stop_signals();
+        let host = Host::new(connect_stream, AlsaOutput::new, sys::stop_requested, log);
+        match sys::bluetooth::run(peer, host) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("ls9-player bluetooth: {error}");
                 ExitCode::FAILURE
             }
         }
@@ -461,6 +510,10 @@ mod ls9 {
         match args.first().map(String::as_str) {
             None => return usage_error("supervise", "missing command, e.g. `supervise tone`"),
             Some("supervise") => return usage_error("supervise", "cannot supervise itself"),
+            #[cfg(feature = "bluetooth")]
+            Some("bluetooth-check" | "bluetooth-probe" | "bluetooth") => {
+                return usage_error("supervise", "Bluetooth commands are one-shot only");
+            }
             Some(_) => {}
         }
         sys::catch_stop_signals();

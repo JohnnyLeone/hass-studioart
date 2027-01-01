@@ -1,0 +1,272 @@
+# A100 Bluetooth configuration recovery on LS9 p3957
+
+**Hold the persistent trial.** The stock value on the test A100 is
+`BT_CONTROLLER=3` (LibreEnv ID `0x44`). The proposed test value is 0.
+A reboot retains a changed value. The read-only checks below work today.
+USB readback works without IP. Writing the restore value, booting with it
+and recovering with the LS9 service down have yet to be demonstrated.
+
+## Rehearse without changing the speaker
+
+From the repository root, set `HOST` and `NAME` to the intended A100's
+address and exact Studioart name. Use a new private file under the
+ignored `fw/` directory on the development machine for the initial save.
+
+```sh
+BASE=fw/ls9-bt-stock-20261231.json
+python3 -m tools.ls9_bt_rollback "$HOST" --name "$NAME" --save "$BASE"
+```
+
+Keep the original file. Repeat these two checks before any trial and
+again after recovery.
+
+```sh
+python3 -m tools.ls9_bt_rollback "$HOST" --name "$NAME" --check "$BASE"
+python3 -m tools.ls9_control_check "$HOST" --require-stock
+```
+
+The [reader](../tools/ls9_bt_rollback.py) opens two fresh LUCI connections,
+waits for each subscription acknowledgement and requires matching named
+replies with valid checksums. It stores a device UUID digest, firmware,
+mode and schema locally with owner-only permissions. It refuses to overwrite
+a baseline or save a disabled device as stock. Keep the digest private.
+This identity comparison helps catch a wrong target. Verify the unit
+physically and use the pinned SSH host key too.
+
+| Reader exit | Meaning and next step |
+|---|---|
+| 0 | Both reads match the original mode. Skip writes. Verify running services separately. |
+| 10 | Both reads report 0 on the expected unit. Restore target is 3. Stop for the approved recovery procedure. |
+| Any other result | Stop. Check address, identity, firmware, transport and baseline. Never infer a value from a timeout. |
+
+[Control check](../tools/ls9_control_check.py) uses temporary SSH and
+probes LUCI and the controller tunnel. Stock mode requires one HCI worker
+and a connected BLE control peer. These are service checks. Confirm audio
+and the existing phone bond separately after a real restore.
+
+If the check reports a subscription but no valid `0x40` reply, close
+other local LUCI subscribers or run the check from a separate client IP.
+The [p3957 reply selection](PROTOCOL.md#volume-replies-with-multiple-connections)
+can send the volume answer to another connection from the same host.
+The check still fails until it receives a valid reply itself. There is
+no reason to reset the speaker to resolve a duplicate subscription.
+
+## Check CPU load after SSH recovery
+
+On the post-reset p3957 boot, three shells from previous compound SSH
+startup checks remained active under `TelnetServer` after the console
+connections closed. Both cores had zero idle ticks with PCM closed.
+Only the three known helper processes were terminated after verifying
+their start times, parents, command markers and lack of an active
+console. The stock services and SSH stayed up. Idle time returned to
+794 of 798 ticks over four seconds. [Bluetooth replay times](LS9_SOURCES.md#sustained-sbc-replay)
+roughly halved.
+
+Keep the console step to the single service start. Run further checks
+through SSH. Before timing a player, compare the first line of
+`/proc/stat` twice, several seconds apart, with the speaker idle.
+If idle ticks do not advance, identify the competing workload before
+interpreting timings. Never stop shells by name or restart the shared
+handler to clear load.
+
+## Recovery from the rear service USB
+
+**Leave the recessed button alone.** On the V44 test unit, a
+[single brief press](HARDWARE.md#a100-rear-button) led to Wi-Fi setup,
+lost KleerNet pairing and a changed LS9 UUID. No LS9 USB boot device
+was observed. A changed UUID invalidates the old rollback fingerprint.
+
+Tested on the A100 V44 with LS9 p3957 on 2026-12-31. Use the Mac with
+the original private baseline, one connected A100 and no other serial
+reader. The [USB check](../tools/ls9_usb_recovery.py) makes no network
+requests. Leave the speaker powered normally. Run the stages separately.
+
+```sh
+python3 -m tools.ls9_usb_recovery
+python3 -m tools.ls9_usb_recovery --controller
+python3 -m tools.ls9_usb_recovery --check "$BASE" --name "$NAME"
+```
+
+| Result | What it establishes | Decision |
+|---|---|---|
+| One REVOXA100 FTDI adapter | macOS sees the controller's service connection | Check V44. Inventory alone never opens the port. |
+| V44 responds | The controller runs its local shell. Its displayed LS9 information can be cached. | Try USB readback. |
+| Two identical checked reads | The internal UART and LUCI setting service answered. Neither SSH nor TCP port 7777 is required by this test. | Use the same exit codes as the network reader. This tool cannot restore a value. |
+| V44 responds but readback fails | The LS9 state remains unknown. A timeout alone cannot identify the failed component. | Stop. Do not write, restart the shared handler or treat a controller response as proof of LS9 health. |
+| Marvell USB candidate | A device with the comparison platform's USB ID is present. Its identity and boot capability are unverified. | The tool refuses serial operations. Do not transfer images. |
+
+The local check sends only `help` and `getvalue`. The latter reports
+version 44 from local state in the [offline V44 replay](../tests/test_ls9_usb_recovery.py)
+with the console formatter stubbed and no LS9 traffic. No raw output is
+printed or saved. The second stage uses the V44 `libre get` handler at
+`0x2C1C4`. Its four queries reach the serializer at `0x37A70` as type 1,
+ID 208, with named `READ_` payloads. The replies must be type 2, status
+zero, with valid CRCs. The live speaker returned the expected name,
+device identity, firmware and mode 3 twice. The network services were
+left running throughout.
+
+The default serial output echoed the queries without the replies.
+`--check` temporarily enables the controller's UART log mirror. Replay
+showed `openlog` and `closelog` setting and clearing RAM byte
+`0x20001BD8`. The tool checks for pre-existing logging, closes its
+mirror on errors and verifies normal output afterwards. Keep the cable
+connected until it finishes. If interrupted by cable loss or a killed
+process, the mirror may stay on. Keep output private and confirm the
+logging state before another attempt. The tool has no NV write, reset
+or firmware upload command.
+
+**If the LUCI process itself is down**, the readback path is unavailable.
+An offline replay of the V44 `libre reset` branch at `0x2C324` cleared PB07,
+requested a 500 ms delay and set PB07 again with no LS9 traffic. This
+uses the pin also seen in the [controller recovery sequence](A100_BOOT.md#recovery-paths).
+The board connection and effect are unconfirmed. This branch was never
+sent to the speaker. Even a successful reset would retain mode 0.
+See the [independent boot checklist](LS9_USERSPACE.md#before-any-flash-trial).
+
+## Passive USB enumeration
+
+The [board investigation](HARDWARE.md#a100-usb-boot-evidence) separates
+the controller's service port from the LS9's own USB bus. To watch
+macOS for device changes without opening a port, run this from the
+repository root. No speaker actions are required.
+
+```sh
+python3 -m tools.ls9_usb_recovery --watch 30
+```
+
+The watcher polls the macOS I/O Registry. It prints relevant baseline
+devices and changes to USB identifiers and interface subclasses. Registry
+IDs stay in memory. It does not print product strings or serial numbers.
+Other USB devices connected during the run can also appear. Brief
+connections between samples can be missed. Exit 0 means sampling completed.
+
+On the running A100, the final 30-second test collected 52 snapshots.
+The FTDI adapter was `0403:6001` with interface subclass `ff`. That
+subclass alone cannot identify boot mode. Product ID `0d02` matches a
+Linux startup setting. `1286:8174` is a comparison-device candidate.
+Neither appeared. No boot transition was requested. Synthetic tests
+covered arrival, late interface metadata, nested hubs and removal.
+Even a new candidate would need independent identification before any
+further test. The watcher stops at observation.
+
+**Cable-only control.** The rear USB plug obstructs the recessed button
+on the test A100. With power connected, unplugging USB removed the FTDI
+device. A temporary ARM `ls9-player clock` process on the LS9 returned
+all 121 one-second samples over SSH (longest interval 1.013 s). After
+the cable was reseated the V44 console answered again. Uptime advanced,
+the handler and LUCI PIDs were unchanged and both controls reported
+volume 20. The player ran from RAM and exited without opening playback.
+The host cannot see USB enumeration or early controller output while
+the cable is out. See the [V44 reset branches](A100_BOOT.md#recovery-paths).
+
+## Preconditions for any future write
+
+1. Obtain approval for the specific change, rollback and reboots. Keep the
+   phone disconnected. Leave pairing data alone. Stop if playback is active.
+2. Prove a local LS9 recovery route on matching test hardware that can
+   read and restore this one setting and reboot independently of LUCI,
+   temporary SSH and the player. **Still missing.** The service USB reaches
+   the V44 controller. SSH and LUCI share network and boot dependencies.
+   Files or timers in RAM disappear at reboot. See the
+   [recovery checklist](LS9_USERSPACE.md#before-any-flash-trial).
+3. Confirm the baseline and both controls. Have the
+   independent route available throughout. Avoid restarting the shared
+   handler in isolation because of the
+   [BLE control failure](LS9_SOURCES.md#instrumented-restart-and-ble-control-channel-2026-12-31).
+
+## Restore procedure for a future approved trial
+
+1. Stop the experimental receiver, release its HCI descriptor and keep
+   automatic restarts off. Verify the original target with `--check`.
+2. If the reader exits with 10 (stored value 0), the candidate
+   network restore is one LUCI `0xD0` request with payload
+   `WRITE_BT_CONTROLLER,3`. The general CLI guards this item with
+   `--force`. The rehearsal tool has no write operation. Never use a
+   generic default, erase the environment or copy a partition to restore
+   this item.
+3. Treat a missing acknowledgement or client crash as an unknown outcome.
+   Run `--check` again from scratch even on success. Never retry a write
+   blindly. If the reads disagree, stay at 0, or fail, stop before a
+   reboot and use the previously verified independent route. If LUCI is
+   unreachable, use that route immediately.
+4. Only after two reads report 3, prepare for the approved reboot if the
+   disabled configuration was applied. Immediately before reboot, record
+   that boot's digest in a new private file on the development machine.
+   Do this for each planned reboot, even if a prior boot was recorded.
+   Stop if the check fails.
+
+   ```sh
+   BOOT=fw/ls9-before-restore.boot
+   python3 -m tools.ls9_control_check "$HOST" --probe-controls --save-boot "$BOOT"
+   ```
+
+5. After the approved reboot, re-enable temporary SSH. Repeat `--check`
+   for the same device, verify a different kernel boot and monitor
+   stock services for at least 15 minutes. A different process ID alone
+   cannot pass the boot check.
+
+   ```sh
+   python3 -m tools.ls9_control_check "$HOST" --after-boot "$BOOT" --require-stock --samples 91 --interval 10
+   ```
+
+6. Stop on another reboot, service replacement, missing control, OOM or
+   sustained LUCI memory growth. Review the memory trend manually.
+   Confirm the same phone reconnects without pairing again, then verify
+   stereo playback, pause, volume and source changes.
+
+## Evidence from 2026-12-31
+
+The private backup's `lsync_FENV.bin` matched the speaker by SHA-256.
+The factory body passed CRC32 and contained ASCII 3 at ID `0x44`.
+A read-only check of all 64 slots each in `cenv` and `senv` found no
+record for that ID. This is consistent with the unit using its factory
+value. A future explicit write of 3 could leave an override even if the
+effective value matches. Byte-for-byte restoration has not been tested.
+
+The [mock store](../tests/test_ls9_bt_rollback.py) saw a single restore
+packet with a normal reply and with a dropped acknowledgement. Fresh
+reads distinguished a lost reply after applying the change from a lost
+request with the old mode still present. On the running A100 a temporary
+record correctly rejected the unchanged boot. The different-boot case
+was tested with simulated SSH observations.
+
+The temporary ARM build refused stock mode before HCI access. All 33
+simulated Bluetooth tests passed on the LS9 CPU. The stock baseline
+passed 91 samples over 15 min 32 s on the same boot with the same handler
+and LUCI process. One HCI worker and one BLE peer remained present.
+Both control paths responded. LUCI anonymous memory ranged from 960 to
+964 KiB. RSS was 2,888 KiB at both ends. Two fresh LUCI reads still
+reported 3. No configuration write, reboot, service restart, radio claim
+or pairing took place. This measures healthy stock operation only.
+
+### Why the player stopped using getenv
+
+A separate shell read printed 3 and then exited with SIGSEGV (139).
+The LS9 stayed up. No retained dump or fault location was available.
+Both `getenv` and `setenv` resolve to the same `testenv` binary. The
+local p3957 copy matched the device by SHA-256
+(`7b60e468f7e88858497a7e3ff03c5a16063c02b4116856c02ae6d3f2a732cefd`).
+
+The Thumb disassembly shows a callback registration for the literal
+name `ssid` at `0x2332` and the Binder thread pool starting at `0x2350`,
+both before command selection. An `EnvHelper::getenvvalue` call at
+`0x23fe` handles a read, with a successful
+read printing the value at `0x246a`. The shared exit path logs
+“testenv app closed successfully” at `0x242e` **before** conditional
+`RefBase::decStrong` at `0x2440` and return at `0x245c`. Neither the
+value nor that log line proves clean exit. The fault could be in logging,
+cleanup, another thread or process shutdown. No evidence identifies
+a specific instruction or establishes that the writer also crashes.
+
+An [offline replay](../tests/test_ls9_testenv_replay.py) executed the
+client's main function with stubbed library calls. Both success and
+failure from each environment helper led to the same closing log and
+exit code zero. Passing the full executable path as `argv[0]` skipped
+the helper, printed a name error and also returned zero. The replay
+doesn't exercise real Binder threads, destructors or persistent storage.
+
+The [player](../ls9-player/src/bluetooth/controller.rs) now queries
+loopback LUCI with a two-second budget. Only a checked, named
+`BT_CONTROLLER:0` reply can pass the setting gate. The other runtime
+guards still apply. There is no shell fallback. Avoid relying on
+`setenv` as an independent recovery route.

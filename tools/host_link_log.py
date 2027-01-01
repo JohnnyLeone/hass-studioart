@@ -41,6 +41,8 @@ NAMES = {
     106: "speaker type",
     111: "Tunnel Start",
     112: "Tunnel Data",
+    114: "RebootRequest",
+    115: "OnReboot",
     124: "netstatus",
     151: "RSSI",
     208: "NV Read",

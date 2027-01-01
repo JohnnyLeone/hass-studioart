@@ -17,6 +17,9 @@ use crate::alsa::{self, PcmConfig};
 use crate::player::{Error, Format, Output};
 use crate::transport::{BINDER_WRITE_READ, Command, Driver, encode};
 
+#[cfg(feature = "bluetooth")]
+pub mod bluetooth;
+
 #[cfg(target_env = "musl")]
 type OffT = i64;
 #[cfg(not(target_env = "musl"))]

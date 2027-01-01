@@ -177,6 +177,11 @@ impl Playout {
         self.queue.back().map(Chunk::end)
     }
 
+    /// Timestamp of the next frame to render, including queued output.
+    pub fn rendered_until(&self) -> Option<f64> {
+        self.cursor.map(|(base, offset)| base as f64 + offset)
+    }
+
     /// Drop audio that should already have played, while not rendering
     /// (paused). Snaps the next block.
     pub fn discard_before(&mut self, server_time: i64) {

@@ -1,7 +1,7 @@
 # Progress
 
 Short status of the project. Update it with each research PR.
-Last updated 2026-12-29.
+Last updated 2026-12-30.
 
 **Goal** — keep the Revox STUDIOART A100 usable with maintainable,
 open-source software. Start with a [temporary player on stock LS9 Linux](LS9_USERSPACE.md).
@@ -13,8 +13,8 @@ Prove independent recovery before testing a replacement root filesystem.
 | Home Assistant integration | ✅ Released (v0.20.2) | [README](../README.md) |
 | Network protocol (ports 50007, 7777) | ✅ Mostly mapped | [PROTOCOL.md](PROTOCOL.md) |
 | LS9 audio player | 🟡 C client played on both A100s and yielded to AirPlay. Rust player with Binder transport, ALSA output and a `tone` command. Ran on the chief A100 from `/tmp`: granted, tone heard on both speakers, touch pause/resume and volume callbacks work, hands over to AirPlay, released cleanly. A supervisor clears the controller's stale source after a crash. Plays local 48 kHz WAV clips, left/right correct on the pair. **Sendspin player plays Music Assistant's stream** (own mDNS, Noise-encrypted 1.0.0-rc2, timed PCM) with native volume and mute; Music Assistant keeps it as a player of its own next to the AirPlay one, whose single Sendspin slot its AirPlay bridge holds; power stays with the speaker (the controller never reports it); measures its network timing and adapts `min_buffer_ms` (170 ms on the office Wi-Fi instead of 300), keeps a settable output delay, detects dead connections, and sends the speaker's own pause, resume, next, previous and stop to Music Assistant's queue (controller role), admits server connections by the spec's multiple-server rules (a probe no longer disconnects Music Assistant), and passes Music Assistant's mixed-in announcements. **AirPlay 2 receiver** (opt-in `airplay2`) plays iPhone and Music Assistant streams on the sender's timeline, with the speaker's controls and volume going back to the sender; pairing and measuring the speaker's own output delay pending | [ls9-player](../ls9-player/README.md) · [First implementation](LS9_USERSPACE.md#first-implementation) |
-| LS9 backup | 🟡 Nine files verified against existing checksums. Five live partition copies missing | [Inventory](LS9_USERSPACE.md#backup-inventory) |
-| LS9 recovery | ⛔ Independent boot and restore unproven on A100. No verified rootfs rollback | [Recovery checklist](LS9_USERSPACE.md#before-any-flash-trial) |
+| LS9 backup | 🟡 Original nine files matched the speaker. Added verified boot B, rootfs and firmware status copies. Two live YAFFS2 partition copies missing | [Inventory](LS9_USERSPACE.md#backup-inventory) |
+| LS9 recovery | 🟡 V44 USB readback tested. Rear button risks factory reset. Direct LS9 boot connection and independent restore unverified | [Board evidence](HARDWARE.md#a100-usb-boot-evidence) · [Rear button](HARDWARE.md#a100-rear-button) · [USB checks](LS9_BT_ROLLBACK.md#recovery-from-the-rear-service-usb) · [Recovery checklist](LS9_USERSPACE.md#before-any-flash-trial) |
 | LS9 ↔ controller link | ✅ Reconstructed, partly verified live. Normal SET acknowledgement path traced in build 3957 | [UART replies](HARDWARE.md#traffic-observed-on-the-link) |
 | Controller hardware and pins | 🟡 From firmware, board not checked | [HARDWARE.md](HARDWARE.md#controller-firmware-image) |
 | Controller boot, power, timers | ✅ Reconstructed | [A100_BOOT.md](A100_BOOT.md) |
@@ -80,6 +80,71 @@ detection. Music Assistant reconnected 2.021 s into that run. Stopping
 the supervisor shut the child down cleanly. The previous build was
 restored. No active playback crash or simultaneous live takeover was
 induced.
+
+## Bluetooth (2026-12-30)
+
+The [stock A100 negotiation](LS9_SOURCES.md#stock-a100-bluetooth-negotiation-2026-12-30)
+exposed one SBC sink. The iPhone streamed at 328 kb/s. The firmware
+contains AAC code, but the active endpoint registration stops after
+SBC. The [independent receiver](LS9_SOURCES.md#independent-bluetooth-receiver)
+now decodes SBC and [AAC-LC](LS9_SOURCES.md#aac-lc-negotiation-and-decoding)
+media payloads offline and feeds 44.1 or 48 kHz
+input into the player's 48 kHz stereo queue. Reference comparisons and
+ARMv7 emulation passed. Live reception still uses stock Bluetooth.
+The [live ownership trial](LS9_SOURCES.md#live-ownership-and-automatic-recovery)
+claimed and released the A100's HCI user channel. Stock Bluetooth returned
+with the same adapter identity and pairing file. An [unexpected reboot](LS9_SOURCES.md#reconnect-and-unexpected-restart)
+preceded successful iPhone reconnection and playback. A [restart without
+claiming Bluetooth](LS9_SOURCES.md#restart-without-claiming-bluetooth)
+also lost port 50007. The kernel killed `luci_service` under memory
+pressure around seven minutes later and the LS9 rebooted on its own.
+The [LUCI replay](LS9_SOURCES.md#luci-listener-and-queue-lifetime) reproduced
+queue growth during a stalled callback and a stale entry after failed
+death registration. The queue drained on resume. A healthy stock process
+still had peak RSS of 2,912 KiB after more than 11 hours.
+An [offline replay](LS9_SOURCES.md#keeping-shared-controls-available) retained
+the shared LUCI and AUX registrations with stock Bluetooth disabled.
+The [instrumented repeat](LS9_SOURCES.md#instrumented-restart-and-ble-control-channel-2026-12-31)
+on 2026-12-31 isolated the busy thread to BLE control. LUCI anonymous
+memory grew by 1.79 MiB/s. USB captured the controller's `Libre rst`
+recovery path. Keep the stock handler running until the local BLE peer
+and controller tunnel can survive an audio handover.
+
+The [exclusive mode](LS9_SOURCES.md#exclusive-bluetooth-startup) has a
+read-only preflight and a separate one-shot HCI probe. Offline tests
+exercise SBC negotiation, media channel setup, fragmented RTP audio,
+loss recovery and suspend/resume. Live phone connections still use
+stock Bluetooth. The proposed persistent switch from 3 to 0 has not
+been made. The [rollback rehearsal](LS9_BT_ROLLBACK.md) confirmed the
+factory file and live mode agree on 3. The player reads mode over
+loopback LUCI to avoid the crashing shell client. All 91 stock health
+checks passed over 15 min 32 s. An independent restore path remains
+unverified.
+
+The [single-phone host](LS9_SOURCES.md#single-phone-bluetooth-host-2026-12-31)
+now handles incoming ACL links, non-bonding Numeric Comparison, L2CAP,
+SDP and AVRCP in a packet replay. A simulated phone can deliver SBC or AAC
+through both transport layers to stereo PCM. The opt-in
+[interactive receiver](LS9_SOURCES.md#interactive-bluetooth-receiver)
+adds controller initialization, the HCI event loop, explicit terminal
+confirmation and source 31 audio focus. All 34 simulated Bluetooth tests
+passed on the LS9 CPU, including recovery after a 350 ms media pause.
+The [RAM-only SBC replay](LS9_SOURCES.md#sustained-sbc-replay) processed
+27.31 s of 44.1 kHz audio in 1.93 s and 25.09 s of 48 kHz audio in
+0.93 s. The receiver refused stock mode on the A100.
+With the [AAC endpoint](LS9_SOURCES.md#sustained-aac-replay), 41 regular
+Bluetooth tests and both sustained replays passed in RAM on the A100.
+Six AAC runs at both rates had no simulated underruns. At 44.1 kHz the
+slowest access unit took 18.77 ms in a fresh process and 5.83 ms after
+warmup. The phone's codec selection still needs a live trial.
+Real pairing and speaker playback through this receiver remain unverified.
+
+The [RAM-only iPhone investigation](LS9_SOURCES.md#ram-only-iphone-trial-on-p3957)
+found only one controller. The offline firmware replay distinguishes
+playback control, GATT cleanup and the persistent switch. None supplied
+a verified live radio handover. The historical restart tool now refuses
+live restart actions. The normal source-switch callback disconnects the
+A2DP profile. Verify the adapter state separately during a source change.
 
 ## Next steps
 

@@ -47,6 +47,19 @@ So far it contains:
 - [**crash recovery**](#crash-recovery-and-restarts) (`src/supervisor.rs`)
   checks output ownership and ALSA before clearing a stale source and
   retries failed receivers with bounded backoff.
+- **Bluetooth** (opt-in `bluetooth` feature) includes a
+  [single-phone host](../docs/LS9_SOURCES.md#single-phone-bluetooth-host-2026-12-31)
+  with L2CAP, SDP, non-bonding pairing, AVRCP, SBC and
+  [AAC-LC](../docs/LS9_SOURCES.md#aac-lc-negotiation-and-decoding) endpoints
+  and [exclusive controller diagnostics](../docs/LS9_SOURCES.md#exclusive-bluetooth-startup).
+  Run `cargo test --locked --no-default-features --features bluetooth bluetooth`.
+  The [SBC](../docs/LS9_SOURCES.md#sustained-sbc-replay) and
+  [AAC](../docs/LS9_SOURCES.md#sustained-aac-replay) replays measure decoding
+  and rendering at both rates without opening audio or a radio.
+  On the LS9, `bluetooth-check` reads readiness without claiming the
+  radio. The separate [interactive receiver](../docs/LS9_SOURCES.md#interactive-bluetooth-receiver)
+  requires exclusive ownership and refuses to start while stock Bluetooth
+  is enabled. It is experimental and has no automatic startup.
 - fakes for tests (`src/fake.rs`, and `src/fake_binder.rs`, which plays the
   kernel, the service manager and `mediaserver`)
 

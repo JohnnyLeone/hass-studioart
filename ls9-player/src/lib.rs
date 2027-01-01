@@ -15,6 +15,8 @@ pub mod airplay2;
 pub mod alsa;
 pub mod b64;
 pub mod binder;
+#[cfg(any(feature = "bluetooth", test))]
+pub mod bluetooth;
 pub mod control;
 pub mod fake;
 pub mod fake_binder;
