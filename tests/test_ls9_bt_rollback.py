@@ -218,8 +218,17 @@ def test_wrong_or_missing_history_is_inconclusive(trial):
     assert not (history / "disabled.json").exists()
 
 
-@pytest.mark.parametrize("failure", ["growth", "high", "missing", "mode", "reboot"])
-def test_failed_monitor_does_not_issue_record(trial, monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("failure", "guard"),
+    [
+        ("growth", "control or service check failed"),
+        ("high", "control or service check failed"),
+        ("missing", "control or service check failed"),
+        ("mode", "stored mode disagrees with requested stage"),
+        ("reboot", "boot or handler changed during final reads"),
+    ],
+)
+def test_failed_monitor_does_not_issue_record(trial, monkeypatch, failure, guard):
     from tools import ls9_bt_rollback as bt
 
     verify, state, history = trial
@@ -240,6 +249,6 @@ def test_failed_monitor_does_not_issue_record(trial, monkeypatch, failure):
         return original(host)
 
     monkeypatch.setattr(bt.control, "ssh_status", status)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=guard):
         verify("stock")
     assert not history.exists()

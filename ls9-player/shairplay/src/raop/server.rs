@@ -550,6 +550,32 @@ mod rtsp_tests {
         assert!(matches!(buffered.try_recv(), Ok(PlayoutCommand::Stop)));
     }
 
+    #[test]
+    fn airplay_1_is_refused_with_timed_delivery() {
+        use crate::raop::{connection::new_raop_connection, rtsp::dispatch};
+        let sdp = b"v=0\r\nm=audio 0 RTP/AVP 96\r\na=rtpmap:96 AppleLossless\r\n";
+        let addr = "127.0.0.1:7100".parse().unwrap();
+        let timed = RaopServer::builder()
+            .timed_delivery(true)
+            .build(Arc::new(Sink))
+            .unwrap();
+        let mut conn = new_raop_connection(timed.shared.clone(), addr, addr);
+        assert_eq!(
+            dispatch(&mut conn, &message("ANNOUNCE rtsp://a/1", sdp)).status_code(),
+            406
+        );
+        assert_eq!(
+            dispatch(&mut conn, &message("SETUP rtsp://a/1", &[])).status_code(),
+            406
+        );
+        let plain = receiver(None);
+        let mut conn = new_raop_connection(plain.shared.clone(), addr, addr);
+        assert_ne!(
+            dispatch(&mut conn, &message("ANNOUNCE rtsp://a/1", sdp)).status_code(),
+            406
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_setup_returns_success_only_for_a_signed_response() {
         let path = "POST /auth-setup";

@@ -47,6 +47,11 @@ Added:
   the first packet, cancelled on pause, flush or disconnect.
 - Stream-specific AirPlay 2 TEARDOWN handling and a callback reporting
   whether the sender ended a stream or the whole session.
+- Hardening (2027-01-01): an empty UDP datagram no longer ends a realtime
+  stream; realtime control packets count only from the sender's address;
+  stopping a buffered stream also ends its accept and receive task; with
+  timed delivery, AirPlay 1 ANNOUNCE and SETUP are refused (406), as that
+  path cannot deliver timed audio.
 
 Removed, to keep one platform (Linux) and AirPlay 2 audio:
 

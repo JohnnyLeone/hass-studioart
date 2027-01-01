@@ -88,39 +88,57 @@ fn request(remote: &Remote, port: u16, command: Command) -> std::io::Result<Stri
 fn worker(rx: &Receiver<Msg>, log: fn(&str)) {
     let mut remote: Option<Remote> = None;
     let mut port: Option<u16> = None;
-    while let Ok(msg) = rx.recv() {
+    while let Ok(first) = rx.recv() {
+        // A knob turn queues many volume commands, each a network round
+        // trip: keep only the newest volume of what is waiting.
+        let mut batch = vec![first];
+        batch.extend(rx.try_iter());
+        let last_volume = batch
+            .iter()
+            .rposition(|m| matches!(m, Msg::Command(Command::Volume(_))));
+        for (i, msg) in batch.into_iter().enumerate() {
+            if matches!(msg, Msg::Command(Command::Volume(_))) && Some(i) != last_volume {
+                continue;
+            }
+            handle(msg, &mut remote, &mut port, log);
+        }
+    }
+}
+
+fn handle(msg: Msg, remote: &mut Option<Remote>, port: &mut Option<u16>, log: fn(&str)) {
+    {
         match msg {
             Msg::Remote(r) => {
                 if remote.as_ref() != Some(&r) {
                     log(&format!("dacp: sender offers remote control (id {})", r.id));
-                    remote = Some(r);
-                    port = None;
+                    *remote = Some(r);
+                    *port = None;
                 }
             }
             Msg::Command(command) => {
-                let Some(r) = &remote else {
+                let Some(r) = remote.as_ref() else {
                     log(&format!("dacp: no remote control for {command:?}"));
-                    continue;
+                    return;
                 };
                 if port.is_none() {
-                    port = mdns::resolve_srv(&r.service(), Duration::from_secs(2))
+                    *port = mdns::resolve_srv(&r.service(), Duration::from_secs(2))
                         .ok()
                         .flatten();
-                    match port {
+                    match *port {
                         Some(p) => log(&format!("dacp: control server on port {p}")),
                         None => {
                             log("dacp: the sender's control server did not answer");
-                            continue;
+                            return;
                         }
                     }
                 }
-                let Some(p) = port else { continue };
+                let Some(p) = *port else { return };
                 match request(r, p, command) {
                     Ok(status) => log(&format!("dacp: {command:?}: {status}")),
                     Err(e) => {
                         log(&format!("dacp: {command:?} failed: {e}"));
                         // Look the server up again next time.
-                        port = None;
+                        *port = None;
                     }
                 }
             }

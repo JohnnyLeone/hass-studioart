@@ -1998,7 +1998,9 @@ either message.
 
 The LS9 has one ALSA output (`hw:0,0`, 48 kHz, S32_LE, 2 channels, one
 substream). The renderers (`airplay_v2`, `spotifySingleSpk`, `LibreDmr`,
-Cast) open it directly, and `airplay_v2` keeps it open even when idle. The
+Cast) play through `AudioTrack`; the PCM is open only while one plays
+(later live checks found it closed while idle, see
+[LS9_SOURCES](LS9_SOURCES.md)). The
 controller decides the handover:
 
 1. The LS9 sends `IsAllowedRequest` (`0x0A`) with the new source number.
@@ -3023,7 +3025,7 @@ run next to the stock renderers. Checked on 2026-12-20:
 | Official armv7 build of `sendspin-cli` 1.0.1 | Does not run on the LS9. It needs glibc 2.38 and `GLIBCXX_3.4.32` and links Avahi, PortAudio, PulseAudio and PipeWire. The LS9 has glibc 2.27, LLVM `libc++` for the framework and kernel 3.8.13 |
 | Custom build | Possible. `sendspin-cpp-cli` can be built ALSA-only (`SENDSPIN_CLI_WITH_PORTAUDIO/PULSE/PIPEWIRE=OFF`), mDNS is optional and `-s host` connects out without it. A fully static musl build avoids the library mismatch. Kernel 3.8 has no `getrandom`, so its crypto needs a `/dev/urandom` fallback |
 | Hardware | Cortex-A7 with NEON, hard-float, about 117 MB free RAM, 32 MB `/tmp`, about 47 MB free on `/lsync` |
-| Audio output | One PCM (`hw:0,0`, 48 kHz S32_LE stereo, one substream). The stock renderers play through `AudioTrack`, and `airplay_v2` keeps the PCM open |
+| Audio output | One PCM (`hw:0,0`, 48 kHz S32_LE stereo, one substream). The stock renderers play through `AudioTrack`; the PCM is closed while idle |
 | Output focus | The `libre.sourceswitch` Binder service ([Source handover](#source-handover)). A network client cannot request it (status 3) |
 | Volume and partner | The controller sets the volume; the LS9's ALSA level is fixed. A Kleernet partner follows automatically because all audio passes through the controller's DSP |
 | Start at boot | No unconditional boot hook on a writable partition (see below). Start it after each boot, or through Cast's process list when Cast is enabled |

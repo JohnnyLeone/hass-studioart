@@ -260,3 +260,18 @@ def test_ble_control_and_unnamed_worker_are_separate(check, connected):
     assert "unnamed_ticks=4992" in counters
     assert f"ble_control_connected={connected}" in counters
     assert "binder_ticks=3" in counters
+
+
+def test_describe_hides_addresses_and_device_paths():
+    import subprocess
+
+    from tools import ls9_control_check as control
+
+    host = "192.0.2.7"
+    failed = subprocess.CalledProcessError(255, ["ssh", f"root@{host}", "x"])
+    assert control.describe(failed) == "SSH command failed (exit 255)"
+    timeout = subprocess.TimeoutExpired(["ssh", f"root@{host}"], 10)
+    assert host not in control.describe(timeout)
+    busy = OSError(16, "Resource busy", "/dev/cu.usbserial-SERIAL123")
+    assert control.describe(busy) == "Resource busy"
+    assert control.describe(ValueError("fixed text")) == "fixed text"

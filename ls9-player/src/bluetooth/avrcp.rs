@@ -100,12 +100,17 @@ impl Remote {
                         self.subscription = Some(*tag);
                         vendor(*tag, 15, NOTIFY, &[VOLUME, absolute(*volume)])
                     }
-                    (0, 0x50, [value @ 0..=127]) => {
-                        // AVRCP §6.13.3: retain the subscription on remote changes.
-                        *volume = ((u16::from(*value) * 100 + 63) / 127) as u8;
+                    (0, 0x50, [value]) => {
+                        // AVRCP §6.13.1: bit 7 is reserved and ignored.
+                        // §6.13.3: retain the subscription on remote changes.
+                        let value = value & 0x7f;
+                        *volume = ((u16::from(value) * 100 + 63) / 127) as u8;
                         vendor(*tag, 9, *pdu, &[absolute(*volume)])
                     }
-                    _ => vendor(*tag, 10, *pdu, &[1]),
+                    // Known PDU with bad parameters: invalid parameter (1);
+                    // anything else: invalid command (0).
+                    (_, 0x10 | NOTIFY | 0x50, _) => vendor(*tag, 10, *pdu, &[1]),
+                    _ => vendor(*tag, 10, *pdu, &[0]),
                 });
             }
             [_, _, _, ..] => reply[3] = 8, // AV/C NOT IMPLEMENTED

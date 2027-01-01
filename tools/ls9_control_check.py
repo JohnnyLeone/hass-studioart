@@ -136,6 +136,23 @@ def playback(host):
     return f"source={data['source']} state={data['state']} volume={data['volume']}"
 
 
+def describe(error):
+    """A fixed text for an error, without host names, addresses or paths.
+
+    Subprocess errors repeat the whole SSH command line (with the speaker's
+    address) and OSError the device path (a USB adapter's serial number).
+    """
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "SSH command timed out"
+    if isinstance(error, subprocess.CalledProcessError):
+        return f"SSH command failed (exit {error.returncode})"
+    if isinstance(error, subprocess.SubprocessError):
+        return "SSH command failed"
+    if isinstance(error, OSError):
+        return error.strerror or type(error).__name__
+    return str(error)
+
+
 def ssh_status(host):
     known_hosts = Path(__file__).resolve().parents[1] / "fw" / "known_hosts"
     return subprocess.run(

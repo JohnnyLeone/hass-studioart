@@ -61,11 +61,13 @@ const START_SIGNATURE: u8 = 1;
 
 pub struct Chip<B> {
     bus: B,
+    /// The protocol version, read once: it cannot change at run time.
+    major: Option<u8>,
 }
 
 impl<B: I2cBus> Chip<B> {
     pub fn new(bus: B) -> Self {
-        Chip { bus }
+        Chip { bus, major: None }
     }
 
     /// Retry a NACK. A partial transfer may have moved the device's
@@ -124,8 +126,14 @@ impl<B: I2cBus> Chip<B> {
 
     /// Authentication protocol major version: 2 or 3.
     pub fn protocol_major(&mut self) -> io::Result<u8> {
+        if let Some(major) = self.major {
+            return Ok(major);
+        }
         match self.read_register(PROTOCOL_MAJOR, 1)?[0] {
-            major @ (2 | 3) => Ok(major),
+            major @ (2 | 3) => {
+                self.major = Some(major);
+                Ok(major)
+            }
             major => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported MFi protocol {major}"),

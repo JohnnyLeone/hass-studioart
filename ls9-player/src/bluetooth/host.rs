@@ -232,6 +232,8 @@ impl Session {
             {
                 self.acl(u16::from_le_bytes([*a, *b]), data, now_ms, play_at_us)
             }
+            // The phone keeps sending media until our close completes.
+            [2, ..] if self.state() == State::Closed => Ok(()),
             _ => Err(Error::Packet),
         };
         if matches!(

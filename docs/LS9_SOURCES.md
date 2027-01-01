@@ -210,7 +210,10 @@ PTP master time, or `None` while paused or after a flush) and
 control port open; the sender's sync packets give the anchor and FLUSH
 reaches the session.
 
-The realtime sync packet (`0x80 0xD7`), checked live against an iPhone:
+The realtime sync packet (`0x80 0xD7`), determined empirically from live
+iPhone and Music Assistant streams (not from Apple documentation). Whether
+bytes 4..8 carry a fixed offset relative to the audible frame is settled
+only by the pending lip-sync comparison with the stock receiver:
 
 | Bytes | Content |
 |---|---|
@@ -326,6 +329,21 @@ and other network tasks can continue.
 | Invalid sender request | 400 |
 | Signer fails or supplies an empty response | 503 |
 | Response prepared | 200 with a binary body |
+
+**Firmware evidence** (stock `airplay_v2_0_4`, Thumb code):
+`open("/dev/i2c-0")` and `ioctl(I2C_SLAVE, 0x10)` at `0x2df9e–0x2dfb0`;
+certificate length and data from registers 0x30 and 0x31 at `0x2dede` and
+`0x2df16`; the version helper at `0x2e0f8` reads register 0x02; version 3
+writes a SHA-256 digest to 0x21 (`0x2dffa`, `0x2e01c`), any other version
+a SHA-1 digest with a 2-byte length to 0x20 (`0x2e00c–0x2e04c`); signing
+starts with 1 at 0x10 (`0x2e058–0x2e06a`), the signature comes from 0x11
+and 0x12 (`0x2e07a`, `0x2e0b0`); transfers retry with `usleep(5000)`.
+The `/auth-setup` handler (`0x362c2–0x3644c`) checks version byte 1 and 33
+bytes, rejects an all-zero shared secret, derives key and IV with
+`SHA1("AES-KEY"|"AES-IV" ‖ secret)`, signs receiver key ‖ sender key and
+replies key, certificate and signature with big-endian lengths. The cipher
+helpers (`0x2d9fc`, `0x2da22`) are unlabelled: AES-128-CTR and the 16-byte
+truncation are confirmed by the iPhone accepting the response, not traced.
 
 The tests exercise the RTSP dispatcher with a simulated signer, including
 the build without the optional FairPlay feature. On the A100 the player
@@ -869,8 +887,10 @@ Rust host remains unverified.
 
 **Candidate persistent change, awaiting approval.** The proposed boot test
 changes only `BT_CONTROLLER` (NV item `0x44`) from 3 to 0 and requires a
-reboot. Stock Bluetooth would be unavailable. Its initialization also
-loads `bt8xxx`, so the radio may be absent. A reboot alone would keep
+reboot. Stock Bluetooth would be unavailable. Stock initialization is also
+what loads `bt8xxx`, so in mode 0 there is no radio until the player loads
+the driver itself ([mode table](#bluetooth-controller-ownership-2026-12-30)); that step
+is not implemented yet. A reboot alone would keep
 the new value. Before writing, verify a recovery route independent of
 LUCI and the temporary player, including the ability to restore 3 and
 reboot if network controls fail. Temporary SSH does not survive a reboot.
@@ -1320,9 +1340,21 @@ that setting. In `libbluetooth.so`, `BtENVCheck` at `0x1181a–0x11848`
 returns false on ASCII zero. `initialize` then exits at `0x110f0`,
 before both the driver load and the HAL open. For value 3, the command
 selected at `0x11230` loads `bt8xxx` with `mrvl/sd8887_bt_a2_new.bin`
-and `bt_fw_serial=0`. The firmware filename was inferred from code.
-The live sysfs parameter was unavailable. Disabling stock initialization
-may therefore leave no `hci0` until the stock driver is loaded separately.
+and `bt_fw_serial=0`. The live sysfs parameter was unavailable. The selection in `initialize`
+(`0x11214–0x11232`, re-checked 2027-01-01):
+
+| NV `0x44` | Stock action |
+|---|---|
+| `'0'` | `BtENVCheck` returns false; `initialize` exits at `0x110f0` before the `insmod` at `0x11254`: no driver, no `hci0` |
+| `'1'` | `bt8xxx` with `mrvl/sd8887_bt_a2.bin` and `bt_mac` from the factory (this firmware file is absent on p3957) |
+| `'2'` | `bt8xxx` with `mrvl/sd8887_bt_a2_new.bin` and `bt_mac` |
+| anything else, including `'3'` | `bt8xxx` with `mrvl/sd8887_bt_a2_new.bin`, no MAC override |
+
+So mode 0 is not "stock Bluetooth off, radio idle": it leaves no
+controller at all. The Rust host never loads a driver, and
+`bluetooth-check` requires one controller at index 0, so a 3→0 trial would
+fail its own precondition unless the player first loads `bt8xxx` with the
+mode-3 parameters. A restore must write exactly ASCII `3`.
 
 On the running p3957 unit, the installed `bt8xxx.ko` and
 `sd8887_bt_a2_new.bin` matched the extracted files (SHA-256 prefixes
@@ -1543,6 +1575,16 @@ The probes run after the socket sample, so short spikes can be missed.
 These results cover the healthy process only.
 
 #### Instrumented restart and BLE control channel (2026-12-31)
+
+**Mechanism (firmware, re-checked 2027-01-01).** In `luci_service`
+(SHA-256 prefix `3894bc688521`, raw vaddr), the BLE receive worker's header
+state logs "Receiving Header", calls `malloc(10)` at `0x7acc` and `recv`
+for 10 bytes at `0x7aec`. When `recv` returns 0 (the local BLE peer
+closed), it branches back to `0x7a90` without `free` and loops while the
+descriptor stays positive. A closed peer therefore turns into a busy loop
+that leaks one small block per pass, matching the CPU ticks and memory
+growth below. Stock LUCI cannot survive its BLE peer closing; a plan must
+keep that socket open or ensure the peer never connects.
 
 **Keep the stock handler running.** The repeat linked the rapid memory
 growth to the local BLE control connection. HCI ownership, phone pairing

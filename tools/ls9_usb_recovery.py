@@ -18,6 +18,7 @@ import tty
 from pathlib import Path
 
 from . import ls9_bt_rollback as bt
+from . import ls9_control_check as control
 
 VERSION = b"libre get 208 READ_FwVersion"
 FTDI = (0x0403, 0x6001)
@@ -179,10 +180,14 @@ def check(query, name, path):
             raise ValueError("inconsistent USB reads")
         return bt.compare(results[0], path)
     finally:
+        # Raised from here, this replaces any earlier error; the text says so.
         query(b"libre closelog")
         after = query(VERSION)
         if VERSION not in after or b"\xaa\xaa" in after or b"Ls9 drv" in after:
-            raise ValueError("could not confirm normal logging after check")
+            raise ValueError(
+                "could not confirm normal logging after check; "
+                "power-cycle the A100 to clear the controller's log mirror"
+            )
 
 
 def run(port, name, path):
@@ -267,7 +272,7 @@ def main():
         subprocess.SubprocessError,
         plistlib.InvalidFileException,
     ) as error:
-        parser.exit(1, f"STOP. {error}\n")
+        parser.exit(1, f"STOP. {control.describe(error)}\n")
     if mode is None:
         print("A100 V44 controller responds. LS9 status unknown.")
         return
