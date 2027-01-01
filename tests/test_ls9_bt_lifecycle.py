@@ -316,3 +316,121 @@ def test_vendor_reopen_and_bind_callback(busy):
     assert binds == [(41, 65535, 3), (40, 0, 1), (43, 65535, 3), (42, 0, 1)]
     assert results == [0, int(busy)]
     assert closed == [41, 40, 43, 42]
+
+
+@pytest.fixture
+def env_items():
+    h = Replay(
+        "libenvitems.so",
+        "31d6f29eff9f58afbb79f601353cc3bd461b61df8170dd876b7d8939ab0d8273",
+        0x77DC,
+        0x8F2C,
+        0x9004,
+    )
+    h.put(0x9DB0, 0x15000)
+    return h
+
+
+@pytest.mark.parametrize(("code", "slot"), [(1, 0x10), (2, 0x18)])
+@pytest.mark.parametrize("value", [b"3", b"0", None])
+def test_local_bt_mode_getters(env_items, code, slot, value):
+    """Run BnEnvItems::onTransact with fake parcels and a read-only store."""
+    h = env_items
+    service, table, name, request, response = range(0x10000, 0x15000, 0x1000)
+    h.put(service, table)
+    h.put(table + slot, 0x16001)
+    h.m.mem_write(name, b"BT_CONTROLLER\0")
+    calls, reply = [], []
+
+    def getter(obj, key, out):
+        calls.append((obj, key))
+        if value is None:
+            return -1
+        h.m.mem_write(h.word(out), value + b"\0")
+        return 0
+
+    h.stubs.update(
+        {
+            0x43D0: lambda *_: name,  # readCString
+            0x43F4: lambda *_: 0x44,  # readInt32
+            0x16000: getter,
+            0x4400: lambda *_: 0,  # log
+            0x440C: lambda dest, status, _: reply.append((dest, status)),
+            0x4430: lambda dest, string, _: reply.append((dest, h.string(string))),
+        }
+    )
+    result = h.call(0x4C3D, service, code, request, response)
+    assert calls == [(service, name if code == 1 else 0x44)]
+    if value is None:
+        assert result == 0xFFFFFFFF and not reply
+    else:
+        assert result == 0 and reply == [(response, 0), (response, value)]
+
+
+@pytest.mark.parametrize("status", [0, 1, -1])
+def test_local_restore_dispatch_only(env_items, status):
+    """Stop at a synthetic store. No Binder driver, device or flash access."""
+    h = env_items
+    service, table, value, request, response = range(0x10000, 0x15000, 0x1000)
+    h.put(service, table)
+    h.put(table + 0x1C, 0x16001)
+    h.m.mem_write(value, b"3\0")
+    calls = []
+
+    def store(obj, key, data):
+        calls.append((obj, key, h.string(data)))
+        return status
+
+    h.stubs.update(
+        {
+            0x43F4: lambda *_: 0x44,
+            0x43D0: lambda *_: value,
+            0x16000: store,
+            0x440C: lambda dest, rc, _: calls.append((dest, rc)),
+        }
+    )
+    result = h.call(0x4C3D, service, 4, request, response)
+    assert calls == [(service, 0x44, b"3"), (response, status & 0xFFFFFFFF)]
+    assert result == (0xFFFFFFFF if status < 0 else 0)
+
+
+@pytest.mark.parametrize("update", [False, True])
+def test_firstboot_status_branch(update):
+    """Regular startup versus the one-shot post-update path with synthetic I/O."""
+    h = Replay(
+        "../bin/firstboot",
+        "665c17edef4360a9d7b374bd602ddb8b32e0441c1a3e9f5c1a1f5fc03c748e78",
+        0x3E20,
+        0x5D1C,
+        0x5008,
+    )
+    buf, flag = 0x10000, 0x13000
+    h.put(0x5EEC, flag)
+    h.put(flag, 99)
+    calls = []
+
+    def read(fd, dst, size):
+        assert (fd, dst, size) == (10, buf, 0xB10)
+        h.put(dst + 0x18, 0x626F6F74 if update else 0)
+        return size
+
+    def open_status(label, *_):
+        calls.append(h.string(label))
+        return 10
+
+    h.stubs.update(
+        {
+            0x19D4: open_status,
+            0x115C: read,
+            0x1144: lambda *_: 0,
+            0x1048: lambda *_: 0,
+            0x1168: lambda *_: calls.append("copy_firmware"),
+            0x1770: lambda addr, *_: calls.append(("status", h.word(addr + 0x18))),
+            0x1174: lambda *_: calls.append("thread"),
+        }
+    )
+    assert h.call(0x1811, buf) == 0
+    assert h.word(flag) == int(update)
+    assert calls == [b"fw_stat"] + (
+        ["copy_firmware", ("status", 0), "thread"] if update else []
+    )

@@ -7,6 +7,88 @@ USB readback previously worked without IP but needs the LS9 setting
 service. Writing the restore value, booting with it and recovering with
 that service down have yet to be demonstrated.
 
+## Local recovery without LUCI
+
+**A local settings reader works on p3957. An independent way to launch
+it after a failed boot is still missing.** The current reader has no write
+operation. Leave the persistent trial on hold.
+
+| What failed | What can still work | Remaining dependency |
+|---|---|---|
+| Network access to SSH and LUCI | V44 service USB previously read the setting over UART | Running LS9 LUCI service |
+| LUCI process or shared handler | A process already running on Linux can query `libre.EnvItems` locally | Binder, `servicemanager`, `LibreEnv` and a way to run the process |
+| Linux startup, Binder or `LibreEnv` | No verified closed-speaker restore | Independent service environment for this A100 revision |
+
+### What the live test proved
+
+On 2027-01-01 the hashes of `startup.sh`, `firstboot`, `LibreEnv` and
+`libenvitems.so` on the A100 matched the extracted p3957 copies.
+`/system/bin/startup.sh` starts the Binder service manager, waits one
+second, launches `LibreEnv` and the Wi-Fi loader, waits three seconds,
+then launches LUCI. It starts `MessageBoxHandler` after another two
+seconds. Process start ticks on the same live boot were 2006, 2109,
+2410 and 2611 respectively. This confirms launch order only. A future
+recovery process must wait for actual service readiness.
+
+The [static ARM diagnostic](../tools/ssclient/bt_env_check.c) ran four
+times from tmpfs. All four runs read ASCII 3 by both name and ID. Three
+runs used an empty environment and input from `/dev/null`. SSH launched the program.
+The program itself uses only the local Binder service for these reads.
+SSH and LUCI stayed online. No outage or reboot was induced. Both normal
+control paths subsequently reported volume 19, the four processes kept
+their start ticks, PCM was closed and the temporary files were removed.
+
+To reproduce the build from the repository root with Docker and ARMv7
+emulation, use a temporary output directory on the development machine.
+
+```sh
+OUT=$(mktemp -d)
+docker run --rm --platform linux/arm/v7 -v "$PWD/tools/ssclient:/src:ro" \
+  -v "$OUT:/out" -w /src alpine:3.25 sh -ec '
+  apk add --no-cache build-base linux-headers >/dev/null
+  gcc -static -O2 -Iinclude bt_env_check.c binder.c -o /out/check'
+```
+
+Only run this on a verified p3957 image. The binary accepts no arguments,
+opens no network sockets and sets a five-second alarm. Exit 0 means both
+reads returned 3. Exit 10 means both returned 0. Treat any other result,
+including termination by signal, as unknown. These results do not identify
+the speaker or establish that a previous change reached persistent storage.
+
+### Firmware evidence and remaining work
+
+* The [offline replay](../tests/test_ls9_bt_lifecycle.py) runs the actual
+  `BnEnvItems::onTransact` at `0x4c3c` with fake parcels and a synthetic
+  store. Calls 1 and 2 read a name or integer ID. Success produces an
+  integer zero and a C string. The diagnostic only queries
+  `BT_CONTROLLER` and ID `0x44`. It avoids the stock test client's callback
+  registration and cleanup.
+* The synthetic restore test reaches the separate setter dispatch at
+  `0x4cf0` and stops at a fake store. A positive nonzero store result
+  appears in the reply even though dispatch returns zero. The p3957
+  client at `0x5180–0x5194` returns the transaction result without reading
+  that integer. Never infer a successful restore from the caller's exit
+  alone. Verify the mode again immediately and after a confirmed reboot.
+  No live setter is included.
+* `firstboot` at `0x1810` checks the firmware status word at offset
+  `0x18`. The saved `fw_stat` selects ordinary startup. In replay, the
+  post-update branch alone requested firmware copying and status updates.
+  No Bluetooth fallback was observed in this decision. The separate
+  `boot_complete.sh` writes its marker after a two-second sleep without
+  checking the control services. It cannot certify a healthy trial.
+* The [V44 factory reset](A100_BOOT.md#recovery-paths) sends a LUCI
+  request. The rear button risks losing setup and pairing. A power cycle
+  retains the stored mode. Neither is a reliable single-setting restore.
+
+The next proof needed is an [independent startup path](HARDWARE.md#starting-a-custom-program-at-boot).
+On suitable test hardware, first demonstrate an unattended read-only
+check on a fresh boot with network controls unavailable. A future
+one-trial guard would need to run before Bluetooth startup, default back
+to the original mode on a failed or unconfirmed trial, verify the result
+and bound reboot attempts. A process launched from tmpfs cannot survive
+that boot. Even such a guard would depend on Linux and the settings
+service. It would not cover a damaged system image.
+
 ## Rehearse without changing the speaker
 
 From the repository root, set `HOST` and `NAME` to the intended A100's
