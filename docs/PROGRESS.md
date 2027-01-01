@@ -1,7 +1,7 @@
 # Progress
 
 Short status of the project. Update it with each research PR.
-Last updated 2027-01-01.
+Last updated 2027-01-01 (review).
 
 **Goal** — keep the Revox STUDIOART A100 usable with maintainable,
 open-source software. Start with a [temporary player on stock LS9 Linux](LS9_USERSPACE.md).
@@ -97,7 +97,9 @@ with the same adapter identity and pairing file. An [unexpected reboot](LS9_SOUR
 preceded successful iPhone reconnection and playback. A [restart without
 claiming Bluetooth](LS9_SOURCES.md#restart-without-claiming-bluetooth)
 also lost port 50007. The kernel killed `luci_service` under memory
-pressure around seven minutes later and the LS9 rebooted on its own.
+pressure around seven minutes later and the LS9 restarted (the cause of
+this first reset was not captured; the repeat captured the controller's
+`Libre rst`).
 The [LUCI replay](LS9_SOURCES.md#luci-listener-and-queue-lifetime) reproduced
 queue growth during a stalled callback and a stale entry after failed
 death registration. The queue drained on resume. A healthy stock process
@@ -117,7 +119,8 @@ loss recovery and suspend/resume. Live phone connections still use
 stock Bluetooth. The proposed persistent switch from 3 to 0 has not
 been made. The [rollback rehearsal](LS9_BT_ROLLBACK.md) confirmed the
 factory file and live mode agree on 3. The player reads mode over
-loopback LUCI to avoid the crashing shell client. All 91 stock health
+loopback LUCI to avoid the crashing shell client. In the 2026-12-31
+baseline, all 91 stock health
 checks passed over 15 min 32 s. An independent restore path remains
 unverified.
 
@@ -162,7 +165,8 @@ rollback before changing the setting. Physical radio reacquisition by
 the Rust host remains untested.
 
 The [startup supervisor](LS9_BT_ROLLBACK.md#startup-supervisor-rehearsal)
-verified stock mode in 1,007 ms on three RAM-only runs and preserved
+verified stock mode in 1,007 ms on three RAM-only runs on a running unit
+(not at boot) and preserved
 the modeled two-second delay. A simulated hang timed out in 2,506 ms.
 Use a foreground check because the LS9 shell lost a completed job's
 status across a sleep. SSH launched the rehearsals on a running A100.
@@ -177,10 +181,40 @@ boot-complete marker still appeared. No live boot was attempted.
 
 The [automatic restore replay](LS9_BT_ROLLBACK.md#automatic-restoration-in-the-emulator)
 restored `BT_CONTROLLER` from 0 to 3 in memory and resumed the stock
-launch sequence after verified readback, even with a lost write reply.
+launch sequence after verified readback of an in-memory store, even with
+a lost write reply.
 Six failure cases held startup. Both native and ARMv7 supervisors passed.
 A second simulated boot never repeated the write. Independent launch
 and durable recovery on hardware remain open.
+
+## Review (2027-01-01)
+
+All Rust builds (default, AirPlay, Bluetooth, none, all features) passed
+clippy and their tests on the host and under ARMv7 emulation; all 384
+Python tests passed locally with the firmware replays (CI runs 88 of the
+LS9 ones; the replays need `unicorn` and `fw/`). A code review fixed:
+
+- AirPlay: a phone resuming after confirming a speaker pause stayed silent
+  for up to 240 s; a speaker stop or an expired hold let the same stream
+  reclaim the output; a sender leaving without a teardown kept the output
+  claimed; an empty UDP datagram ended a realtime stream and any host
+  could inject sync packets; replaced buffered streams kept decoding; an
+  older session's end could release a newer stream; volume bursts queued
+  DACP requests; AirPlay 1 connected but stayed silent (now refused).
+- Bluetooth: the cleanup reset failed after a close started by the
+  speaker; media after a local close counted as a failure; AVRCP rejected
+  a reserved volume bit.
+- Tools: error messages could print the speaker's address or the USB
+  adapter's serial number; `host_link_log` trusted unknown SSH host keys.
+
+The firmware re-check confirmed the MFi register sequence and handshake,
+the SBC-only stock endpoint and the LUCI BLE leak (no `free` after a
+zero-length `recv`, then a busy loop). It found that `BT_CONTROLLER=0`
+also skips loading the Bluetooth driver, so the planned 3→0 trial needs
+the player to load `bt8xxx` itself
+([mode table](LS9_SOURCES.md#bluetooth-controller-ownership-2026-12-30)).
+Several summaries above were reworded where they overstated emulator or
+running-unit results.
 
 ## Next steps
 
@@ -226,10 +260,20 @@ and durable recovery on hardware remain open.
    showed early unmute in both directions. One AirPlay deadline was
    already past at receipt, losing 707 ms. Investigate sender clock
    readiness and receiver clock freshness before shortening any lead.
+7. Retest the 2027-01-01 AirPlay fixes on the speaker: speaker pause then
+   resume from the phone, speaker stop, and a phone leaving Wi-Fi.
+8. Bluetooth before any 3→0 trial: load `bt8xxx` from the player, keep
+   the stock BLE socket open or the peer disconnected (LUCI leaks and
+   spins when it closes), then try a real phone for pairing order, L2CAP
+   pending responses and AVDTP close.
+9. Keep independent LS9 recovery (mask-ROM USB boot, unproven) as the gate
+   for every persistent change; no persistent startup hook is known yet.
 
-A newer kernel without kexec is blocked for now: every boot stage, U-Boot and
-the kernel included, is encrypted and carries a signing header; only the
-initrd and the kernel command line are plain
+A newer kernel without kexec is not possible with what is known: every
+boot stage, U-Boot and the kernel included, appears encrypted (uniform
+byte statistics) and carries what looks like a signing header; only the
+initrd and the kernel command line are plain. Signature enforcement was
+not observed and mask-ROM USB RAM boot is untested
 ([analysis](HARDWARE.md#encryption-of-the-boot-stages-2026-12-23)).
 
 Controller research remains available for follow-up, including D83 timing,
