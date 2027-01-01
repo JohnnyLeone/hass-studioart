@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * LS9 p3957 only. One local Binder lookup and two fixed read operations.
+ * LS9 p3957 only. Local Binder lookups and two fixed read operations.
  * No listener, network, settings writer, shell utility or reboot action.
  */
 #include <stdint.h>
@@ -54,29 +54,51 @@ static int read_mode(struct binder_state *bs, void *service, int by_name)
     return result;
 }
 
-int main(int argc, char **argv)
+enum { UNAVAILABLE = -2, INVALID = -1 };
+
+static int sample(void)
 {
-    (void)argv;
-    if (argc != 1)
-        return 2;
-    alarm(5);
     struct binder_state *bs = binder_open(128 * 1024);
     if (!bs)
-        return 1;
+        return UNAVAILABLE;
     void *service = lookup(bs);
-    int mode = -1;
+    int mode = UNAVAILABLE;
     if (service) {
         mode = read_mode(bs, service, 1);
         if (mode >= 0 && read_mode(bs, service, 0) != mode)
-            mode = -1;
+            mode = INVALID;
         binder_release(bs, service);
     }
     binder_close(bs);
+    return mode;
+}
+
+int main(int argc, char **argv)
+{
+    int boot = argc == 2 && !strcmp(argv[1], "--boot-check");
+    if (argc != 1 && !boot)
+        return 2;
+    /* A single deadline covers all lookups, including a stalled Binder call.
+     * Wait for publication only. A bad read or disappearing service is final. */
+    alarm(boot ? 20 : 5);
+    int mode = sample();
+    if (boot) {
+        for (int i = 1; mode == UNAVAILABLE && i < 15; ++i) {
+            sleep(1);
+            mode = sample();
+        }
+        if (mode >= 0) {
+            sleep(1);
+            if (sample() != mode)
+                mode = INVALID;
+        }
+    }
     alarm(0);
     if (mode < 0) {
         fputs("No matching p3957 Bluetooth settings reads.\n", stderr);
         return 1;
     }
-    printf("LibreEnv BT_CONTROLLER=%d by name and ID\n", mode);
+    printf("LibreEnv BT_CONTROLLER=%d by name and ID%s\n", mode,
+           boot ? " twice (boot rehearsal only)" : "");
     return mode == 3 ? 0 : 10;
 }

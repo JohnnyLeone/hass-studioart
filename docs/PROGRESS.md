@@ -161,10 +161,12 @@ boot. Disabled and restored boots were simulated. Verify independent
 rollback before changing the setting. Physical radio reacquisition by
 the Rust host remains untested.
 
-The [local settings diagnostic](LS9_BT_ROLLBACK.md#local-recovery-without-luci)
-verified mode 3 through Binder by name and ID on four runs. It needed
-SSH for launch. An unattended launch after boot and a persistent restore
-remain unproven. The setter was tested only with a simulated store.
+The [boot watchdog rehearsal](LS9_BT_ROLLBACK.md#boot-watchdog-rehearsal)
+verified mode 3 twice through fresh Binder connections in RAM. SSH
+launched the reader. The stock watchdog is disabled. Firmware replay
+confirmed explicit launch of a synthetic service up to the executable
+boundary. Unattended cold start and persistent restore remain unproven.
+The setter was tested only with a simulated store.
 
 ## Next steps
 
