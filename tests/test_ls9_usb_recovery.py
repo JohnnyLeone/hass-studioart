@@ -249,3 +249,9 @@ def test_v44_service_commands(usb):
             body = bytes(machine.mem_read(machine.reg_read(r2), machine.reg_read(r3)))
             assert body.startswith(b"READ_")
             assert command == b"libre get 208 " + body
+
+
+def test_empty_registry_is_inconclusive(usb, monkeypatch):
+    monkeypatch.setattr(usb.subprocess, "check_output", lambda *a, **kw: b"")
+    with pytest.raises(ValueError, match="no USB device inventory"):
+        usb.registry()

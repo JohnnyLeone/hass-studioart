@@ -18,13 +18,14 @@ from uuid import UUID
 from . import host_link_log, revox_cli
 
 # Keep the boot record even if luci_service has disappeared. Only transport
-# counters and the boot ID, never raw kernel logs or socket addresses.
+# counters, boot ID and local socket inode, never raw logs or addresses.
 _STATUS = r"""p=$(pidof MessageBoxHandler)
 read up rest </proc/uptime
 read boot </proc/sys/kernel/random/boot_id
 test -n "$p" || exit 1
 start=$(busybox cut -d " " -f 22 /proc/$p/stat)
-hci=$(busybox cat /proc/$p/task/*/comm | busybox grep -c "^hci_single_chan$")
+hci=$(busybox awk '$0=="hci_single_chan" {n++}
+    END {if(NR) print n+0}' /proc/$p/task/*/comm) || exit 1
 echo CONTROL $boot $up $p $start $hci
 l=$(pidof luci_service)
 if test -n "$l"; then
@@ -53,8 +54,9 @@ fi
 free=$(busybox awk '/^MemFree:/ {print $2}' /proc/meminfo)
 oom=$(busybox dmesg | busybox grep -c 'Killed process .* (luci_service)')
 echo LUCI $l $ticks $stats $fds $free $oom
-busybox awk '/\.ble_sys_ctrl$/ && $6=="03" {n++}
-    END {if(NR) print "BLE",n+0}' /proc/net/unix 2>/dev/null
+busybox awk '/\.ble_sys_ctrl$/ && $6=="03" {n++; inode=$7}
+    END {if(NR) print "BLE",n+0; if(n==1) print "BLE_INODE",inode}' \
+    /proc/net/unix 2>/dev/null
 busybox awk '$1=="0:" {for(i=2;i<=NF;i++) if ($i ~ /^(tx|rx):/) print "UART",$i}' \
     /proc/tty/driver/serial 2>/dev/null
 busybox awk '$2 ~ /:1E61$/ && $4=="01" {print "TCP",$5}
@@ -80,14 +82,16 @@ class Session:
 
 
 def parse_session(text):
-    match = re.search(
+    matches = re.findall(
         r"(?:^|>)CONTROL ([0-9a-fA-F-]{36}) (\d+\.\d+) (\d+) (\d+) (\d+)$",
         text,
         re.MULTILINE,
     )
-    if not match:
+    if len(matches) != 1:
         raise ValueError("missing or ambiguous service status")
-    boot, up, pid, start, threads = match.groups()
+    boot, up, pid, start, threads = matches[0]
+    if not UUID(boot).int or not int(pid) or not int(start):
+        raise ValueError("invalid boot or handler identity")
     return Session(UUID(boot), float(up), int(pid), int(start), int(threads))
 
 
@@ -185,14 +189,19 @@ def watch(
     *,
     probe_controls=False,
     require_stock=False,
+    require_ble=False,
+    require_no_stock_bt=False,
     prior_boot=None,
     save_boot=None,
+    trial_session=None,
 ):
     previous = None
     previous_luci = None
+    first_ble = None
+    initial_memory = None
     failed = False
     probes = ()
-    if probe_controls or require_stock:
+    if probe_controls or require_stock or require_ble or require_no_stock_bt:
         probes = (("LUCI", luci_volume), ("controller", playback))
     for i in range(samples):
         if i:
@@ -201,6 +210,22 @@ def watch(
         try:
             status = ssh_status(host)
             current = parse_session(status)
+            if trial_session is not None:
+                # The earlier failed restart reached 6,948 KiB by the first
+                # sample. Use conservative trial limits, even on a new boot.
+                memory = re.findall(r"^ANON (\d+)$", status, re.MULTILINE)
+                if current.change(trial_session) != "same session":
+                    print("Boot or handler changed during the rollback check.")
+                    return 1
+                if len(memory) != 1 or not int(memory[0]):
+                    print("Missing or ambiguous LUCI anonymous memory.")
+                    return 1
+                anon = int(memory[0])
+                if initial_memory is None:
+                    initial_memory = anon
+                if anon >= 4096 or anon - initial_memory >= 1024:
+                    print(f"LUCI trial memory limit reached ({anon} KiB).")
+                    return 1
             if (
                 prior_boot is not None
                 and hashlib.sha256(current.boot.bytes).digest() == prior_boot
@@ -234,12 +259,28 @@ def watch(
             previous_luci = (pid, ticks)
             failed |= not pid or kills > 0
             details.extend(activity(status))
-            if require_stock and (
-                current.hci_threads != 1
-                or re.findall(r"^BLE (\d+)$", status, re.MULTILINE) != ["1"]
-            ):
-                details.append("stock Bluetooth or BLE control missing")
+            if require_stock and current.hci_threads != 1:
+                details.append("expected one stock HCI worker")
                 failed = True
+            if require_no_stock_bt:
+                # Cold boot with stock Bluetooth disabled must never start
+                # either worker. A missing socket table is inconclusive.
+                if current.hci_threads or re.findall(
+                    r"^BLE (\d+)$", status, re.MULTILINE
+                ) != ["0"]:
+                    details.append("cannot confirm absence of stock HCI and BLE peer")
+                    failed = True
+            elif require_stock or require_ble:
+                inodes = re.findall(r"^BLE_INODE ([1-9]\d*)$", status, re.MULTILINE)
+                counts = re.findall(r"^BLE (\d+)$", status, re.MULTILINE)
+                if len(inodes) != 1 or counts != ["1"]:
+                    details.append("missing or ambiguous local BLE control socket")
+                    failed = True
+                elif first_ble is None:
+                    first_ble = inodes[0]
+                elif first_ble != inodes[0]:
+                    details.append("local BLE control socket replaced")
+                    failed = True
             listeners = re.search(r"^LISTEN (\d+) (\d+)$", status, re.MULTILINE)
             if not listeners:
                 raise ValueError("missing listener counts")
@@ -263,6 +304,8 @@ def watch(
                 failed = True
                 details.append(f"{label} unavailable ({type(err).__name__})")
         print(time.strftime("%H:%M:%S"), *details, sep=" | ", flush=True)
+        if trial_session is not None and failed:
+            return 1
     if save_boot and not failed and previous:
         try:
             fd = os.open(save_boot, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -285,10 +328,21 @@ def main():
         help="also query LUCI volume and controller playback",
     )
     parser.add_argument("--samples", type=int, default=1)
-    parser.add_argument(
+    bluetooth = parser.add_mutually_exclusive_group()
+    bluetooth.add_argument(
+        "--require-ble",
+        action="store_true",
+        help="check both controls and BLE socket continuity regardless of HCI",
+    )
+    bluetooth.add_argument(
         "--require-stock",
         action="store_true",
-        help="probe both controls and require one stock HCI worker and BLE peer",
+        help="require BLE continuity, both controls and one stock HCI worker",
+    )
+    bluetooth.add_argument(
+        "--require-no-stock-bt",
+        action="store_true",
+        help="check both controls with no stock HCI worker or local BLE peer",
     )
     parser.add_argument("--interval", type=int, default=10)
     boot = parser.add_mutually_exclusive_group()
@@ -316,6 +370,8 @@ def main():
         args.interval,
         probe_controls=args.probe_controls,
         require_stock=args.require_stock,
+        require_ble=args.require_ble,
+        require_no_stock_bt=args.require_no_stock_bt,
         prior_boot=prior,
         save_boot=args.save_boot,
     )

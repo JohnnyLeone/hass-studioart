@@ -95,6 +95,10 @@ pub fn probe() -> io::Result<controller::Info> {
     controller::probe(&Ls9)
 }
 
+pub fn cycle() -> io::Result<controller::Info> {
+    controller::cycle(&Ls9)
+}
+
 fn check_handler() -> io::Result<()> {
     let mut found = false;
     for entry in fs::read_dir("/proc")? {

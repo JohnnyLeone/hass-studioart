@@ -50,7 +50,9 @@ fn main() -> ExitCode {
         }
         "tone" | "supervise" | "play" | "sendspin" | "airplay2" => speaker_command(&command),
         #[cfg(feature = "bluetooth")]
-        "bluetooth-check" | "bluetooth-probe" | "bluetooth" => speaker_command(&command),
+        "bluetooth-check" | "bluetooth-probe" | "bluetooth-cycle" | "bluetooth" => {
+            speaker_command(&command)
+        }
         "test-clip" => test_clip(),
         "--version" | "-V" => {
             println!("ls9-player {}", env!("CARGO_PKG_VERSION"));
@@ -59,7 +61,7 @@ fn main() -> ExitCode {
         _ => {
             #[cfg(feature = "bluetooth")]
             eprintln!(
-                "ls9-player bluetooth-check | bluetooth-probe | bluetooth --peer XX:XX:XX:XX:XX:XX"
+                "ls9-player bluetooth-check | bluetooth-probe | bluetooth-cycle | bluetooth --peer XX:XX:XX:XX:XX:XX"
             );
             eprintln!(
                 "usage: ls9-player probe | clock | selftest | tone [source] [seconds] | play <file.wav> [source] | supervise <command> … | test-clip <out.wav> | sendspin [--name N] [--port P] [--state DIR] [--no-speaker] [--no-wake-before-play] [--lead MS] [--held-lead MS] [--hold SECONDS] [--trace-start|--trace-controls] | airplay2 [--name N] [--port P] [--state DIR] [--no-speaker] [--no-mfi] [--hold SECONDS] | --version"
@@ -124,7 +126,7 @@ fn speaker_command(command: &str) -> ExitCode {
         #[cfg(feature = "bluetooth")]
         "bluetooth" => ls9::bluetooth(),
         #[cfg(feature = "bluetooth")]
-        "bluetooth-check" | "bluetooth-probe" => {
+        "bluetooth-check" | "bluetooth-probe" | "bluetooth-cycle" => {
             if std::env::args_os().len() != 2 {
                 eprintln!("usage: ls9-player {command}");
                 return ExitCode::from(2);
@@ -132,6 +134,9 @@ fn speaker_command(command: &str) -> ExitCode {
             use ls9_player::sys::bluetooth;
             let result = if command == "bluetooth-check" {
                 bluetooth::check().map(|()| println!("exclusive preflight passed, no bind"))
+            } else if command == "bluetooth-cycle" {
+                bluetooth::cycle()
+                    .map(|info| println!("{info:?}, initialized and released hci0 twice"))
             } else {
                 bluetooth::probe().map(|info| println!("{info:?}, released hci0"))
             };
@@ -511,7 +516,7 @@ mod ls9 {
             None => return usage_error("supervise", "missing command, e.g. `supervise tone`"),
             Some("supervise") => return usage_error("supervise", "cannot supervise itself"),
             #[cfg(feature = "bluetooth")]
-            Some("bluetooth-check" | "bluetooth-probe" | "bluetooth") => {
+            Some("bluetooth-check" | "bluetooth-probe" | "bluetooth-cycle" | "bluetooth") => {
                 return usage_error("supervise", "Bluetooth commands are one-shot only");
             }
             Some(_) => {}

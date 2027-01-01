@@ -57,7 +57,10 @@ So far it contains:
   [AAC](../docs/LS9_SOURCES.md#sustained-aac-replay) replays measure decoding
   and rendering at both rates without opening audio or a radio.
   On the LS9, `bluetooth-check` reads readiness without claiming the
-  radio. The separate [interactive receiver](../docs/LS9_SOURCES.md#interactive-bluetooth-receiver)
+  radio. After stock Bluetooth is disabled, `bluetooth-probe` checks
+  exclusive access and `bluetooth-cycle` initializes and releases the
+  radio twice with discovery and connections disabled. Both use the
+  kernel directly. The separate [interactive receiver](../docs/LS9_SOURCES.md#interactive-bluetooth-receiver)
   requires exclusive ownership and refuses to start while stock Bluetooth
   is enabled. It is experimental and has no automatic startup.
 - fakes for tests (`src/fake.rs`, and `src/fake_binder.rs`, which plays the

@@ -139,3 +139,107 @@ def test_restore_packet_and_uncertain_outcome(run, monkeypatch, applied, lost_ac
     cli.nvwrite("unused", "BT_CONTROLLER", "3", force=True)
     assert len(writes) == 1
     assert run(transcript(mode)) == ("3" if applied else "0")
+
+
+@pytest.fixture
+def trial(run, tmp_path, monkeypatch):
+    from tools import ls9_bt_rollback as bt
+
+    run(transcript(), save=True)
+    state = {"mode": b"3", "boot": 1, "stock": 1, "anon": 1000, "calls": 0}
+    history = tmp_path / "trial"
+
+    def status(host):
+        state["calls"] += 1
+        stock = state["stock"]
+        return (
+            f"CONTROL 00000000-0000-0000-0000-{state['boot']:012d} 50.0 10 30 {stock}\n"
+            "LUCI 11 31 2900 11 20 120000 0\nLISTEN 1 1\n"
+            f"BLE {stock}\nANON {state['anon']}\n"
+        ) + ("BLE_INODE 2345\n" if stock else "")
+
+    monkeypatch.setattr(
+        bt.cli, "event_connect", lambda _: Peer(transcript(state["mode"]))
+    )
+    monkeypatch.setattr(bt.control, "ssh_status", status)
+    monkeypatch.setattr(bt.control, "luci_volume", lambda _: 19)
+    monkeypatch.setattr(bt.control, "playback", lambda _: "source=1 state=0 volume=19")
+    monkeypatch.setattr(bt.control.time, "sleep", lambda _: None)
+
+    def verify(stage):
+        bt.verify_stage("unused", "Test", tmp_path / "baseline", history, stage)
+
+    return verify, state, history
+
+
+def test_rehearse_three_distinct_boot_stages(trial):
+    verify, state, history = trial
+    verify("stock")
+    assert state["calls"] == 5
+    with pytest.raises(ValueError, match="new history"):
+        verify("stock")
+    state.update(mode=b"0")
+    with pytest.raises(ValueError, match="new kernel"):
+        verify("disabled")
+    state.update(boot=2)
+    with pytest.raises(ValueError, match="service"):
+        verify("disabled")
+    state.update(stock=0, calls=0)
+    verify("disabled")
+    assert state["calls"] == 93
+    state.update(mode=b"3")
+    for boot in [1, 2]:
+        state.update(boot=boot)
+        with pytest.raises(ValueError, match="new kernel"):
+            verify("restored")
+    state.update(boot=3, stock=1, calls=0)
+    verify("restored")
+    assert state["calls"] == 93
+    for stage in ("stock", "disabled", "restored"):
+        path = history / f"{stage}.json"
+        assert not path.stat().st_mode & 0o077
+        assert b"00000000-" not in path.read_bytes()
+    with pytest.raises(ValueError, match="already recorded"):
+        verify("restored")
+
+
+def test_wrong_or_missing_history_is_inconclusive(trial):
+    verify, state, history = trial
+    verify("stock")
+    state.update(boot=2)
+    with pytest.raises(FileNotFoundError):
+        verify("restored")
+    with pytest.raises(ValueError, match="stored mode"):
+        verify("disabled")
+    path = history / "stock.json"
+    path.write_text(json.dumps({**json.loads(path.read_bytes()), "baseline": "other"}))
+    with pytest.raises(ValueError, match="mismatch"):
+        verify("disabled")
+    assert not (history / "disabled.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["growth", "high", "missing", "mode", "reboot"])
+def test_failed_monitor_does_not_issue_record(trial, monkeypatch, failure):
+    from tools import ls9_bt_rollback as bt
+
+    verify, state, history = trial
+    original = bt.control.ssh_status
+
+    def status(host):
+        if state["calls"] == 1 and failure == "high":
+            state["anon"] = 6948
+        if state["calls"] == 2:
+            if failure == "growth":
+                state["anon"] += 1024
+            if failure == "missing":
+                state["anon"] = ""
+            if failure == "mode":
+                state["mode"] = b"0"
+        if state["calls"] == 4 and failure == "reboot":
+            state["boot"] = 2
+        return original(host)
+
+    monkeypatch.setattr(bt.control, "ssh_status", status)
+    with pytest.raises(ValueError):
+        verify("stock")
+    assert not history.exists()

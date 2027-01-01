@@ -159,10 +159,38 @@ fn info(channel: &mut (impl Read + Write)) -> io::Result<Info> {
 /// Release on success, failed command or timeout. Never retry a busy bind.
 pub fn probe(radio: &impl Radio) -> io::Result<Info> {
     let mut channel = claim(radio)?;
-    let result = info(&mut channel)?;
+    let result = info(&mut channel);
     drop(channel);
     check(radio)?;
-    Ok(result)
+    result
+}
+
+/// Run twice from a completely released controller. Only the interactive
+/// receiver enables scanning. A failed first pass never triggers a retry.
+pub fn cycle(radio: &impl Radio) -> io::Result<Info> {
+    let pass = || with_initialized(radio, |_, info| Ok(info));
+    let first = pass()?;
+    if pass()? != first {
+        return Err(io::Error::other(
+            "controller capabilities changed on reacquisition",
+        ));
+    }
+    Ok(first)
+}
+
+/// Always try to reset after configuration, even on partial startup.
+/// A failed release must be visible even when the session itself failed.
+pub(super) fn with_initialized<R: Radio, T>(
+    radio: &R,
+    session: impl FnOnce(&mut R::Channel, Info) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut channel = claim(radio)?;
+    let result = initialize(&mut channel).and_then(|info| session(&mut channel, info));
+    let cleanup = reset(&mut channel);
+    drop(channel);
+    check(radio).map_err(|e| io::Error::new(e.kind(), format!("after HCI release: {e}")))?;
+    cleanup.map_err(|e| io::Error::new(e.kind(), format!("HCI cleanup reset: {e}")))?;
+    result
 }
 
 pub(super) fn reset(channel: &mut (impl Read + Write)) -> io::Result<()> {
@@ -173,10 +201,12 @@ pub(super) fn scan(channel: &mut (impl Read + Write), enabled: bool) -> io::Resu
     command::<0>(channel, 0x0c1a, &[if enabled { 3 } else { 0 }]).map(drop)
 }
 
-/// Volatile BR/EDR settings on a newly claimed controller. Enable
-/// discoverability last, only once SSP and controller buffers are usable.
-pub(super) fn initialize(channel: &mut (impl Read + Write)) -> io::Result<Info> {
+/// Configure the controller with inquiry and page scans disabled.
+fn initialize(channel: &mut (impl Read + Write)) -> io::Result<Info> {
     reset(channel)?;
+    if command::<1>(channel, 0x0c19, &[])? != [0] {
+        return Err(io::Error::other("controller still scanning after reset"));
+    }
     let info = info(channel)?;
     if info.hci_version < 4 || info.acl_bytes < 4 || info.acl_packets == 0 {
         return Err(io::Error::other("controller lacks SSP or ACL buffers"));
@@ -198,7 +228,6 @@ pub(super) fn initialize(channel: &mut (impl Read + Write)) -> io::Result<Info> 
     let label = b"Studioart LS9 trial";
     name[..label.len()].copy_from_slice(label);
     command::<0>(channel, 0x0c13, &name)?;
-    scan(channel, true)?;
     Ok(info)
 }
 

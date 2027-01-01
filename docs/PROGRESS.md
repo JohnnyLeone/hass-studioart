@@ -1,7 +1,7 @@
 # Progress
 
 Short status of the project. Update it with each research PR.
-Last updated 2026-12-30.
+Last updated 2027-01-01.
 
 **Goal** — keep the Revox STUDIOART A100 usable with maintainable,
 open-source software. Start with a [temporary player on stock LS9 Linux](LS9_USERSPACE.md).
@@ -144,7 +144,22 @@ found only one controller. The offline firmware replay distinguishes
 playback control, GATT cleanup and the persistent switch. None supplied
 a verified live radio handover. The historical restart tool now refuses
 live restart actions. The normal source-switch callback disconnects the
-A2DP profile. Verify the adapter state separately during a source change.
+A2DP profile. During a live iPhone switch from stock Bluetooth to stock
+AirPlay, all 9,349 controller samples showed the radio up and running
+with the same HCI worker. Both stages were audible. No window for
+exclusive ownership was observed. [Controller lifecycle replays](LS9_SOURCES.md#controller-lifecycle-and-local-ble-continuity)
+show the local BLE worker can read with the adapter marked off. Normal
+shutdown and failed startup both request a Bluetooth configuration save.
+The [independent Rust host](LS9_SOURCES.md#exclusive-bluetooth-startup)
+uses the kernel HCI user channel. Thirteen controller and runtime tests
+passed in RAM on the A100 with simulated HCI and PCM, including two
+initialization and release cycles without discovery. The control monitor
+checks socket continuity or, for a future cold boot, absence of the stock
+Bluetooth workers. The [rollback verifier](LS9_BT_ROLLBACK.md#verify-the-three-boots)
+passed the live stock rehearsal and rejected a second stage on the same
+boot. Disabled and restored boots were simulated. Verify independent
+rollback before changing the setting. Physical radio reacquisition by
+the Rust host remains untested.
 
 ## Next steps
 
