@@ -175,6 +175,13 @@ healthy trials reached the handler's Bluetooth setup after the supervisor
 returned. Five fault cases held the modeled launcher. The independent
 boot-complete marker still appeared. No live boot was attempted.
 
+The [automatic restore replay](LS9_BT_ROLLBACK.md#automatic-restoration-in-the-emulator)
+restored `BT_CONTROLLER` from 0 to 3 in memory and resumed the stock
+launch sequence after verified readback, even with a lost write reply.
+Six failure cases held startup. Both native and ARMv7 supervisors passed.
+A second simulated boot never repeated the write. Independent launch
+and durable recovery on hardware remain open.
+
 ## Next steps
 
 1. The defaults are now a 1,250 ms idle lead with wake before play, and a

@@ -1,13 +1,14 @@
 """Offline p3957 controller lifecycle. All I/O boundaries use synthetic data."""
 
 import hashlib
+import select
 import shutil
 import struct
 import subprocess
 from pathlib import Path
 
 import pytest
-from ls9_boot_replay import dispatch, firmware, initrd_files, timeline
+from ls9_boot_replay import StockRestore, dispatch, firmware, initrd_files, timeline
 
 LIB = (
     Path(__file__).parents[1]
@@ -368,14 +369,11 @@ def env_items():
     return h
 
 
-@pytest.mark.parametrize(("code", "slot"), [(1, 0x10), (2, 0x18)])
-@pytest.mark.parametrize("value", [b"3", b"0", None])
-def test_local_bt_mode_getters(env_items, code, slot, value):
+def get_mode(h, code, value):
     """Run BnEnvItems::onTransact with fake parcels and a read-only store."""
-    h = env_items
     service, table, name, request, response = range(0x10000, 0x15000, 0x1000)
     h.put(service, table)
-    h.put(table + slot, 0x16001)
+    h.put(table + (0x10 if code == 1 else 0x18), 0x16001)
     h.m.mem_write(name, b"BT_CONTROLLER\0")
     calls, reply = [], []
 
@@ -400,34 +398,48 @@ def test_local_bt_mode_getters(env_items, code, slot, value):
     assert calls == [(service, name if code == 1 else 0x44)]
     if value is None:
         assert result == 0xFFFFFFFF and not reply
-    else:
-        assert result == 0 and reply == [(response, 0), (response, value)]
+        return None
+    assert result == 0 and reply == [(response, 0), (response, value)]
+    return reply[1][1]
 
 
-@pytest.mark.parametrize("status", [0, 1, -1])
-def test_local_restore_dispatch_only(env_items, status):
+@pytest.mark.parametrize("code", [1, 2])
+@pytest.mark.parametrize("value", [b"3", b"0", None])
+def test_local_bt_mode_getters(env_items, code, value):
+    assert get_mode(env_items, code, value) == value
+
+
+def set_stock(h, saved, commit):
     """Stop at a synthetic store. No Binder driver, device or flash access."""
-    h = env_items
     service, table, value, request, response = range(0x10000, 0x15000, 0x1000)
     h.put(service, table)
     h.put(table + 0x1C, 0x16001)
-    h.m.mem_write(value, b"3\0")
-    calls = []
+    assert saved == b"3"
+    h.m.mem_write(value, saved + b"\0")
+    calls, reply = [], []
 
     def store(obj, key, data):
-        calls.append((obj, key, h.string(data)))
-        return status
+        assert (obj, key, h.string(data)) == (service, 0x44, saved)
+        calls.append(key)
+        return commit(key, h.string(data))
 
     h.stubs.update(
         {
             0x43F4: lambda *_: 0x44,
             0x43D0: lambda *_: value,
             0x16000: store,
-            0x440C: lambda dest, rc, _: calls.append((dest, rc)),
+            0x440C: lambda dest, rc, _: reply.append((dest, rc)),
         }
     )
     result = h.call(0x4C3D, service, 4, request, response)
-    assert calls == [(service, 0x44, b"3"), (response, status & 0xFFFFFFFF)]
+    assert calls == [0x44] and len(reply) == 1 and reply[0][0] == response
+    return result, reply[0][1]
+
+
+@pytest.mark.parametrize("status", [0, 1, -1])
+def test_local_restore_dispatch_only(env_items, status):
+    result, reply = set_stock(env_items, b"3", lambda *_: status)
+    assert reply == status & 0xFFFFFFFF
     assert result == (0xFFFFFFFF if status < 0 else 0)
 
 
@@ -495,6 +507,32 @@ def supervise(binary, samples):
         timeout=6,
     )
     return run.returncode, int(run.stdout.split("elapsed_ms=")[-1])
+
+
+def supervise_store(binary, read):
+    """Answer the child reader's requests from the emulated store as they arrive."""
+    with subprocess.Popen(
+        [binary, "--supervise"],
+        env={"SIMULATED_READS": "@@"},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        bufsize=0,
+    ) as proc:
+        codes = []
+        while True:
+            assert select.select([proc.stdout], [], [], 5)[0]
+            line = proc.stdout.readline()
+            if line.startswith(b"rehearsal "):
+                break
+            assert line.startswith(b"read ")
+            codes.append(int(line.split()[1]))
+            assert codes == [1, 2, 1, 2][: len(codes)]
+            value = read(codes[-1])
+            proc.stdin.write(value if value is not None else b"\0")
+        status = proc.wait(timeout=5)
+        if status in (0, 10):
+            assert len(codes) == 4
+        return status, int(line.split(b"elapsed_ms=")[-1])
 
 
 def test_boot_check_readiness(boot_checker):
@@ -694,6 +732,21 @@ def test_ls9_boot_timeline(boot_plan):
         assert (expected, "MessageBoxHandler") in trace
 
 
+def replay_handler(app, mode, calls):
+    # Enter the shared setup block and stop at BtSystemControl::instance.
+    h = Replay(
+        "../bin/MessageBoxHandler",
+        "43cd88a2889588e94443bf6387207fcdb90511f7e1f6ae5ac11e9cd75fec93e5",
+        0x23A68,
+        0x25328,
+        0x26004,
+    )
+    h.m.reg_write(h.arm.UC_ARM_REG_R11, 0x300000)
+    h.stubs[0xD6CC] = lambda *_: calls.append("listener setup")
+    h.call(0x10FB7, stop=0x9508)
+    calls.extend(bluetooth_reads(app, mode))
+
+
 @pytest.mark.parametrize(
     "samples,expected",
     [
@@ -715,19 +768,8 @@ def test_ls9_boot_supervised(boot_plan, boot_checker, app, samples, expected):
         return status, duration
 
     def handler():
-        # Enter the shared setup block and stop at BtSystemControl::instance.
         assert calls == [0]
-        h = Replay(
-            "../bin/MessageBoxHandler",
-            "43cd88a2889588e94443bf6387207fcdb90511f7e1f6ae5ac11e9cd75fec93e5",
-            0x23A68,
-            0x25328,
-            0x26004,
-        )
-        h.m.reg_write(h.arm.UC_ARM_REG_R11, 0x300000)
-        h.stubs[0xD6CC] = lambda *_: calls.append("listener setup")
-        h.call(0x10FB7, stop=0x9508)
-        calls.extend(bluetooth_reads(app, samples[-1:].encode()))
+        replay_handler(app, samples[-1:].encode(), calls)
 
     # Also exercise a fast boot with both persistent markers already present.
     stale = samples == "--33"
@@ -763,6 +805,193 @@ def test_ls9_boot_supervised(boot_plan, boot_checker, app, samples, expected):
         assert events.index("MessageBoxHandler") < events.index("airplay_v2")
         earliest = 16000 if stale else 21000
         assert earliest <= times["MessageBoxHandler"] < earliest + 500
+
+
+@pytest.mark.parametrize(
+    "saved,pair",
+    [
+        (b"0", (b"0", b"0")),
+        (b"", (b"0", b"0")),
+        (b"3", (None, None)),
+        (b"3", (b"3", b"3")),
+        (b"3", (b"0", b"3")),
+        (b"3", None),
+    ],
+)
+def test_restore_requires_known_stock_and_current_disabled_pair(saved, pair):
+    def read_pair():
+        if pair is None:
+            raise TimeoutError
+        return pair
+
+    trial = StockRestore(saved, read_pair, lambda _: pytest.fail("unexpected write"))
+    assert trial.once() == "blocked"
+
+
+def test_interrupted_restore_does_not_repeat():
+    writes = []
+
+    def interrupt(value):
+        writes.append(value)
+        raise InterruptedError
+
+    trial = StockRestore(b"3", lambda: (b"0", b"0"), interrupt)
+    with pytest.raises(InterruptedError):
+        trial.once()
+    assert trial.once() == "blocked"
+    assert writes == [b"3"]
+
+
+@pytest.mark.parametrize(
+    "reply,apply,expected",
+    [
+        ((0, 0), True, True),
+        (None, True, True),
+        ((0, 0), False, False),
+        ((0, 1), True, False),
+        ((1, 0), True, False),
+    ],
+)
+def test_restore_policy_without_firmware(tmp_path, reply, apply, expected):
+    """Run the same decision in CI without a speaker or private firmware."""
+    path = "/system/bin/startup.sh"
+    plan = ({"startup_ls6": ("/bin/sh", path)}, {}, [("start", "startup_ls6")])
+    scripts = {path: b"sleep 2\n./MessageBoxHandler &\n"}
+    handler = tmp_path / "system/bin/MessageBoxHandler"
+    handler.parent.mkdir(parents=True)
+    handler.touch()  # request marker only
+    mode = b"0"
+    writes = []
+
+    def gate():
+        return (0 if mode == b"3" else 10), 2000
+
+    def write(value):
+        nonlocal mode
+        writes.append(value)
+        if apply:
+            mode = value
+        return reply
+
+    trial = StockRestore(b"3", lambda: (mode, mode), write)
+    trace = timeline(tmp_path, scripts, plan, gate, restore=trial)
+    assert writes == [b"3"]
+    launches = [ms for ms, name in trace if name == "MessageBoxHandler"]
+    assert launches == ([4000] if expected else [])
+    assert trial.once() == "blocked"
+
+
+@pytest.mark.parametrize("status", [0, 1, 124])
+def test_ls9_boot_no_restore_without_disabled_mode(boot_plan, status):
+    def unexpected(*_):
+        pytest.fail("unexpected settings access")
+
+    trial = StockRestore(b"3", unexpected, unexpected)
+    trace = timeline(*boot_plan, lambda: (status, 2000), restore=trial)
+    assert any(name == "MessageBoxHandler" for _, name in trace) == (status == 0)
+    if status == 0:
+        assert trial.once() == "blocked"
+    with pytest.raises(ValueError, match="supervised"):
+        timeline(*boot_plan, restore=trial)
+
+
+@pytest.mark.parametrize(
+    "fault,outcome,final",
+    [
+        ("none", "acknowledged", 0),
+        ("lost reply", "unconfirmed", 0),
+        ("lost request", "unconfirmed", 10),
+        ("ignored", "acknowledged", 10),
+        ("changed", "acknowledged", 1),
+        ("readback mismatch", "acknowledged", 1),
+        ("readback timeout", "acknowledged", 124),
+        ("store error", "rejected", 10),
+    ],
+)
+def test_ls9_boot_restore(
+    boot_plan, boot_checker, env_items, app, fault, outcome, final
+):
+    """Run both checks, the firmware setter and the handler on one simulated NV item."""
+    items = {0x44: b"3", 0x10: b"0", 0xB8: b"1"}
+    original = items.copy()
+    writes, reads, calls = [], [], []
+
+    def read(code):
+        if fault == "changed" and writes and len(reads) == 8:
+            items[0x44] = b"0"  # between the two readback rounds
+        current = items[0x44]
+        if fault == "readback mismatch" and writes and code == 2:
+            current = b"0"
+        value = get_mode(env_items, code, current)
+        reads.append((code, value))
+        return value
+
+    def commit(key, value):
+        writes.append((key, value))
+        if fault == "store error":
+            return 1  # firmware returns dispatch success and a nonzero reply
+        if fault != "ignored":
+            items[key] = value
+        return 0
+
+    def write(value):
+        if fault == "lost request":
+            raise TimeoutError
+        reply = set_stock(env_items, value, commit)
+        return None if fault == "lost reply" else reply
+
+    def gate():
+        if fault == "readback timeout" and writes:
+            result = supervise(boot_checker, "~")
+        else:
+            result = supervise_store(boot_checker, read)
+        calls.append(result[0])
+        return result
+
+    def handler():
+        assert calls == [10, 0]
+        assert items == original
+        replay_handler(app, items[0x44], calls)
+
+    trial = StockRestore(items[0x44], lambda: (read(1), read(2)), write)
+    items[0x44] = b"0"
+    trace = timeline(*boot_plan, gate, handler, restore=trial)
+    events = [name for _, name in trace]
+    assert not trial.pending
+    assert writes == ([] if fault == "lost request" else [(0x44, b"3")])
+    assert reads[:6] == [(1, b"0"), (2, b"0")] * 3
+    assert events.count(f"restore {outcome}") == 1
+    assert events.count(f"decision {final}") == 1
+    times = {name: ms for ms, name in trace}
+    print(
+        f"{fault} {outcome} {final=} handler={times.get('MessageBoxHandler', 'held')}"
+    )
+    if final:
+        assert "hold simulated launcher" in events
+        assert "MessageBoxHandler" not in events and "listener setup" not in calls
+        assert trial.once() == "blocked"
+        return
+
+    assert reads[6:] == [(1, b"3"), (2, b"3")] * 2
+    assert calls == [10, 0, "listener setup", 0x44, 0x10, 0xB8, 0x44]
+    assert events.index("readback 0") < events.index("mediaserver")
+    stock = timeline(*boot_plan)
+    start = next(i for i, (_, name) in enumerate(stock) if name == "mediaserver")
+    tail = stock[start:]
+    resumed = trace[events.index("mediaserver") :]
+    # Every remaining launch request must keep its stock order and spacing.
+    delay = resumed[0][0] - tail[0][0]
+    assert 2000 <= delay < 3000
+    assert resumed == [(t + delay, name) for t, name in tail]
+
+    # Replay the launch plan with the simulated setting retained or reverted.
+    if fault == "lost reply":
+        items[0x44] = b"0"
+    again = timeline(*boot_plan, gate, restore=trial, stale=True)
+    launched = [name for _, name in again]
+    assert launched.count("MessageBoxHandler") == (fault == "none")
+    assert launched.count("airplay_v2") == (fault == "none")
+    assert writes == [(0x44, b"3")]
 
 
 @pytest.mark.parametrize("prop_fd,signal_fd", [(3, 4), (-1, 4), (3, -1)])

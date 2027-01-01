@@ -7,6 +7,8 @@ Optional callbacks run the synthetic Binder supervisor and handler replays.
 import hashlib
 import shlex
 import zlib
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 SCRIPTS = (
@@ -180,8 +182,45 @@ def dispatch(h, rc):
     return services, dict(actions), commands
 
 
+@dataclass
+class StockRestore:
+    """One pending trial on one simulated store. Keep across replayed boots."""
+
+    saved: bytes
+    read_pair: Callable[[], tuple[bytes | None, bytes | None]]
+    write: Callable[[bytes], tuple[int, int] | None]
+    pending: bool = True
+
+    def once(self):
+        if not self.pending or self.saved != b"3":
+            return "blocked"
+        # Consume before dispatch. An interruption must not authorize a retry.
+        self.pending = False
+        try:
+            pair = self.read_pair()
+        except TimeoutError:
+            return "blocked"
+        if pair != (b"0", b"0"):
+            return "blocked"
+        try:
+            reply = self.write(self.saved)
+        except TimeoutError:
+            reply = None
+        if reply is None:
+            return "unconfirmed"
+        return "acknowledged" if reply == (0, 0) else "rejected"
+
+
 def timeline(
-    root, scripts, plan, supervise=None, handler=None, *, stale=False, missing=()
+    root,
+    scripts,
+    plan,
+    supervise=None,
+    handler=None,
+    *,
+    restore=None,
+    stale=False,
+    missing=(),
 ):
     """Model init plus its script branches on a virtual millisecond clock.
 
@@ -189,6 +228,8 @@ def timeline(
     Service requests do not imply readiness. No path is used as a host command.
     """
     services, actions, commands = plan
+    if restore is not None and supervise is None:
+        raise ValueError("restoration requires supervised readback")
     events = []
     ready = {}
     if stale:
@@ -196,6 +237,23 @@ def timeline(
 
     def event(t, name):
         events.append((t, name))
+
+    def decision(t):
+        event(t, "supervisor")
+        status, duration = supervise()
+        t += duration
+        if status == 0 and restore is not None:
+            restore.pending = False
+        elif status == 10 and restore is not None:
+            outcome = restore.once()
+            event(t, f"restore {outcome}")
+            if outcome in ("acknowledged", "unconfirmed"):
+                # One new bounded check. Never feed a second 10 back into restore.
+                status, duration = supervise()
+                t += duration
+                event(t, f"readback {status}")
+        event(t, f"decision {status}")
+        return t, status
 
     def request(t, path):
         # /bin points at /system/bin in the image, never at the host's /bin.
@@ -234,10 +292,7 @@ def timeline(
             cmd, *args = words
             if cmd == "sleep":
                 if path == "/system/bin/startup.sh" and args == ["2"] and supervise:
-                    event(t, "supervisor")
-                    status, duration = supervise()
-                    t += duration
-                    event(t, f"decision {status}")
+                    t, status = decision(t)
                     if status != 0:
                         event(t, "hold simulated launcher")
                         return t
