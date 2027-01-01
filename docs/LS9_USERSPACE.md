@@ -157,9 +157,10 @@ contains boot and rootfs regions and cannot restore a whole speaker.
 
 The [local settings reader](LS9_BT_ROLLBACK.md#local-recovery-without-luci)
 verified the Bluetooth mode through Binder without a LUCI request. SSH
-launched it on a healthy boot. A fresh boot still needs an independent
-launch mechanism, and a failure of Linux or LibreEnv needs a separate
-recovery environment.
+launched it on a healthy boot. The [boot watchdog rehearsal](LS9_BT_ROLLBACK.md#boot-watchdog-rehearsal)
+found no automatic start for the stock watchdog. A fresh boot still
+needs an independent launch mechanism, and a failure of Linux or
+LibreEnv needs a separate recovery environment.
 
 The [USB diagnostic](LS9_BT_ROLLBACK.md#recovery-from-the-rear-service-usb)
 reaches V44 independently and reads settings over the internal LUCI UART.

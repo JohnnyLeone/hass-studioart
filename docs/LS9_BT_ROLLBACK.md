@@ -49,11 +49,57 @@ docker run --rm --platform linux/arm/v7 -v "$PWD/tools/ssclient:/src:ro" \
   gcc -static -O2 -Iinclude bt_env_check.c binder.c -o /out/check'
 ```
 
-Only run this on a verified p3957 image. The binary accepts no arguments,
-opens no network sockets and sets a five-second alarm. Exit 0 means both
-reads returned 3. Exit 10 means both returned 0. Treat any other result,
-including termination by signal, as unknown. These results do not identify
-the speaker or establish that a previous change reached persistent storage.
+Only run this on a verified p3957 image. With no arguments the reader
+checks once with a five-second alarm. It opens no network sockets.
+Exit 0 means all reads returned 3. Exit 10 means all returned 0.
+Treat any other result, including termination by signal, as unknown.
+These results do not identify the speaker or establish that a previous
+change reached persistent storage.
+
+### Boot watchdog rehearsal
+
+**No automatic rollback runs on the stock speaker.** The live hashes of
+`/init`, `/init.rc`, `startup.sh`, the watchdog binary, its setup script
+and configuration template matched the extracted p3957 files.
+
+* Boot explicitly starts `startup_ls6`. The separate `watchdog` service
+  is disabled and marked `oneshot`. Neither the boot actions nor
+  `startup.sh` start it. The live speaker had no running watchdog or
+  generated `/data/watchdog/watchdog.conf`.
+* `watchdog_setup.sh` regenerates that file from `/etc/watchdog.conf.in`
+  and builds a PID list. A missing process can deliberately trigger a
+  reboot. The template names a missing `/bin/health_check` and has no
+  active repair command. A reboot alone retains the changed setting.
+  We left the setup script, daemon and hardware watchdog untouched.
+* The [p3957 init replay](../tests/test_ls9_bt_lifecycle.py) used a
+  synthetic service record. A class start skipped it. An explicit start
+  reached the expected executable and arguments at the `execve` boundary.
+  We also simulated duplicate requests, a missing service or executable,
+  and fork failure. OS calls were stubbed. Stock firmware contains no
+  such reader service.
+
+The read-only `--boot-check` option tries up to 15 times, one second
+apart, while waiting for the local Binder service. Once the name and ID
+agree, it waits one second and repeats both reads on a fresh connection.
+A bad reply, disagreement or loss of the service ends the check immediately.
+One 20-second alarm covers the whole run. These are rehearsal limits,
+not measured cold-boot timings. No result causes a write or reboot.
+
+The [synthetic tests](../tests/ls9_bt_boot.c) passed on the host and
+emulated ARMv7. Without Binder the ARM reader exhausted its retries and
+exited 1. In a separate host test, a simulated stalled Binder open
+terminated on the real alarm after 20.1 seconds. On the running A100,
+SSH launched the reader from tmpfs with an empty environment and input
+from `/dev/null`. Both rounds returned 3. V44 USB also read the saved
+identity and mode 3 twice. USB still depends on the internal LUCI
+service. Neither live test exercised an outage.
+
+For a future test image, have init start a bounded reader alongside
+`startup_ls6` so it can wait for LibreEnv without blocking its launch.
+Measure when the result arrives relative to Bluetooth startup on a fresh
+boot. Parallel launch alone cannot guarantee that the reader finishes
+first. Keep the trial read-only until that ordering and a separate
+recovery route are established.
 
 ### Firmware evidence and remaining work
 

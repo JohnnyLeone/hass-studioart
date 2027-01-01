@@ -1,7 +1,9 @@
 """Offline p3957 controller lifecycle. All I/O boundaries use synthetic data."""
 
 import hashlib
+import shutil
 import struct
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -434,3 +436,149 @@ def test_firstboot_status_branch(update):
     assert calls == [b"fw_stat"] + (
         ["copy_firmware", ("status", 0), "thread"] if update else []
     )
+
+
+def test_boot_check_readiness(tmp_path):
+    """Run the reader with a synthetic service and clock, without firmware."""
+    compiler = shutil.which("cc")
+    if not compiler:
+        pytest.skip("no native C compiler")
+    source = Path(__file__).with_name("ls9_bt_boot.c")
+    binary = tmp_path / "boot-check"
+    subprocess.run(
+        [compiler, "-std=c11", "-Wall", "-Wextra", source, "-o", binary], check=True
+    )
+    subprocess.run([binary], check=True, timeout=5)
+
+
+def test_stock_boot_watchdog_inputs():
+    """Check the shipped files without running scripts or opening a watchdog."""
+    root = LIB.parents[1]
+    if not (root / "init.rc").is_file():
+        pytest.skip("local LS9 firmware not extracted")
+
+    def directives(path, sha):
+        data = (root / path).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == sha
+        return [line.split("#")[0].strip() for line in data.decode().splitlines()]
+
+    init = directives(
+        "init.rc", "7446098f2b04cb2e0e4898033fe5f274d05bf19a10734a86a0f82260fbd63527"
+    )
+    i = init.index("service watchdog /bin/watchdog -F")
+    assert init[i + 1 : i + 5] == [
+        "socket watchdog stream 0660 root watchdog",
+        "class service",
+        "oneshot",
+        "disabled",
+    ]
+    assert "start watchdog" not in init
+    assert "start startup_ls6" in init
+    assert "service startup_ls6 /bin/sh /system/bin/startup.sh" in init
+    startup = directives(
+        "system/bin/startup.sh",
+        "70545c02136313db438648ea70cc7dbf7fd667bbfd9a95c25e31fdd285c3b2e1",
+    )
+    assert not any("watchdog" in line for line in startup)
+    assert (
+        startup.index("./servicemanager &")
+        < startup.index("./LibreEnv &")
+        < startup.index("./luci_service &")
+        < startup.index("./MessageBoxHandler &")
+    )
+    template = directives(
+        "etc/watchdog.conf.in",
+        "153bee684b0f3f9d1569d958a1fcaf33d366995d01e181d16c189641870f2f1f",
+    )
+    settings = dict(
+        tuple(part.strip() for part in line.split("=", 1))
+        for line in template
+        if "=" in line
+    )
+    assert settings["test-binary"] == "/bin/health_check"
+    assert settings["watchdog-device"] == "/dev/watchdog"
+    assert "repair-binary" not in settings
+    assert not (root / "system/bin/health_check").exists()
+
+
+@pytest.mark.parametrize(
+    "case", ["disabled", "explicit", "absent", "missing", "fork_error", "child"]
+)
+def test_init_oneshot_start(case):
+    """Use actual init dispatch with a synthetic service and stubbed OS calls."""
+    h = Replay(
+        "../../init",
+        "1294c18e5eebe463a00230b07be2d8bcc09e8e9f98c85f25c2142844d6173436",
+        0xCCD4,
+        0xE670,
+        0xE54C,
+    )
+    head = 0xF530
+    svc, name, group, binary, args, option = range(0x20000, 0x26000, 0x1000)
+    h.put(0xEDAC, 0x26000)
+    h.put(0xEDB0, 0x27000)
+    h.put(head, head if case == "absent" else svc)
+    h.put(svc, head)
+    h.put(svc + 8, name)
+    h.put(svc + 12, group)
+    h.put(svc + 16, 3)  # disabled | oneshot
+    h.put(svc + 0xEC, binary)
+    h.put(svc + 0xF0, option)
+    h.m.mem_write(name, b"bt_check\0")
+    h.m.mem_write(group, b"service\0")
+    h.m.mem_write(binary, b"/system/bin/bt_env_check\0")
+    h.m.mem_write(option, b"--boot-check\0")
+    h.put(args + 4, group if case == "disabled" else name)
+    calls = []
+
+    def stat(_, path, buf):
+        calls.append(h.string(path))
+        return -1 if case == "missing" else 0
+
+    def fork(*_):
+        calls.append("fork")
+        return {"fork_error": -1, "child": 0}.get(case, 101)
+
+    h.stubs.update(
+        {
+            0x1E0C: lambda a, b, _: int(h.string(a) != h.string(b)),
+            0x8944: lambda *_: 0,  # log
+            0x1E90: stat,
+            0x1D04: fork,
+            0x5F8C: lambda *_: 23,  # clock
+            0x59F0: lambda *_: 0,  # property service unavailable
+        }
+    )
+    command = h.word(0xF2E8 if case == "disabled" else 0xF480)
+    if case == "child":
+        for stub in (
+            0x1D64,
+            0x1D40,
+            0x1EFC,
+            0x86B4,
+            0x3190,
+            0x1C98,
+            0x1CC8,
+            0x1EB4,
+            0x1ECC,
+            0x3944,
+            0x4344,
+            0x1EC0,
+        ):
+            h.stubs[stub] = lambda *_: 0
+        h.call(command, 2, args, stop=0x1D7C)  # stop at execve
+        argv = h.m.reg_read(h.arm.UC_ARM_REG_R1)
+        assert h.string(h.m.reg_read(h.arm.UC_ARM_REG_R0)) == h.string(binary)
+        assert [h.word(argv + i) for i in (0, 4, 8)] == [binary, option, 0]
+        return
+    h.call(command, 2, args)
+    if case in ("disabled", "absent"):
+        assert not calls
+    elif case == "missing":
+        assert calls == [h.string(binary)]
+    else:
+        assert calls == [h.string(binary), "fork"]
+        if case == "explicit":
+            h.call(command, 2, args)
+            assert calls.count("fork") == 1
+    assert h.word(svc + 0x14) == (101 if case == "explicit" else 0)
