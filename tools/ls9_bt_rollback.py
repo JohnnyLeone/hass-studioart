@@ -196,7 +196,7 @@ def main():
             args.host, args.name, args.save or args.check, save=args.save is not None
         )
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        parser.exit(1, f"STOP. {error}\n")
+        parser.exit(1, f"STOP. {control.describe(error)}\n")
     print(f"p3957 identity verified, BT_CONTROLLER={mode} twice. No speaker writes.")
     if mode == "0":
         parser.exit(10, "Restore target is 3. Stop for approval and recovery checks.\n")

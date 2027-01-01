@@ -24,6 +24,7 @@ import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
 PATH = "export PATH=/system/bin:/system/xbin:/sbin:/bin"
@@ -107,6 +108,8 @@ def telnet(host: str, command: str, idle: float, limit: float) -> str:
 
 
 # Dropbear on build 3957 offers only an ssh-rsa host key and SHA-1 algorithms.
+# The host key is pinned in fw/known_hosts, as for the other LS9 tools.
+_KNOWN_HOSTS = Path(__file__).resolve().parents[1] / "fw" / "known_hosts"
 SSH_OPTIONS = (
     "-o", "BatchMode=yes",
     "-o", "ConnectTimeout=8",
@@ -115,7 +118,8 @@ SSH_OPTIONS = (
     "-o", "KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1",
     "-o", "Ciphers=+aes128-cbc,3des-cbc",
     "-o", "MACs=+hmac-sha1",
-    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", f"UserKnownHostsFile={_KNOWN_HOSTS}",
 )  # fmt: skip
 
 

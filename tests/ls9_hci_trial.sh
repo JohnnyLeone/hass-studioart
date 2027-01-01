@@ -10,7 +10,7 @@ for flag in "" "-DRESTART_ONLY"; do
     /tmp/check-only "$action" 123 || rc=$?
     test "$rc" = 1
 done
-mkdir /tmp/fixture
+mkdir -p /tmp/fixture
 gcc -Wall -Wextra -Werror -Os -DSELFTEST -o /tmp/trial tools/ls9_hci_trial.c
 gcc -Wall -Wextra -Werror -Os -DSELFTEST -DRESTART_ONLY -o /tmp/restart tools/ls9_hci_trial.c
 cd /tmp/fixture
@@ -33,6 +33,8 @@ C
 export ANDROID_PROPERTY_WORKSPACE=9,32768
 ./MessageBoxHandler 9<properties &
 pid=$!
+# A failed step must not leave the fixture (restarted under new PIDs) running.
+trap 'kill $(pidof MessageBoxHandler) 2>/dev/null || true' EXIT
 sleep 1
 test "$(/tmp/trial --flags)" = "hci0 flags=0x5 up=1 running=1"
 /tmp/trial --check "$pid"

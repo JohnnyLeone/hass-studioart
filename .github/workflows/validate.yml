@@ -45,7 +45,8 @@ jobs:
         with:
           python-version: "3.15"
       - run: pip install pytest
-      - run: pytest -q
+      # -rs lists each skip reason: firmware replays need unicorn and fw/.
+      - run: pytest -q -rs
 
   tests-ha:
     name: Pytest (Home Assistant)
