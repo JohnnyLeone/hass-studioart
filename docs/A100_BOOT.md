@@ -13,9 +13,10 @@ Atmel speaker. Cold start, battery sleep, recovery and the STM32 comparison
 come from static analysis. GPIO levels describe register writes. The
 electrical loads, rail voltages and actual rise times remain unmeasured.
 
-**Reset caution.** On Atmel, an external reset cause can select a
-[factory reset path](#recovery-paths) that clears settings. A hardware
-reset is a poor substitute for the app restart when collecting logs.
+**Treat the rear pinhole as destructive on V44.** A single brief press
+on the test A100 was followed by loss of network access and a default
+name. See the [live observation](HARDWARE.md#a100-rear-button) and
+[factory reset path](#recovery-paths). Avoid it for restarts or USB boot.
 
 ## From reset to the main loop
 
@@ -300,7 +301,24 @@ job `0x0B` (shutdown) and eventually returns to state 2. Which physical
 reset sources reach this branch through the missing bootloader is unknown.
 An [offline replay](CONTROLLER_REQUIREMENTS.md#radio-report-replay) with
 external reset and a synthetic version 3 report reached the radio reset
-and update attempt. No physical reset was triggered.
+and update attempt. This replay used no physical hardware.
+
+`test_v44_reset_decision` runs the V44 selector and radio-loop decision
+directly. With mode 1 and state 3, version 0 waits at 30,000 ms and
+proceeds at 30,001 ms. Version 3 proceeds immediately. With the radio
+update stubbed to return and settings calls intercepted, both positive
+cases reach the LUCI serializer with type 2, message `0x96`. The test
+stops there. It does not model the bootloader, button wiring or an
+actual radio update.
+
+The [A100 manual, p. 6](https://support-revox.de/download/166/studioart-a100-english/1249/en-user-manual-studioart-a100_v1-8m2.pdf#page=6)
+describes the recessed rear reset as retaining Wi-Fi and audio settings.
+That conflicts with the observed loss of connectivity. The physical
+reset cause and any connection to LS9 boot selection remain unverified.
+For passive captures,
+`tools/playback_timing.py` recognizes the decimal `CSR` value and the
+three V44 reset messages. `mcu_factory_request` marks the log after job
+`0x23`, without confirming completion. Check the Linux boot ID separately.
 
 ## Shutdown and wake
 

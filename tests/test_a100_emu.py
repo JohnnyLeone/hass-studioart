@@ -565,6 +565,76 @@ def local_board(local_image):
     return emu["Board"](local_image, rcause=0x40)
 
 
+@pytest.mark.parametrize(
+    ("cause", "mode", "power", "radio", "elapsed", "factory"),
+    [
+        (0x01, 0, 3, 3, 31000, False),
+        (0x40, 2, 3, 3, 31000, False),
+        (0x10, 1, 2, 3, 31000, False),
+        (0x10, 1, 3, 0, 30000, False),
+        (0x10, 1, 3, 0, 30001, True),
+        (0x10, 1, 3, 3, 0, True),
+    ],
+)
+def test_v44_reset_decision(local_image, cause, mode, power, radio, elapsed, factory):
+    """Application entry only. The physical button and bootloader are unknown."""
+    import unicorn
+    from unicorn.arm_const import UC_ARM_REG_LR as lr
+    from unicorn.arm_const import UC_ARM_REG_PC as pc
+    from unicorn.arm_const import UC_ARM_REG_R0 as r0
+    from unicorn.arm_const import UC_ARM_REG_R1 as r1
+
+    board = emu["Board"](local_image, rcause=cause)
+    m = board.uc
+    calls = []
+
+    def stub(machine, address, size, context):
+        context.append((address, machine.reg_read(r0)))
+        machine.reg_write(pc, machine.reg_read(lr))
+
+    # Stub printing, reset flag/volume handling, D83, delays and settings
+    # changes. Run the real reset selector, timer gate and LUCI dispatcher.
+    for address in (
+        0x3BAB8,
+        0x39B28,
+        0x3BC6C,
+        0x38AC4,
+        0x3D178,
+        0x3D320,
+        0x32A30,
+        0x3A5EC,
+        0x35A14,
+    ):
+        m.hook_add(unicorn.UC_HOOK_CODE, stub, calls, begin=address, end=address + 1)
+
+    m.reg_write(lr, 0x3FFF1)
+    m.emu_start(0x39E89, 0x3FFF0, timeout=1_000_000, count=20000)
+    assert m.reg_read(pc) == 0x3FFF0
+    assert m.mem_read(0x2000015B, 1)[0] == mode
+    m.mem_write(0x20000151, bytes([power]))
+    m.mem_write(0x20001BC1, bytes([radio]))
+    m.mem_write(0x20003A28, elapsed.to_bytes(4, "little"))
+    calls.clear()
+    m.reg_write(lr, 0x3FFF1)
+    # Stop on either return or entry into the serializer, even on regression.
+    m.hook_add(
+        unicorn.UC_HOOK_CODE,
+        lambda machine, *_: machine.emu_stop(),
+        begin=0x37A70,
+        end=0x37A71,
+    )
+    m.emu_start(0x35045, 0x3FFF0, timeout=1_000_000, count=20000)
+    assert not board.uart[4]
+    if factory:
+        assert m.reg_read(pc) == 0x37A70
+        assert (m.reg_read(r0), m.reg_read(r1)) == (2, 0x96)
+        assert (0x3A5EC, 5) in calls
+        assert any(addr == 0x35A14 for addr, _ in calls)
+    else:
+        assert m.reg_read(pc) == 0x3FFF0
+        assert not calls
+
+
 def test_local_controller_retry(local_image):
     radio = emu["AutomaticRadio"](chief=False, partner=False)
     board = emu["Board"](local_image, rcause=0x40, radio=radio)

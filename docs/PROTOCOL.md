@@ -316,6 +316,33 @@ a toggle in the StudioART app, the mirrored set frame updates the Home
 Assistant entity immediately, and a debounced poll picks up anything that
 can't be decoded from the mirror alone.
 
+### Volume replies with multiple connections
+
+On the A100 running p3957, use **one LUCI connection per speaker per
+client IP** for volume reads. Two subscriptions from the same Mac each
+received their own `0x03` acknowledgement. When the second socket sent
+`0x40`, the first received the status-1 reply in 5 ms. After closing the
+first and opening a third, the third received replies to both clients'
+queries. Connection age alone does not predict which socket wins.
+
+The p3957 `luci_service` Thumb code explains the distinction.
+
+* Subscription handling passes the current client to the packet builder
+  at `0xCC1C`. The volume read uses the cached message box at `0xA470`.
+  The network callback at `0xA694` leads through `0xD0E4` to `0xCF14`.
+* The loop at `0xCF86` compares client IP text at `0xCFF0` and passes
+  the first matching entry to the packet builder at `0xD01A`. An offline
+  replay with stubbed library calls and two synthetic clients selected
+  the first of two matches, either sole match, and neither on a miss.
+* Closing the extra local subscriber restored the stock volume check on
+  the same boot. Both the controller and `READ_current_volume` returned
+  20 during the timeout. Neither proves receipt of a `0x40` reply.
+  The original overlapping process was not identified.
+
+Home Assistant already polls volume on its persistent event connection.
+Avoid running a second subscriber on that host while diagnosing volume.
+An independent connection from a different host can be used for testing.
+
 ### The port-7777 protocol is Libre "LUCI"
 
 The network/streaming board inside every STUDIOART speaker is a **Libre
@@ -501,7 +528,7 @@ revox_cli.py - nvlist ddms              # offline name/UID search
 Values that are secrets or personally identifying (Wi-Fi PSK, tokens, UUIDs,
 URLs, GPS) are **masked by default** so `nvdump` output is safe to paste into an
 issue; `--show-secrets` opts back in. Writing network- or boot-critical items
-(`ssid`, `passphrase`, `netif`, `staticip`, `factory_reset`, …) requires
+(`ssid`, `passphrase`, `netif`, `staticip`, `factory_reset`, `BT_CONTROLLER`, …) requires
 `--force`. Some items only take effect after a service or speaker restart, so a
 successful read-back is not proof the change is live.
 

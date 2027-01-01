@@ -84,6 +84,10 @@ jobs:
       - run: cargo clippy --all-targets --features airplay2 -- -D warnings
       - run: cargo clippy --target armv7-unknown-linux-musleabihf --features airplay2 -- -D warnings
       - run: cargo test --features airplay2
+      # Exercise the independent receiver without the AirPlay dependency tree.
+      - run: cargo clippy --locked --no-default-features --features bluetooth --target armv7-unknown-linux-musleabihf -- -D warnings
+      - run: cargo test --locked --no-default-features --features bluetooth
+      - run: cargo test --locked --no-default-features --features bluetooth --lib sustained_ -- --ignored
       # The vendored AirPlay 2 library, with and without FairPlay.
       - run: cargo test -p shairplay
       - run: cargo test -p shairplay --no-default-features

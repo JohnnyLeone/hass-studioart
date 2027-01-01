@@ -971,7 +971,7 @@ NV_SECRET = frozenset(
     }
 )
 
-# Writing these can take the speaker off the network, wipe it, or lock you out.
+# Writing these can disable services, disrupt networking or wipe the speaker.
 # `nvwrite` refuses them unless --force is given.
 NV_DANGEROUS = frozenset(
     {
@@ -1008,6 +1008,7 @@ NV_DANGEROUS = frozenset(
         "BTCLK",
         "HOST_BAUDRATE",
         "BT_BAUDRATE",
+        "BT_CONTROLLER",
         "UART_Mode",
         "xmodem_pkt_size",
         "I2S_Master",
@@ -1090,8 +1091,8 @@ def nvwrite(host: str, name: str, value: str, force: bool = False) -> None:
         return
     if name in NV_DANGEROUS and not force:
         print(
-            f"refusing to write {name!r}: this can take the speaker off the\n"
-            f"network, wipe it, or lock you out. Re-run with --force if you\n"
+            f"refusing to write {name!r}: this can disable services, disrupt\n"
+            f"networking or wipe the speaker. Re-run with --force if you\n"
             f"really mean it."
         )
         return

@@ -670,6 +670,7 @@ dependencies = [
  "shairplay",
  "snow",
  "socket2",
+ "symphonia",
  "tokio",
 ]
 

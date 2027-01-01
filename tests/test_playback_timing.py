@@ -44,6 +44,8 @@ def test_usb_allowlist():
     assert list(events(b"DSP20E Volume:0 28\r")) == ["volume=28"]
     assert list(events(b"ID:024d")) == ["power_024d"]
     assert list(events(b"[130.250] standby\r")) == ["standby"]
+    assert list(events(b"[130.250] Libre rst\r")) == ["libre_reset"]
+    assert list(events(b"LS9 Reboot OK\r")) == ["ls9_ready"]
     assert list(events(b"ID:0233 Wakeup from 1;")) == ["wake_request", "wake"]
     assert list(events(b"touch ext:1 LIBRE_BT_PLAY_PAUSE")) == [
         "touch_wake",
@@ -51,6 +53,16 @@ def test_usb_allowlist():
     ]
     assert not list(events(b"standby timer 30"))
     assert not list(events(b"D83 B100 sync info, network and device identifiers"))
+
+
+def test_v44_reset_markers():
+    assert list(events(b"[0.002] CSR:16\r")) == ["reset_cause=16"]
+    assert list(events(b"reset and reboot system...\r")) == ["mcu_external_reset"]
+    assert list(events(b"NVIC reboot system...")) == ["mcu_system_reset"]
+    assert list(events(b"reboot system...")) == ["mcu_power_reset"]
+    assert list(events(b"Reset the Libre Module\r")) == ["mcu_factory_request"]
+    for data in (b"CSR:256", b"CSR:1234", b"CSR:16 private", b"other reboot system..."):
+        assert not list(events(data))
 
 
 def test_interpolates_clock_drift_without_extrapolation():

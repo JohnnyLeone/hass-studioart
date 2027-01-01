@@ -13,8 +13,7 @@ publish = false
 [workspace]
 members = [".", "shairplay"]
 
-# Standard library only, except for Sendspin's cryptography and sockets:
-# pure-Rust crates with no C code. Checked against the LS9's environment
+# Pure-Rust dependencies. Checked against the LS9's environment
 # (Linux 3.8.13, static musl, 32 MiB /tmp): getrandom falls back to
 # /dev/urandom where the getrandom syscall (Linux 3.17) is missing.
 [dependencies]
@@ -25,9 +24,15 @@ sha2 = { version = "0.11", optional = true }
 sha1 = { version = "0.11", optional = true }
 # AirPlay 2: the vendored library and the async runtime its server needs.
 shairplay = { path = "shairplay", optional = true }
+# Same AAC decoder as AirPlay, without the network receiver or extra codecs.
+symphonia = { version = "0.6", default-features = false, features = ["aac"], optional = true }
 tokio = { version = "1.54.1", features = ["rt-multi-thread"], optional = true }
 # SO_REUSEADDR and multicast membership for the mDNS responder.
 socket2 = { version = "0.6", features = ["all"] }
+
+[dev-dependencies]
+# The in-memory Bluetooth tests also run with the default and core features.
+symphonia = { version = "0.6", default-features = false, features = ["aac"] }
 
 # Audio sources are build features (docs/LS9_SOURCES.md). A build without
 # any source still has the core: tone, WAV clips, probe and the supervisor.
@@ -37,6 +42,8 @@ sendspin = ["dep:snow", "dep:sha1", "dep:sha2"]
 # AirPlay 2 receiver, opt-in (docs/LS9_SOURCES.md). Brings LGPL-3.0 code
 # and FairPlay (see shairplay/NOTICE.md).
 airplay2 = ["dep:shairplay", "dep:tokio", "dep:sha1", "dep:sha2"]
+# Experimental single-phone A2DP receiver and LS9 diagnostics.
+bluetooth = ["dep:symphonia"]
 
 [profile.release]
 opt-level = "s"

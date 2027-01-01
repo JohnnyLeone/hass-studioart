@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
-# Keep only playback events. In particular, never persist raw controller lines.
+# Keep only playback and recovery events. Never persist raw controller lines.
 EVENTS = re.compile(
     rb"DSPD\s+amp\s+mute\s*:\s*(?P<amp>[01])"
     rb"|DSP20E\s+Mute\s*:\s*(?P<dsp>[01])"
@@ -26,6 +26,13 @@ EVENTS = re.compile(
     rb"|(?P<wake>\bWakeup from \d+\b)"
     rb"|(?P<play_pause>\bLIBRE_BT_PLAY_PAUSE\b)"
     rb"|(?P<touch_wake>\btouch ext:1\b)"
+    rb"|(?P<libre_reset>\bLibre rst\b)"
+    rb"|(?P<ls9_ready>\bLS9 Reboot OK\b)"
+    rb"|^\s*(?:\[[^]]+\]\s*)?(?:CSR:\s*(?P<reset_cause>\d{1,3})"
+    rb"|(?P<mcu_external_reset>reset and reboot system\.\.\.)"
+    rb"|(?P<mcu_system_reset>NVIC reboot system\.\.\.)"
+    rb"|(?P<mcu_power_reset>reboot system\.\.\.)"
+    rb"|(?P<mcu_factory_request>Reset the Libre Module))\s*$"
     rb"|(?P<standby>^\s*(?:\[[^]]+\]\s*)?standby\s*;?\s*$)",
     re.IGNORECASE,
 )
@@ -45,9 +52,16 @@ def events(line: bytes):
             yield "wake" if match["wake"] else "standby"
         elif match["play_pause"] or match["touch_wake"]:
             yield "play_pause" if match["play_pause"] else "touch_wake"
-        else:
+        elif match["reset_cause"]:
+            cause = int(match["reset_cause"])
+            if cause <= 255:
+                yield f"reset_cause={cause}"
+        elif match["amp"] or match["dsp"]:
             name = "amp" if match["amp"] else "dsp"
             yield name + ("_mute" if match[name] == b"1" else "_unmute")
+        else:
+            # Fixed marker names only. Neither a request nor LS9 ready proves a reboot.
+            yield match.lastgroup
 
 
 def micros():
