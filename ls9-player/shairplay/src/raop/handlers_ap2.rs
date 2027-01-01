@@ -606,6 +606,7 @@ fn setup_stream_realtime(
             Some(crate::raop::realtime_audio::Timed {
                 control,
                 commands: cmd_rx,
+                peer: conn.remote_socket.ip(),
             })
         } else {
             None

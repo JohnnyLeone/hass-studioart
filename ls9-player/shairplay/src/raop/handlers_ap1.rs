@@ -214,11 +214,32 @@ pub(crate) fn handle_options(
 }
 
 /// RTSP ANNOUNCE: parse SDP, extract AES keys, create RTP session.
+/// With timed delivery (the LS9 player) only AirPlay 2 streams are played:
+/// AirPlay 1 audio reaches only `audio_process`, which such a session
+/// ignores, and its remote control would start an mDNS browse. Refuse it
+/// instead of accepting a stream that stays silent.
+fn refuse_when_timed(
+    conn: &RaopConnection,
+    request: &HttpRequest,
+    response: &mut HttpResponse,
+) -> bool {
+    if !conn.shared.timed_delivery {
+        return false;
+    }
+    tracing::warn!("AirPlay 1 request refused: this receiver plays AirPlay 2 only");
+    let cseq = request.header("CSeq").unwrap_or("0");
+    *response = super::rtsp::new_response(406, "Not Acceptable", cseq);
+    true
+}
+
 pub(crate) fn handle_announce(
     conn: &mut RaopConnection,
     request: &HttpRequest,
     response: &mut HttpResponse,
 ) -> Option<Vec<u8>> {
+    if refuse_when_timed(conn, request, response) {
+        return None;
+    }
     let data = request.data()?;
     let sdp_str = std::str::from_utf8(data).ok()?;
     let sdp = Sdp::parse(sdp_str);
@@ -334,6 +355,9 @@ pub(crate) fn handle_setup(
     request: &HttpRequest,
     response: &mut HttpResponse,
 ) -> Option<Vec<u8>> {
+    if refuse_when_timed(conn, request, response) {
+        return None;
+    }
     let transport = request.header("Transport")?;
     tracing::debug!(transport, "AP1 SETUP");
 

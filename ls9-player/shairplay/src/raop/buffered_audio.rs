@@ -416,7 +416,36 @@ impl BufferedAudioProcessor {
         // RTP rate = source sample rate; the receiver learns it from the SSRC.
         let rtp_rate = Arc::new(std::sync::atomic::AtomicU32::new(44100));
         let rtp_rate2 = rtp_rate.clone();
+        let events_for_receiver = event_tx.clone();
+        let receiver = tokio::spawn(async move {
+            let (stream, addr) = match self.listener.accept().await {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("Buffered audio accept failed: {e}");
+                    handler.on_error(&ShairplayError::Network(NetworkError::Io(e)));
+                    return;
+                }
+            };
+            info!(%addr, "Buffered audio client connected (timed delivery)");
+            handler.on_playback_stage("buffered_tcp");
+            if addr.ip() == self.control_peer
+                && events_for_receiver.send(TimedEvent::Connected).is_err()
+            {
+                return;
+            }
+            receive_loop_with_rate(
+                stream,
+                &shk,
+                output_config,
+                FrameSink::Timed(events_for_receiver),
+                &handler,
+                Some(rtp_rate),
+            )
+            .await;
+        });
+
         let events = event_tx.clone();
+        let receiver = receiver.abort_handle();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 let event = match cmd {
@@ -447,31 +476,8 @@ impl BufferedAudioProcessor {
                     break;
                 }
             }
-        });
-
-        tokio::spawn(async move {
-            let (stream, addr) = match self.listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("Buffered audio accept failed: {e}");
-                    handler.on_error(&ShairplayError::Network(NetworkError::Io(e)));
-                    return;
-                }
-            };
-            info!(%addr, "Buffered audio client connected (timed delivery)");
-            handler.on_playback_stage("buffered_tcp");
-            if addr.ip() == self.control_peer && event_tx.send(TimedEvent::Connected).is_err() {
-                return;
-            }
-            receive_loop_with_rate(
-                stream,
-                &shk,
-                output_config,
-                FrameSink::Timed(event_tx),
-                &handler,
-                Some(rtp_rate),
-            )
-            .await;
+            // Stopped, or the connection that owned the stream is gone.
+            receiver.abort();
         });
 
         cmd_tx

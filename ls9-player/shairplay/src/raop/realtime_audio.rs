@@ -73,6 +73,8 @@ pub(crate) struct Timed {
     pub(crate) control: UdpSocket,
     /// FLUSH / SETRATEANCHORTI commands from the RTSP handler.
     pub(crate) commands: tokio::sync::mpsc::UnboundedReceiver<PlayoutCommand>,
+    /// The sender's address: control packets from anyone else are ignored.
+    pub(crate) peer: std::net::IpAddr,
 }
 
 /// AirPlay 2 realtime sync packet (payload type 0x57 with the marker bit: 0xD7).
@@ -508,9 +510,9 @@ pub(crate) async fn run(
     output_config: OutputConfig,
     timed: Option<Timed>,
 ) {
-    let (control, mut commands) = match timed {
-        Some(t) => (Some(t.control), Some(t.commands)),
-        None => (None, None),
+    let (control, mut commands, peer) = match timed {
+        Some(t) => (Some(t.control), Some(t.commands), Some(t.peer)),
+        None => (None, None, None),
     };
     let rtp_rate = output_config.source_sample_rate;
     let mut rx = Receiver {
@@ -543,7 +545,8 @@ pub(crate) async fn run(
     loop {
         let requests = tokio::select! {
             r = socket.recv(&mut buf) => match r {
-                Ok(0) => break,
+                // An empty datagram is valid UDP, not the end of the stream.
+                Ok(0) => Vec::new(),
                 Ok(n) => rx.ingest(&buf[..n], false, Instant::now()),
                 Err(e) => {
                     warn!("Realtime audio recv error: {e}");
@@ -553,6 +556,9 @@ pub(crate) async fn run(
             },
             r = recv_control(control.as_ref(), &mut control_buf) => {
                 let Ok((len, from)) = r else { continue };
+                if peer.is_some_and(|p| p.to_canonical() != from.ip().to_canonical()) {
+                    continue;
+                }
                 let packet = &control_buf[..len];
                 if packet.len() > 4 && packet[1] == 0xD6 {
                     // Resent audio: the original RTP packet after a 4-byte header.
