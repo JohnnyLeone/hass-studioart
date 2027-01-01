@@ -52,6 +52,8 @@ def registry():
     usb = subprocess.check_output(
         ["ioreg", "-a", "-r", "-c", "IOUSBHostDevice", "-l"], timeout=10
     )
+    if not usb.strip():
+        raise ValueError("no USB device inventory returned by macOS")
     return plistlib.loads(usb)
 
 

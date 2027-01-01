@@ -1,7 +1,7 @@
 """Read-only rollback rehearsal for the LS9 p3957 Bluetooth boot setting.
 
 Run as python3 -m tools.ls9_bt_rollback. See docs/LS9_BT_ROLLBACK.md.
-Only a local baseline file can be created. No speaker write or reboot verb.
+Only local baseline and stage records can be created. No speaker write or reboot.
 """
 
 import argparse
@@ -9,13 +9,17 @@ import binascii
 import hashlib
 import json
 import os
+import re
+import subprocess
 import time
 from pathlib import Path
 from uuid import UUID
 
+from . import ls9_control_check as control
 from . import revox_cli as cli
 
 FIELDS = (b"FriendlyName", b"FwVersion", b"uuid", b"BT_CONTROLLER")
+STAGES = ("stock", "disabled", "restored")
 
 
 def receive(peer, expected, status, deadline):
@@ -92,19 +96,83 @@ def rehearse(host, name, path, *, save):
     if save:
         if current["BT_CONTROLLER"] != "3":
             raise ValueError("only a stock mode 3 baseline can be saved")
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w") as file:
-            json.dump(current, file, indent=2)
-            file.write("\n")
-            file.flush()
-            os.fsync(file.fileno())
+        save_private(path, current)
     return compare(current, path)
+
+
+def save_private(path, data):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as file:
+        json.dump(data, file, indent=2)
+        file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
 
 
 def compare(current, path):
     if json.loads(path.read_bytes()) != {**current, "BT_CONTROLLER": "3"}:
         raise ValueError("wrong speaker or invalid stock baseline")
     return current["BT_CONTROLLER"]
+
+
+def verify_stage(host, name, baseline, history, stage):
+    """Record observations only. Never authorize a write based on a receipt."""
+    digest = hashlib.sha256(baseline.read_bytes()).hexdigest()
+    session = control.parse_session(control.ssh_status(host))
+    boot = hashlib.sha256(session.boot.bytes).hexdigest()
+    seen = set()
+    parent = None
+    if stage == "stock" and history.exists():
+        raise ValueError("use a new history directory for each trial")
+
+    def receipt(label, kernel):
+        return {"stage": label, "baseline": digest, "boot": kernel, "previous": parent}
+
+    for previous in STAGES[: STAGES.index(stage)]:
+        record = json.loads((history / f"{previous}.json").read_bytes())
+        if not isinstance(record, dict):
+            raise ValueError("invalid trial record")
+        prior = record.get("boot")
+        if (
+            not isinstance(prior, str)
+            or not re.fullmatch("[0-9a-f]{64}", prior)
+            or record != receipt(previous, prior)
+            or prior in seen
+        ):
+            raise ValueError("invalid trial record or baseline mismatch")
+        seen.add(prior)
+        parent = prior
+    if boot in seen:
+        raise ValueError("expected a new kernel boot for this stage")
+    target = history / f"{stage}.json"
+    if target.exists():
+        raise ValueError("stage already recorded")
+
+    disabled = stage == "disabled"
+
+    def confirm():
+        if rehearse(host, name, baseline, save=False) != ("0" if disabled else "3"):
+            raise ValueError("stored mode disagrees with requested stage")
+        if hashlib.sha256(baseline.read_bytes()).hexdigest() != digest:
+            raise ValueError("baseline changed during verification")
+
+    confirm()
+    if control.watch(
+        host,
+        3 if stage == "stock" else 91,
+        10,
+        require_stock=not disabled,
+        require_no_stock_bt=disabled,
+        trial_session=session,
+    ):
+        raise ValueError("control or service check failed")
+    confirm()
+    final = control.parse_session(control.ssh_status(host))
+    if final.change(session) != "same session":
+        raise ValueError("boot or handler changed during final reads")
+    if stage == "stock":
+        history.mkdir(mode=0o700)
+    save_private(target, receipt(stage, boot))
 
 
 def main():
@@ -114,12 +182,20 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--save", type=Path, help="create a private local baseline")
     group.add_argument("--check", type=Path, help="compare two new reads to baseline")
+    parser.add_argument("--stage", choices=STAGES, help="verify one boot with --check")
+    parser.add_argument("--history", type=Path, help="private trial record directory")
     args = parser.parse_args()
+    if bool(args.stage) != bool(args.history) or (args.stage and not args.check):
+        parser.error("use --stage and --history together with --check")
     try:
+        if args.stage:
+            verify_stage(args.host, args.name, args.check, args.history, args.stage)
+            print(f"Verified {args.stage} observations. No speaker writes or reboots.")
+            return
         mode = rehearse(
             args.host, args.name, args.save or args.check, save=args.save is not None
         )
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"STOP. {error}\n")
     print(f"p3957 identity verified, BT_CONTROLLER={mode} twice. No speaker writes.")
     if mode == "0":

@@ -2,7 +2,7 @@
 //! and a two-period PCM device. No sockets, clocks or terminals required.
 use super::{iphone_packet, rtp};
 use crate::bluetooth::{
-    controller::Radio,
+    controller::{self, Radio},
     runtime::{self, Interface},
 };
 use crate::player::{Error, Event, Focus, FocusEvents, Format, Output, Reported};
@@ -100,6 +100,11 @@ impl Output for Backend {
 #[derive(Default)]
 struct Device {
     bound: Cell<bool>,
+    binds: Cell<u8>,
+    refuse_second: bool,
+    stuck_after_release: bool,
+    scanning: bool,
+    changed_buffers: bool,
     writes: RefCell<Vec<Vec<u8>>>,
     replies: RefCell<VecDeque<Vec<u8>>>,
     no_ssp: bool,
@@ -113,9 +118,14 @@ impl Radio for Adapter {
         Ok(())
     }
     fn flags(&self) -> io::Result<u32> {
-        Ok(if self.0.bound.get() { 5 } else { 0 })
+        let busy = self.0.bound.get() || (self.0.stuck_after_release && self.0.binds.get() > 0);
+        Ok(if busy { 5 } else { 0 })
     }
     fn bind_user(&self) -> io::Result<Channel> {
+        self.0.binds.set(self.0.binds.get() + 1);
+        if self.0.refuse_second && self.0.binds.get() == 2 {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
         assert!(!self.0.bound.replace(true));
         Ok(Channel(self.0.clone()))
     }
@@ -154,7 +164,12 @@ impl Write for Channel {
                 assert_eq!(*n as usize, args.len());
                 let body: &[u8] = match u16::from_le_bytes([*lo, *hi]) {
                     0x1001 => &[8, 0, 0, 0, 0, 0, 0, 0],
+                    0x1005 if self.0.changed_buffers && self.0.binds.get() == 2 => {
+                        &[253, 3, 0, 2, 0, 0, 0]
+                    }
                     0x1005 => &[253, 3, 0, 1, 0, 0, 0],
+                    0x0c19 if self.0.scanning => &[3],
+                    0x0c19 => &[0],
                     0x0c01 => {
                         assert_eq!(args.len(), 8);
                         assert_ne!(args[6] & 4, 0);
@@ -184,6 +199,83 @@ impl Write for Channel {
         self.0.replies.borrow_mut().push_back(reply);
         Ok(p.len())
     }
+}
+
+#[test]
+fn cycle_reclaims_without_advertising_or_accepting_connections() {
+    let adapter = Adapter(Rc::default());
+    assert_eq!(controller::cycle(&adapter).unwrap().acl_bytes, 1021);
+    assert_eq!(adapter.0.binds.get(), 2);
+    assert!(!adapter.0.bound.get());
+    let opcodes: Vec<_> = adapter
+        .0
+        .writes
+        .borrow()
+        .iter()
+        .map(|p| u16::from_le_bytes([p[1], p[2]]))
+        .collect();
+    assert_eq!(
+        opcodes,
+        [
+            0x0c03, 0x0c19, 0x1001, 0x1005, 0x0c01, 0x0c56, 0x0c55, 0x0c24, 0x0c13, 0x0c03
+        ]
+        .repeat(2)
+    );
+}
+
+#[test]
+fn cycle_stops_on_first_failure_and_releases_the_socket() {
+    for (device, attempts, reason) in [
+        (
+            Device {
+                scanning: true,
+                ..Default::default()
+            },
+            1,
+            "still scanning",
+        ),
+        (
+            Device {
+                no_ssp: true,
+                ..Default::default()
+            },
+            1,
+            "simple pairing",
+        ),
+        (
+            Device {
+                stuck_after_release: true,
+                ..Default::default()
+            },
+            1,
+            "after HCI release",
+        ),
+        (
+            Device {
+                changed_buffers: true,
+                ..Default::default()
+            },
+            2,
+            "capabilities changed",
+        ),
+    ] {
+        let adapter = Adapter(Rc::new(device));
+        let err = controller::cycle(&adapter).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(adapter.0.binds.get(), attempts);
+        assert!(!adapter.0.bound.get());
+        assert_eq!(adapter.0.writes.borrow().last().unwrap(), &[1, 3, 12, 0]);
+    }
+    let adapter = Adapter(Rc::new(Device {
+        refuse_second: true,
+        ..Default::default()
+    }));
+    assert_eq!(
+        controller::cycle(&adapter).unwrap_err().kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    assert_eq!(adapter.0.binds.get(), 2);
+    assert!(!adapter.0.bound.get());
 }
 
 #[derive(Default)]

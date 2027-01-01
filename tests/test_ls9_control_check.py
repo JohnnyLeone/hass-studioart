@@ -79,7 +79,9 @@ def test_volume_waits_for_handshake_and_ignores_pushes(check, monkeypatch):
 def test_missing_volume_reply_reports_the_failed_stage(
     check, monkeypatch, capsys, subscribed
 ):
-    monkeypatch.setattr(check, "ssh_status", lambda _: sample() + "BLE 1\n")
+    monkeypatch.setattr(
+        check, "ssh_status", lambda _: sample() + "BLE 1\nBLE_INODE 55\n"
+    )
     monkeypatch.setattr(check, "playback", lambda _: "source=19 state=0 volume=20")
     monkeypatch.setattr(check.revox_cli, "event_connect", lambda _: MagicMock())
     frames = [(3, 1, b""), (0x40, 0, b"20")] if subscribed else []
@@ -175,13 +177,47 @@ def test_passive_luci_monitor(check, monkeypatch, capsys, counters, message, cod
 def test_stock_recovery_requires_both_workers_and_controls(
     check, monkeypatch, workers, ble, code
 ):
-    status = sample(hci=workers) + ble + "\n"
+    status = sample(hci=workers) + ble + "\nBLE_INODE 55\n"
     monkeypatch.setattr(check, "ssh_status", lambda host: status)
     monkeypatch.setattr(check, "playback", MagicMock(return_value="idle"))
     monkeypatch.setattr(check, "luci_volume", MagicMock(return_value=20))
     assert check.watch("test", 1, 0, require_stock=True) == code
     check.playback.assert_called_once_with("test")
     check.luci_volume.assert_called_once_with("test")
+
+
+@pytest.mark.parametrize(
+    ("second", "code"),
+    [("BLE_INODE 456789", 0), ("BLE_INODE 777777", 1), ("BLE_INODE 0", 1), ("", 1)],
+)
+def test_ble_continuity_without_hci(check, monkeypatch, capsys, second, code):
+    baseline = sample() + "BLE 1\nBLE_INODE 456789\n"
+    middle = sample(hci=0) + f"BLE 1\n{second}\n"
+    monkeypatch.setattr(
+        check, "ssh_status", MagicMock(side_effect=[baseline, middle, baseline])
+    )
+    monkeypatch.setattr(check, "playback", lambda _: "idle")
+    monkeypatch.setattr(check, "luci_volume", lambda _: 20)
+    assert check.watch("test", 3, 0, require_ble=True) == code
+    output = capsys.readouterr().out
+    assert "456789" not in output and "777777" not in output
+    assert ("socket replaced" in output) == (second == "BLE_INODE 777777")
+
+
+@pytest.mark.parametrize(
+    ("workers", "peer", "code"),
+    [(0, "BLE 0", 0), (1, "BLE 0", 1), (0, "BLE 1", 1), (0, "", 1)],
+)
+def test_cold_boot_without_stock_bluetooth(check, monkeypatch, workers, peer, code):
+    baseline = sample(hci=0) + "BLE 0\n"
+    middle = sample(hci=workers) + peer + "\n"
+    monkeypatch.setattr(
+        check, "ssh_status", MagicMock(side_effect=[baseline, middle, baseline])
+    )
+    monkeypatch.setattr(check, "playback", MagicMock(return_value="idle"))
+    monkeypatch.setattr(check, "luci_volume", MagicMock(return_value=20))
+    assert check.watch("test", 3, 0, require_no_stock_bt=True) == code
+    assert check.playback.call_count == check.luci_volume.call_count == 3
 
 
 def test_missing_tunnel_fails_even_with_a_healthy_process(check, monkeypatch, capsys):

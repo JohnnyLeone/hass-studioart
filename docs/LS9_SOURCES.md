@@ -828,15 +828,19 @@ controller firmware. Leave `MessageBoxHandler` running for shared speaker
 controls. Starting a second host against the live stock stack or restarting
 the handler to free the controller would risk another loss of controls.
 
-The opt-in player build has two separate LS9 diagnostics.
+The replacement uses the kernel's HCI user channel directly. The Rust
+host owns pairing, signalling, remote control and audio. LUCI checks the
+stock setting during migration. There is no stock Bluetooth audio route
+or fallback. The opt-in player build has three LS9 diagnostics.
 
 | Command | Behavior |
 |---|---|
 | `bluetooth-check` | Read the stock setting first. Refuse unless it explicitly reports zero. Check for one shared handler, no stock HCI worker, idle PCM, both control listeners and exactly one down controller at index 0. Never bind |
 | `bluetooth-probe` | After the same checks, request the exclusive [HCI user channel](https://manpages.debian.org/unstable/libbluetooth-dev/hci.7.en.html) once. Recheck services, read [local version and buffer sizes](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html) and release the descriptor. Verify the idle state on success |
+| `bluetooth-cycle` | Run two separate claims with the receiver's volatile initialization. Verify inquiry and page scans are off after reset, configure the controller, reset again, release and check for idle on each pass. Require matching version and ACL limits. Stop on the first failure. Never enable scans, pair or open PCM |
 
-Neither command changes the setting, loads a driver, starts discovery,
-reads bonds or pairs. The supervisor rejects both commands. The
+None changes the stock setting, loads a driver, starts discovery,
+reads bonds or pairs. The supervisor rejects all three commands. The
 [ownership code](../ls9-player/src/bluetooth/controller.rs) uses a simulated
 radio in tests. The [LS9 backend](../ls9-player/src/sys/bluetooth.rs)
 reads the setting over loopback LUCI. It fails closed if the value
@@ -849,6 +853,19 @@ Before and after the check, the stock HCI worker and local BLE connection
 were present, LUCI anonymous memory was 956 KiB and both control paths
 reported volume 20. The temporary binary was removed. The exclusive
 probe has only been tested against a simulated controller.
+
+On 2027-01-01 a static ARMv7 Bluetooth-only test binary ran from tmpfs on
+the A100. All 13 selected controller and runtime tests passed with
+simulated HCI, PCM and focus. The cycle tests covered two successful
+claims, a busy second bind, unexpected scanning, failed simple pairing
+setup, a controller still up after release and changed buffer limits.
+The read-only cold-start monitor correctly rejected the active stock
+worker and BLE peer. The release binary's `bluetooth-cycle` command
+exited with status 1 at the mode check (`BT_CONTROLLER=3`) before
+opening HCI. Both controls reported volume 19, PCM stayed closed at
+the checks, the original handler and LUCI PIDs remained in place and
+both temporary binaries were removed. Physical reacquisition by the
+Rust host remains unverified.
 
 **Candidate persistent change, awaiting approval.** The proposed boot test
 changes only `BT_CONTROLLER` (NV item `0x44`) from 3 to 0 and requires a
@@ -901,21 +918,84 @@ RAM-only samples one second apart on the idle A100, the result was
 before and after. The PIDs stayed unchanged and the temporary file was
 removed. Flags alone do not identify the owner.
 
-**Next test with the existing hardware.** Observe a normal Bluetooth
-session on the stock receiver and a switch to an already configured
-network source. Compare the same boot, handler PID, HCI worker, BLE
-peer, controller listener and adapter flags before, during and after.
-Use the [read-only control checks](LS9_BT_ROLLBACK.md#rehearse-without-changing-the-speaker).
-The service checker reports worker and BLE state. Record `--flags`
-separately. No pairing or service restart
-is required for this comparison. A loss of the control tunnel or BLE
-peer is a failure, even if the radio becomes available.
+**Stock Bluetooth to AirPlay, 2027-01-01.** The listener connected the
+iPhone manually after the earlier speaker reset and heard both stages.
+The controller reported source 19 playing, then source 1 playing and
+finally source 1 paused. Whether the phone established a new bond was
+not measured. Both receivers were stock.
+
+A temporary ARM monitor in tmpfs repeated the same unbound controller
+list query about every 20 ms while checking the original HCI thread and
+PCM status. All 9,349 reads succeeded over about 189 s. The largest
+sampling gap was 25 ms. Every observation showed flags `0x05` and the
+same `hci_single_chan` worker. All 30 separate health samples showed
+the local BLE peer and both control listeners. The handler and LUCI
+kept their PIDs. Stock mode was 3 before and after. The monitor was
+removed and issued no configuration writes or controller commands.
+
+The PCM device closed for 3.046 s during the switch. It briefly
+reopened, closed again for 7.040 s around a reported pause and reopened
+for sustained AirPlay playback. These are sampled device-open intervals,
+not acoustic measurements. The radio remained up through both gaps and
+the final pause. No usable handover window was observed. Sampling cannot
+exclude shorter transitions or establish socket ownership by itself.
 
 Before any phone test on the built-in adapter, verify a reversible
 release and reacquisition by the stock service while both controls
 stay healthy. First test without pairing. The phone could replace its
 stored bond for the same adapter even if the receiver saves nothing.
 Keep the current pairing until that risk is explicitly accepted.
+
+#### Controller lifecycle and local BLE continuity
+
+The three p3957 libraries on the A100 matched the SHA-256 digests in the
+[offline replays](../tests/test_ls9_bt_lifecycle.py). These run selected
+Thumb functions with simulated threads, sockets, radio results and storage.
+They establish separate control paths. A supported RAM-only handover from
+the running stock application remains unverified.
+
+* **Local control.** In `libbluetooth.so`, the adapter callback at
+  `0x16240` clears the ready byte on OFF. On ON it requests the A2DP sink
+  and both AVRCP profiles. Neither replay changed the saved local socket
+  descriptor or GATT pointer. The local name setter and profile handlers
+  were mocked. The BLE worker at `0x191e0` connects to `.ble_sys_ctrl`
+  independently. With the ready byte clear, `LUCISend_response` at
+  `0x19304` still consumed a synthetic reply. Its `SetCharacteristicValue`
+  target at `0xf438` returns immediately in this image. This verifies
+  local processing only. A wireless BLE connection would still need a
+  functioning radio and GATT services.
+* **Failure handling.** EOF and a read error both branch back to the same
+  descriptor at `0x19346` without waiting or reconnecting. Initial socket
+  or connect failure reaches `exit(1)` at `0x192ba`. Keep the original
+  socket alive. These observations concern the handler side and do not
+  establish the cause of the earlier LUCI memory growth.
+* **Stock adapter.** In `bluetooth.default.so`, notifying the stack via
+  table offset `0x80` reaches an immediate return. The actual disable and
+  enable entries queue work at `0x89a68` and `0x89950`. Their return
+  values cannot certify completion. Both ordinary shutdown and simulated
+  startup failure reach the config module shutdown at `0x59764` and the
+  save call at `0x5a1c6` for `/data/misc/bluedroid/bt_config.conf`.
+  The writer uses a `.new` file and rename. The replay intercepted the
+  save before any file access. This rules out using normal shutdown as
+  a guaranteed write-free test.
+* **Radio transport.** The HCI shutdown path in the HAL closes the
+  transport at `0x12c20a` and requests power off. Separately, the
+  `libbt-vendor.so` replay opened, bound, closed twice and reopened a
+  simulated controller. Each transport descriptor closed once. When the
+  second user-channel bind returned `EBUSY`, operation 1 still returned
+  zero and its completion callback reported failure. Require positive
+  completion and independent controller checks before declaring recovery.
+  Calling the vendor close alone would leave higher layers using the old
+  transport.
+
+For read-only checks, run `python3 -m tools.ls9_control_check HOST
+--require-ble --samples 11 --interval 3`. Both control queries must succeed
+and the connected local socket inode must remain the same across samples.
+The inode stays in memory. Use `--require-stock` before and after a trial
+to additionally require one stock HCI worker. Eleven consecutive stock
+samples over about 33 seconds passed on the paused speaker. Both controls
+reported volume 19. Follow-up checks confirmed mode 3 and both speaker
+partners. No live controller release, handler restart or pairing was attempted.
 
 #### SBC receiver pipeline
 
@@ -1244,6 +1324,14 @@ and `bt_fw_serial=0`. The firmware filename was inferred from code.
 The live sysfs parameter was unavailable. Disabling stock initialization
 may therefore leave no `hci0` until the stock driver is loaded separately.
 
+On the running p3957 unit, the installed `bt8xxx.ko` and
+`sd8887_bt_a2_new.bin` matched the extracted files (SHA-256 prefixes
+`c8a2de49834d` and `c861c0d9d29b`). The module was live and there was
+one controller. This verifies file availability only. Avoid the image's
+`/bluetooth/setup.sh`. It references the absent `sd8887_bt_a2.bin` and
+can remount storage and write an address. Preserve the unit's own radio
+identity when validating independent driver startup.
+
 **Pairing and rollback.** The stock database resolves to
 `/lsync/data1/misc/bluedroid/bt_config.conf`. It held one classic bond.
 The file checksum was unchanged across the probe. No keys were exported.
@@ -1539,11 +1627,18 @@ rollback before trying that startup path on hardware.
 
 #### Next steps for Bluetooth
 
-1. Observe the [built-in controller across a source change](#ram-only-iphone-trial-on-p3957).
-   Check stock ownership and shared controls without disturbing the phone bond.
-2. Verify independent rollback before the [exclusive startup trial](#exclusive-bluetooth-startup).
-   Confirm that the controller tunnel survives cold startup without
-   the stock [BLE peer](#instrumented-restart-and-ble-control-channel-2026-12-31).
+1. Verify [independent rollback](LS9_BT_ROLLBACK.md#preconditions-for-any-future-write)
+   before an approved [exclusive startup trial](#exclusive-bluetooth-startup).
+   Start with the stock Bluetooth host disabled from boot. Keep the shared
+   handler alive. Disconnecting an existing local BLE peer has a known
+   failure path. Never starting that peer is a separate, unverified case.
+2. Confirm mode zero independently. Monitor both controls and LUCI memory
+   for at least 15 minutes using `ls9_control_check` with
+   `--after-boot "$BOOT" --require-no-stock-bt --samples 91 --interval 10`.
+   This checks for zero stock HCI workers and zero connected local BLE
+   peers. It cannot certify radio availability. If healthy, run
+   `bluetooth-check`, then `bluetooth-probe`, then `bluetooth-cycle` with
+   no phone connected. Stop on any failure, including a missing driver.
 3. Match stock playback and pause, including speaker controls and the
    A100 pair. Verify the source-specific gain before comparing levels.
 4. Repeat the iPhone negotiation test with both endpoints advertised.

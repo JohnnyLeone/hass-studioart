@@ -3,8 +3,9 @@
 **Hold the persistent trial.** The stock value on the test A100 is
 `BT_CONTROLLER=3` (LibreEnv ID `0x44`). The proposed test value is 0.
 A reboot retains a changed value. The read-only checks below work today.
-USB readback works without IP. Writing the restore value, booting with it
-and recovering with the LS9 service down have yet to be demonstrated.
+USB readback previously worked without IP but needs the LS9 setting
+service. Writing the restore value, booting with it and recovering with
+that service down have yet to be demonstrated.
 
 ## Rehearse without changing the speaker
 
@@ -50,6 +51,64 @@ The [p3957 reply selection](PROTOCOL.md#volume-replies-with-multiple-connections
 can send the volume answer to another connection from the same host.
 The check still fails until it receives a valid reply itself. There is
 no reason to reset the speaker to resolve a duplicate subscription.
+
+## Verify the three boots
+
+The verifier only observes. It cannot change a setting, reboot the
+speaker or recover a failed boot. Run the stock rehearsal now with the
+unit idle and the original private baseline. Choose a **new** local
+directory for each trial, including a fresh one before any approved test.
+
+```sh
+HISTORY=fw/ls9-bt-trial-01
+python3 -m tools.ls9_bt_rollback "$HOST" --name "$NAME" --check "$BASE" --history "$HISTORY" --stage stock
+```
+
+In a future approved trial only, use the same command with the stage
+corresponding to the boot being observed. Take these observations
+before opening the radio. Keep the [write preconditions](#preconditions-for-any-future-write)
+and [restore procedure](#restore-procedure-for-a-future-approved-trial)
+in effect throughout.
+
+| Stage | Stored mode | Required running state | Duration |
+|---|---|---|---|
+| `stock` | 3 | One stock HCI worker, one stable local BLE peer | Three samples ten seconds apart |
+| `disabled` | 0 | New boot, zero stock HCI workers and zero local BLE peers | 91 samples over at least 15 minutes |
+| `restored` | 3 | Third distinct boot, stock worker and stable local BLE peer back | 91 samples over at least 15 minutes |
+
+Each stage checks the speaker identity, firmware and mode twice before
+and twice after monitoring. Each sample checks the shared handler, LUCI,
+listeners, volume and controller playback. The monitor stops at the first
+failure. Missing LUCI anonymous memory, a reading of at least 4,096 KiB
+or growth of at least 1,024 KiB from the first sample also stops a stage.
+These are conservative trial limits based on healthy readings near
+1,000 KiB and the previous [restart failure](LS9_SOURCES.md#instrumented-restart-and-ble-control-channel-2026-12-31)
+at 6,948 KiB. Review smaller sustained increases manually.
+
+With `--stage`, exit 0 means the observed stage passed, including
+expected mode 0 for `disabled`. Only plain `--check` uses exit 10.
+Successful stages create private records linked by baseline and boot
+digests. Keep the records together. They cannot establish that the phone
+bond or audio works, or that a reboot occurred immediately after a write.
+Use the separate pre-reboot digest in the restore procedure for that check.
+
+**If a stage fails**, stop the experiment. Keep the speaker powered and
+use plain `--check` to establish the current mode if available. A missing
+`disabled` record prevents automated verification of the full sequence.
+It must never delay recovery. Follow the approved restore procedure,
+including the standalone post-boot monitor, even without that record.
+Do not repeat a change to fill a gap in the history.
+
+### Read-only rehearsal on 2027-01-01
+
+Both local manifests passed (13 files). The live factory file matched
+the private copy. Its CRC32 verified and item `0x44` contained ASCII 3.
+The stock stage passed with both control paths reporting volume 19.
+The verifier rejected the unchanged boot for the disabled stage.
+The post-check still reported mode 3, with the original handler and
+LUCI processes. No USB, pairing, reboot or configuration change was
+used. The disabled and restored stages ran only against
+[simulated responses](../tests/test_ls9_bt_rollback.py).
 
 ## Check CPU load after SSH recovery
 

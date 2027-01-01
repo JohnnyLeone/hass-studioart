@@ -173,17 +173,12 @@ pub fn run<R: Radio, F: FocusEvents, O: Output>(
     peer: [u8; 6],
     host: Host<F, O>,
 ) -> io::Result<()> {
-    let mut channel = controller::claim(radio)?;
-    let result = (|| {
-        let info = controller::initialize(&mut channel)?;
+    controller::with_initialized(radio, |channel, info| {
+        controller::scan(channel, true)?;
         (host.log)("Bluetooth ready for the selected phone for 60 seconds");
-        if let Some(session) = connect(&mut channel, ui, peer, &info, host.should_stop)? {
-            stream(&mut channel, ui, session, &host)?;
+        if let Some(session) = connect(channel, ui, peer, &info, host.should_stop)? {
+            stream(channel, ui, session, &host)?;
         }
         Ok(())
-    })();
-    let reset = controller::reset(&mut channel);
-    drop(channel);
-    let restored = controller::check(radio);
-    result.and(reset).and(restored)
+    })
 }
