@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from ls9_boot_replay import dispatch, firmware, initrd_files, timeline
 
 LIB = (
     Path(__file__).parents[1]
@@ -166,6 +167,40 @@ def app():
         0x229D8,
         0x231EC,
     )
+
+
+def bluetooth_reads(h, mode):
+    """Replay instance() and initialize() up to the driver decision."""
+    reads = []
+
+    def get_item(key, dest, _):
+        reads.append(key)
+        value = {0x44: mode, 0x10: b"0", 0xB8: b"1"}[key]
+        h.m.mem_write(dest, value + b"\0")
+        return 0
+
+    h.put(0x238E0, 0x300000)  # stack guard
+    h.redirects[0xC3F4] = 0x110B5  # initialize
+    h.redirects[0xC460] = 0x11809  # BtENVCheck
+    h.stubs.update(
+        {
+            0xC3D0: lambda *_: 0x2000000,  # operator new
+            0xC3E8: lambda ptr, *_: ptr,  # synthetic zeroed control object
+            0xC490: get_item,
+            0xC28C: lambda dest, val, n: h.m.mem_write(dest, bytes([val]) * n),
+            0xC1D8: lambda *_: 0,  # log
+            0xC46C: lambda *_: 0,  # fopen
+            0x1199C: lambda *_: 0,  # format address
+        }
+    )
+    h.call(0x10F75, stop=0x11368 if mode == b"0" else 0x11230)
+    return reads
+
+
+@pytest.mark.parametrize("mode", [b"0", b"3"])
+def test_mode_reads_before_driver_selection(app, mode):
+    expected = [0x44] if mode == b"0" else [0x44, 0x10, 0xB8, 0x44]
+    assert bluetooth_reads(app, mode) == expected
 
 
 def test_adapter_state_callback_reinitializes_audio_profiles(app):
@@ -438,17 +473,78 @@ def test_firstboot_status_branch(update):
     )
 
 
-def test_boot_check_readiness(tmp_path):
-    """Run the reader with a synthetic service and clock, without firmware."""
+@pytest.fixture(scope="module")
+def boot_checker(tmp_path_factory):
     compiler = shutil.which("cc")
     if not compiler:
         pytest.skip("no native C compiler")
     source = Path(__file__).with_name("ls9_bt_boot.c")
-    binary = tmp_path / "boot-check"
+    binary = tmp_path_factory.mktemp("boot-check") / "check"
     subprocess.run(
         [compiler, "-std=c11", "-Wall", "-Wextra", source, "-o", binary], check=True
     )
-    subprocess.run([binary], check=True, timeout=5)
+    return binary
+
+
+def supervise(binary, samples):
+    run = subprocess.run(
+        [binary, "--supervise"],
+        env={"SIMULATED_READS": samples},
+        capture_output=True,
+        text=True,
+        timeout=6,
+    )
+    return run.returncode, int(run.stdout.split("elapsed_ms=")[-1])
+
+
+def test_boot_check_readiness(boot_checker):
+    """Run the reader with a synthetic service and clock, without firmware."""
+    subprocess.run([boot_checker], check=True, timeout=5)
+
+    # Real fork, monotonic clock and waitpid. Only Binder and the child's
+    # secondary alarm are fake, so a stuck read requires the parent deadline.
+    for samples, status in [
+        ("--33", 0),
+        ("00", 10),
+        ("3-", 1),
+        ("30", 1),
+        ("?", 1),
+        ("-----------", 1),
+        ("!", 1),
+        ("x", 1),
+        ("~", 124),
+    ]:
+        code, elapsed = supervise(boot_checker, samples)
+        assert code == status, samples
+        if status == 124:
+            assert elapsed >= 2500
+        else:
+            assert 2000 <= elapsed < 2500
+
+
+@pytest.mark.parametrize("code", [0, 1, 10, 124, 42, None])
+def test_bt_startup_rehearsal(tmp_path, code):
+    source = Path(__file__).parents[1] / "tools/ssclient/bt_startup_rehearsal.sh"
+    script = shutil.copy(source, tmp_path)
+    if code is not None:
+        check = tmp_path / "check"
+        check.write_text(f'#!/bin/sh\n[ "$1" = --supervise ] || exit 2\nexit {code}\n')
+        check.chmod(0o700)
+    sleep = tmp_path / "sleep"
+    sleep.write_text('#!/bin/sh\necho "sleep $1"\n')
+    sleep.chmod(0o700)
+    run = subprocess.run(
+        ["/bin/sh", script],
+        env={"PATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert run.returncode == (code if code in (0, 10, 124) else 1)
+    assert ("stock verified" in run.stdout) == (code == 0)
+    lines = run.stdout.splitlines()
+    assert "LibreEnv" in lines[0] and lines[1] == "sleep 3"
+    assert "luci_service" in lines[2] and len(lines) == 4
 
 
 def test_stock_boot_watchdog_inputs():
@@ -457,14 +553,13 @@ def test_stock_boot_watchdog_inputs():
     if not (root / "init.rc").is_file():
         pytest.skip("local LS9 firmware not extracted")
 
-    def directives(path, sha):
-        data = (root / path).read_bytes()
-        assert hashlib.sha256(data).hexdigest() == sha
+    scripts = firmware(root)
+
+    def directives(path):
+        data = scripts[path]
         return [line.split("#")[0].strip() for line in data.decode().splitlines()]
 
-    init = directives(
-        "init.rc", "7446098f2b04cb2e0e4898033fe5f274d05bf19a10734a86a0f82260fbd63527"
-    )
+    init = directives("/init.rc")
     i = init.index("service watchdog /bin/watchdog -F")
     assert init[i + 1 : i + 5] == [
         "socket watchdog stream 0660 root watchdog",
@@ -473,23 +568,37 @@ def test_stock_boot_watchdog_inputs():
         "disabled",
     ]
     assert "start watchdog" not in init
-    assert "start startup_ls6" in init
+    boot = [line for line in init[init.index("on boot") + 1 :] if line]
+    i = boot.index("wait /data/wifi/up")
+    assert boot[i + 1] == "start debuggerd"
+    assert i < boot.index("start startup_ls6") < boot.index("start boot_complete")
+    modules = directives("/system/bin/init_modules.sh")
+    assert modules.count("sleep 1") == 5
+    assert 'echo "TEST" >> /data/wifi/up' in modules
+    complete = directives("/sbin/boot_complete.sh")
+    assert [line for line in complete if line] == [
+        "sleep 2",
+        'echo "bootupdone" > /data/wifi/bootup_complete',
+    ]
     assert "service startup_ls6 /bin/sh /system/bin/startup.sh" in init
-    startup = directives(
-        "system/bin/startup.sh",
-        "70545c02136313db438648ea70cc7dbf7fd667bbfd9a95c25e31fdd285c3b2e1",
-    )
+    startup = directives("/system/bin/startup.sh")
     assert not any("watchdog" in line for line in startup)
-    assert (
-        startup.index("./servicemanager &")
-        < startup.index("./LibreEnv &")
-        < startup.index("./luci_service &")
-        < startup.index("./MessageBoxHandler &")
-    )
-    template = directives(
-        "etc/watchdog.conf.in",
-        "153bee684b0f3f9d1569d958a1fcaf33d366995d01e181d16c189641870f2f1f",
-    )
+    active = [line for line in startup if line]
+    i = active.index("./LibreEnv &")
+    assert active[i : i + 9] == [
+        "./LibreEnv &",
+        "./wifiloader &",
+        "sleep 3",
+        "./yani_service &",
+        "./luci_service &",
+        "sleep 2",
+        "./mediaserver &",
+        "./LSDeviceService &",
+        "./MessageBoxHandler &",
+    ]
+    assert active.index("./servicemanager &") < i
+    assert active.count("./MessageBoxHandler &") == 1
+    template = directives("/etc/watchdog.conf.in")
     settings = dict(
         tuple(part.strip() for part in line.split("=", 1))
         for line in template
@@ -501,18 +610,271 @@ def test_stock_boot_watchdog_inputs():
     assert not (root / "system/bin/health_check").exists()
 
 
-@pytest.mark.parametrize(
-    "case", ["disabled", "explicit", "absent", "missing", "fork_error", "child"]
-)
-def test_init_oneshot_start(case):
-    """Use actual init dispatch with a synthetic service and stubbed OS calls."""
-    h = Replay(
+@pytest.fixture
+def boot_init():
+    return Replay(
         "../../init",
         "1294c18e5eebe463a00230b07be2d8bcc09e8e9f98c85f25c2142844d6173436",
         0xCCD4,
         0xE670,
         0xE54C,
     )
+
+
+def test_saved_ls9_boot_targets():
+    fw = Path(__file__).parents[1] / "fw"
+    if not (LIB.parents[1] / "init").is_file():
+        pytest.skip("local LS9 firmware not extracted")
+    archives = []
+    for path, offset in (
+        ("a100-mtd-20261219/mtd7_bootimgs.bin", 0x4E0000),
+        ("a100-recovery-20261231/mtd8_bootimgs_B.bin", 0x4E0000),
+        ("83_IMAGE_NETWORK", 0x4E00C0),
+    ):
+        if not (fw / path).is_file():
+            pytest.skip("local LS9 boot headers unavailable")
+        with (fw / path).open("rb") as stream:
+            header = stream.read(4096)
+            archives.append(initrd_files(stream, offset))
+        assert (
+            b"root=/dev/mtdblock9 rootfstype=squashfs rw "
+            b"root_part_name=rootfs init=/sbin/init " in header
+        )
+    assert archives[0] == archives[1] == archives[2]
+    assert len(archives[0]) == 53 and b"init.sh" in archives[0]
+    assert not {b"init", b"./init", b"linuxrc", b"sbin/init"}.intersection(archives[0])
+    assert (LIB.parents[1] / "sbin/init").readlink() == Path("../init")
+
+
+@pytest.fixture
+def boot_plan(boot_init):
+    scripts = firmware(LIB.parents[1])
+    plan = dispatch(boot_init, scripts["/init.rc"])
+    services, actions, _ = plan
+    assert len(services) == 41
+    assert list(actions.values()) == [
+        "early-init",
+        "wait_for_coldboot_done",
+        "keychord_init",
+        "console_init",
+        "init",
+        "fs",
+        "post-fs",
+        "property_service_init",
+        "signal_init",
+        "check_startup",
+        "boot",
+        "queue_property_triggers",
+    ]
+    return LIB.parents[1], scripts, plan
+
+
+def test_ls9_boot_timeline(boot_plan):
+    stock = timeline(*boot_plan)
+    for ms, name in stock:
+        print(f"{ms:5} ms  {name}")
+    times = {name: ms for ms, name in stock}
+    assert times["firstboot"] < times["init_modules.sh"] < times["run_amp.sh"]
+    assert times["servicemanager"] == 15000
+    assert times["LibreEnv"] == 16000
+    assert times["/data/wifi/bootup_complete"] == 17000
+    assert times["luci_service"] == 19000
+    assert times["MessageBoxHandler"] == 21000
+    assert times["airplay_v2"] == 24000
+    assert "watchdog" not in times
+    assert "absent alexaVoice" in times
+    assert "absent libreraat_app" in times
+    assert "absent aplay" in times
+    for stale, missing, expected in [
+        (True, (), 16000),
+        (False, ("/dev/crypto-cast",), 26000),
+        (True, ("coldboot", "/dev/crypto-cast"), 26000),
+    ]:
+        trace = timeline(*boot_plan, stale=stale, missing=missing)
+        assert (expected, "MessageBoxHandler") in trace
+
+
+@pytest.mark.parametrize(
+    "samples,expected",
+    [
+        ("33", 0),
+        ("--33", 0),
+        ("00", 10),
+        ("30", 1),
+        ("-----------", 1),
+        ("!", 1),
+        ("~", 124),
+    ],
+)
+def test_ls9_boot_supervised(boot_plan, boot_checker, app, samples, expected):
+    calls = []
+
+    def gate():
+        status, duration = supervise(boot_checker, samples)
+        calls.append(status)
+        return status, duration
+
+    def handler():
+        # Enter the shared setup block and stop at BtSystemControl::instance.
+        assert calls == [0]
+        h = Replay(
+            "../bin/MessageBoxHandler",
+            "43cd88a2889588e94443bf6387207fcdb90511f7e1f6ae5ac11e9cd75fec93e5",
+            0x23A68,
+            0x25328,
+            0x26004,
+        )
+        h.m.reg_write(h.arm.UC_ARM_REG_R11, 0x300000)
+        h.stubs[0xD6CC] = lambda *_: calls.append("listener setup")
+        h.call(0x10FB7, stop=0x9508)
+        calls.extend(bluetooth_reads(app, samples[-1:].encode()))
+
+    # Also exercise a fast boot with both persistent markers already present.
+    stale = samples == "--33"
+    trace = timeline(*boot_plan, gate, handler, stale=stale)
+    events = [name for _, name in trace]
+    times = {name: ms for ms, name in trace}
+    decision = f"decision {expected}"
+    assert events.count("supervisor") == events.count(decision) == 1
+    assert (
+        events.index("luci_service")
+        < events.index("supervisor")
+        < events.index(decision)
+    )
+    assert events.index("/data/wifi/bootup_complete") < events.index(decision)
+    assert times["supervisor"] == times["LibreEnv"] + 3000
+    print(
+        f"reads={samples} {decision} at {times[decision]} ms, "
+        f"handler={times.get('MessageBoxHandler', 'held')}"
+    )
+    if expected:
+        assert calls == [expected]
+        assert "hold simulated launcher" in events
+        assert "MessageBoxHandler" not in events
+        assert "airplay_v2" not in events
+    else:
+        assert calls == [0, "listener setup", 0x44, 0x10, 0xB8, 0x44]
+        assert events.count("MessageBoxHandler") == 1
+        assert (
+            events.index(decision)
+            < events.index("mediaserver")
+            < events.index("MessageBoxHandler")
+        )
+        assert events.index("MessageBoxHandler") < events.index("airplay_v2")
+        earliest = 16000 if stale else 21000
+        assert earliest <= times["MessageBoxHandler"] < earliest + 500
+
+
+@pytest.mark.parametrize("prop_fd,signal_fd", [(3, 4), (-1, 4), (3, -1)])
+def test_init_check_startup(boot_init, prop_fd, signal_fd):
+    """An init failure precedes the boot trigger and any userspace guard."""
+    h = boot_init
+    removed = []
+    h.stubs.update(
+        {
+            0x5A88: lambda *_: prop_fd,
+            0x6F04: lambda *_: signal_fd,
+            0x1E6C: lambda path, *_: removed.append(h.string(path)),
+            0x8944: lambda *_: 0,
+        }
+    )
+    if min(prop_fd, signal_fd) < 0:
+        assert h.call(0x42F5, stop=0x1F80) == 1  # stop at exit(1)
+        assert not removed
+    else:
+        assert h.call(0x42F5) == 0
+        assert removed == [b"/dev/.booting"]
+
+
+@pytest.mark.parametrize(
+    "command,result,elapsed_ms,status",
+    [
+        ("wait", 0, 0, 0),
+        ("wait", 1234, 1240, 0),
+        ("wait", 5000, 4010, -1),
+        ("exec", 0, 0, 0),
+        ("exec", 1 << 8, 0, 1),
+        ("exec", 10 << 8, 0, 10),
+        ("exec", 14, 0, 14),  # SIGALRM
+    ],
+)
+def test_init_command_then_start(boot_init, command, result, elapsed_ms, status):
+    """Replay two boot commands in init with fake time and no real services."""
+    h = boot_init
+    action, first, start, path, service = range(0x20000, 0x25000, 0x1000)
+    h.put(action + 32, first)  # command list head and tail
+    h.put(action + 36, start)
+    h.put(first, start)
+    h.put(start, action + 32)
+    handler = 0xF4C8 if command == "wait" else 0xF33C
+    for cmd, slot, arg in [(first, handler, path), (start, 0xF480, service)]:
+        h.put(cmd + 8, h.word(slot))
+        h.put(cmd + 12, 2)
+        h.put(cmd + 16, h.word(slot - 4))
+        h.put(cmd + 20, arg)
+    target = b"/data/wifi/up" if command == "wait" else b"/synthetic/check"
+    h.m.mem_write(path, target + b"\0")
+    h.m.mem_write(service, b"debuggerd\0")
+    elapsed = 0
+    calls = []
+
+    def clock(kind, buf, _):
+        assert kind == 1
+        seconds, ms = divmod(990 + elapsed, 1000)
+        h.put(buf, seconds)
+        h.put(buf + 4, ms * 1_000_000)
+
+    def stat(_, name, buf):
+        assert name == path
+        return 0 if elapsed >= result else -1
+
+    def sleep(us, *_):
+        nonlocal elapsed
+        assert us == 10000
+        elapsed += us // 1000
+
+    def waitpid(pid, buf, options):
+        assert (pid, options) == (123, 0)
+        h.put(buf, result)
+        calls.append("waitpid")
+        return pid
+
+    def log(_, fmt, label):
+        if label == h.word(first + 16):
+            calls.append((h.string(label), h.m.reg_read(h.arm.UC_ARM_REG_R3)))
+
+    h.stubs.update(
+        {
+            0x823C: lambda *_: action,  # dequeue a synthetic boot action
+            0x8944: log,
+            0x1CC8: lambda *_: 0x25000,  # malloc
+            0x1CD4: lambda dst, src, n: h.m.mem_write(dst, bytes(h.m.mem_read(src, n))),
+            0x1CE0: lambda *_: 0,  # signal set
+            0x1CEC: lambda *_: 0,
+            0x1CF8: lambda *_: 0,
+            0x1D04: lambda *_: 123,  # fork (parent only)
+            0x1D10: waitpid,
+            0x1D28: lambda *_: 0,  # free
+            0x2100: clock,
+            0x1E90: stat,
+            0x2004: sleep,
+            0x2E8A: lambda argc, args, _: calls.append(h.string(h.word(args + 4))),
+        }
+    )
+    h.call(0x3B55)  # execute_one_command
+    assert elapsed == elapsed_ms
+    expected = ["waitpid"] if command == "exec" else []
+    assert calls == [*expected, (command.encode(), status & 0xFFFFFFFF)]
+    h.call(0x3B55)
+    assert calls[-1] == b"debuggerd"
+
+
+@pytest.mark.parametrize(
+    "case", ["disabled", "explicit", "absent", "missing", "fork_error", "child"]
+)
+def test_init_oneshot_start(boot_init, case):
+    """Use actual init dispatch with a synthetic service and stubbed OS calls."""
+    h = boot_init
     head = 0xF530
     svc, name, group, binary, args, option = range(0x20000, 0x26000, 0x1000)
     h.put(0xEDAC, 0x26000)

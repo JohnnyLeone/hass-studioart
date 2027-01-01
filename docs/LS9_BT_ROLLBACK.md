@@ -94,12 +94,151 @@ from `/dev/null`. Both rounds returned 3. V44 USB also read the saved
 identity and mode 3 twice. USB still depends on the internal LUCI
 service. Neither live test exercised an outage.
 
-For a future test image, have init start a bounded reader alongside
-`startup_ls6` so it can wait for LibreEnv without blocking its launch.
-Measure when the result arrives relative to Bluetooth startup on a fresh
-boot. Parallel launch alone cannot guarantee that the reader finishes
-first. Keep the trial read-only until that ordering and a separate
-recovery route are established.
+### Where the boot decision belongs
+
+**The process responsible for launching MessageBoxHandler needs to
+act on the result.** A parallel reader can measure readiness, but
+starting it earlier does not guarantee completion before the handler.
+The [p3957 replays](../tests/test_ls9_bt_lifecycle.py) ran the actual
+command dispatcher at `0x3b54` against two-command lists with synthetic
+time, filesystem and process results. The next start was intercepted.
+
+| Candidate | Observed behavior |
+|---|---|
+| Wait for a marker | `wait` at `0x312e` polls existence every 10 ms. An existing file passed immediately. A file appearing at 1,234 ms passed at 1,240 ms. The deadline uses whole monotonic seconds. Starting 990 ms into a second gave a timeout at 4,010 ms, before a marker due at 5,000 ms. Dispatch continued after timeout. |
+| Run a check synchronously | `exec` at `0x246c` waited for the child. After exit 0, 1, 10 or termination by SIGALRM, the dispatcher logged the result and advanced to the next command in every case. |
+| Trust boot completion | `init_modules.sh` sleeps five times and appends to `/data/wifi/up`. This file already contained 10 bytes on the running A100. `boot_complete.sh` independently writes its own marker after two seconds. Neither proves fresh settings or control health. |
+
+The scripts and `init` matched the live hashes. On the observed boot,
+LibreEnv and MessageBoxHandler started 502 ticks apart, consistent with
+the five seconds of sleeps in `startup.sh`. This is a process launch
+interval. It gives no lower bound on usable time after Binder publication.
+The reader's 20-second limit exceeds that interval.
+
+In the stock startup sequence through MessageBoxHandler, that handler
+was the first program found to link `libbluetooth.so`. This search cannot
+exclude dynamic loads. Replaying `initialize` from `0x110b4` with synthetic
+settings showed that `BtENVCheck` reads `0x44` at `0x1181c`. Mode 0
+exited early. With mode 3 the code read the same item again at `0x111f0`
+before selecting the driver. The replay stopped before driver execution.
+Do not change the setting during handler initialization.
+
+### Startup supervisor rehearsal
+
+The [read-only supervisor](../tools/ssclient/bt_env_check.c) and
+[shell rehearsal](../tools/ssclient/bt_startup_rehearsal.sh) model the
+decision before the shared handler starts. The shell prints service
+milestones only. It never runs the vendor startup script, starts a
+service, writes the setting or authorizes an experimental receiver.
+
+The candidate for a controlled test image is a **foreground decision
+in the launcher that owns the handler**. The matched p3957
+`startup.sh` starts LibreEnv and the Wi-Fi loader, waits three seconds,
+then launches Yani and LUCI. Its next two-second sleep precedes
+mediaserver, LSDeviceService and MessageBoxHandler. The rehearsal
+models that sleep inside the supervisor. Launch order places the check
+after the LUCI launch request, but the supervisor never contacts LUCI.
+No independent way to install or invoke it there on stock firmware has
+been verified. A copy in tmpfs disappears at reboot.
+
+The p3957 `ash` shell lost a completed background job's status across
+a foreground sleep. A synthetic exit 10 returned 10 on immediate wait,
+127 after a one-second sleep and 10 in the foreground. This reproduced
+both under ARM emulation and on the A100. The minimal live PATH also
+lacked the `[` command. The rehearsal uses a foreground call, `case`
+and `test`. It must be invoked by absolute path beside the static binary
+named `check`, built above.
+
+`--supervise` forks a single reader. Only initial service unavailability
+is retried, up to ten times at 100 ms intervals. It requires two fresh
+name and ID pairs one second apart. The parent uses a monotonic clock,
+holds a completed result until 2,000 ms and rejects results at or after
+2,500 ms. It can stop only its own unreaped child. The timings are
+rehearsal choices. Scheduler delay can extend the return time.
+
+| Result | Meaning |
+|---|---|
+| 0 | Both rounds read stock mode 3 |
+| 10 | Both read mode 0, restoration still required |
+| 124 | Deadline expired |
+| Other or missing | Unknown, including a failed or crashed checker |
+
+On the running A100, SSH launched three rehearsals from private tmpfs.
+Each reported `probe_ms=1007` and `elapsed_ms=2000`. Including the first
+three-second delay, the modeled interval was 5.03–5.04 s. The actual
+handler was already running. A separate fake Binder build on the same
+unit handled delayed registration, mode 0, inconsistent reads, unexpected
+exit and a hung reader. The hang returned 124 at 2,506 ms. All four
+service start ticks, volume 19, mode 3 and the boot script hashes were
+unchanged. The temporary directory was removed.
+
+Run `pytest -q tests/test_ls9_bt_lifecycle.py` for the native tests.
+With a C compiler they exercise the real supervisor against simulated
+Binder calls. The firmware replays additionally need Unicorn and the
+local extracted image. A future cold-boot test must independently
+record actual service start times, prove that launch waits for the
+decision, and check shared control health on failure. Keep the
+persistent trial on hold until independent recovery is demonstrated.
+
+### Offline LS9 boot replay
+
+The [replay](../tests/ls9_boot_replay.py) covers the ordinary p3957
+userspace launch sequence. It reads private firmware files locally.
+To print the timeline and run the [handoff tests](../tests/test_ls9_bt_lifecycle.py)
+with Unicorn and a C compiler available, run this from the repository root.
+
+```sh
+python -m pytest -q -s tests/test_ls9_bt_lifecycle.py -k 'ls9_boot or init_check_startup'
+```
+
+* The saved A and B boot headers and `83_IMAGE_NETWORK` specify
+  `/dev/mtdblock9` and `init=/sbin/init`. All 53 initrd entries matched by
+  name and payload, ignoring archive metadata. The archive has `init.sh`
+  but no top-level `init`. The SquashFS symlink resolves to `/init`.
+  The bootloader and kernel were not executed. The test does not infer
+  which slot was selected.
+* Unicorn enters the matched Thumb image on the ordinary branch at
+  `0x3e12`. Its parser consumes the complete `init.rc`, registers 41
+  services and queues 12 actions. The dispatcher at `0x3b54` visits all
+  100 command records in order. Command effects are intercepted. A
+  separate replay of `check_startup` at `0x42f4` reaches `exit(1)` if
+  either the property or signal descriptor is invalid, before the
+  supervisor could run.
+* The clock models explicit sleeps and waits in the matched scripts.
+  The model assumes existing settings, ready peripherals unless marked
+  missing, and zero scheduling and I/O cost. It records launch requests,
+  including binaries absent from this extraction. It never runs the
+  vendor scripts, mounts storage or starts actual services.
+
+| Model time from early-init | Normal path with fresh markers |
+|---|---|
+| 0–3 s | Device setup, filesystem mounts and the firstboot request |
+| 3–9 s | Post-fs, property and signal setup, module initialization and Wi-Fi marker wait |
+| 9–15 s | Copy helper, six-second sleep and AMP setup |
+| 15–17 s | Service manager, LibreEnv and Wi-Fi loader. The separate boot-complete script writes its marker at 17 s |
+| 19 s | LUCI launch request and the foreground supervisor in the trial model |
+| 21 s nominal | Only a verified stock result allows the simulated media services and shared handler to proceed |
+| 22–24 s | Remaining launch requests through AirPlay and Alexa |
+
+With stale Wi-Fi markers the stock handler request moved to 16 s.
+An unavailable crypto device with fresh markers moved it to 26 s.
+These are simulated times. On both healthy test paths the real C
+supervisor finished before the handler callback. The callback entered
+the handler at `0x10fb6`, stubbed listener setup and stopped at its
+Bluetooth singleton call. The matching library replay continued from
+`instance()` through both mode reads and stopped before the driver.
+
+Mode 0, inconsistent reads, an unpublished service, a terminated reader
+and a hang each held the modeled launcher. The independent completion
+marker appeared in every case. A separate offline ARMv7 run with the
+matching LS9 shell, synthetic Binder and printed service milestones
+also preserved the order for immediate and delayed success, and held
+on mode 0, changed mode and timeout.
+
+**Holding the launcher also withholds shared controls and later players.**
+The hold exists only in the offline test. An actual trial still needs
+an independently verified way to return to stock and a test of
+cold-boot readiness and control health.
 
 ### Firmware evidence and remaining work
 
