@@ -874,13 +874,16 @@ the radio, the paired devices or the speaker configuration.
 
 The [command replay](../tests/test_ls9_bt_commands.py) runs the matching
 `libbluetooth.so` Thumb dispatcher at `0x12454` with Unicorn. It substitutes
-external calls, including the NV writer, and runs the actual BLE finalizer.
+external calls, including the NV writer. It runs the actual disconnect,
+playback exit and GATT finalizer functions. A fifth case enters the
+source-switch callback directly with a simulated connected A2DP sink.
 It requires the private p3957 image and skips cleanly without it. LLVM
 disassembly and the replay agree on the following call boundaries.
 
 | Candidate | Observed path | Implication |
 |---|---|---|
 | `OFF` / `ON` | `0x12948` disconnects and exits playback. `0x12908` initializes playback and notifies the stack | No direct adapter release or acquisition observed |
+| Source switch | `OnSourceSwitchEvent` at `0x15dec` sets `BTSourceSwitch=1`, requests STOP, notifies the stack and calls `DisconnectBTDevice` | The connected A2DP sink at object offset `0xc0` gets the disconnect call. Playback control follows. The callback never directly requests adapter shutdown |
 | `DISABLEBLE` | `0x12c40` calls `Finalize` at `0xfea8`. It unregisters two GATT roles and cleans up the profile stored at object offset `0x6c` | `BleInitialize` obtains this profile using the string `gatt` at `0x1d3de`. The top-level adapter interface is separate at `0xbc` |
 | `BTOUT` | `0x12b06` requests NV item `0x44` be set to ASCII zero | Persistent, excluded from a RAM-only trial |
 | Stop or replace the shared handler | [Restart-only trials](#instrumented-restart-and-ble-control-channel-2026-12-31) lost the control tunnel and rebooted the LS9 | Keep the stock process and its BLE connection alive |
@@ -890,29 +893,29 @@ all downstream HAL effects. The normal player still requires the stock
 stack to be disabled and a single down controller before a bind. An idle
 PCM, a disconnected phone or a paused process does not satisfy those checks.
 
-**Proposed separate-radio test.** A spare BR/EDR controller with a distinct
-identity on a Linux host would let the iPhone keep the A100's stock bond.
-The host would own only that adapter, leaving the built-in radio with
-the stock service. This requires a new transport backend. The current
-interactive command only supports the local controller.
+**Live baseline.** The [status helper](../tools/ls9_hci_trial.c) with
+`--flags` opens an unbound socket, reads the kernel controller list and
+exits without inspecting the stock process or pairing data. In three
+RAM-only samples one second apart on the idle A100, the result was
+`hci0 flags=0x5 up=1 running=1`. Both control paths reported volume 20
+before and after. The PIDs stayed unchanged and the temporary file was
+removed. Flags alone do not identify the owner.
 
-1. First verify the spare adapter can be exclusively opened, queried,
-   reset and released without pairing. Stop if its identity is ambiguous,
-   the OS is using it or returning it to its original state fails.
-2. Carry packet boundaries and deadlines over a private connection to the
-   temporary LS9 player. Keep controller initialization, pairing decisions,
-   L2CAP, SDP, AVRCP, codec selection, decoding and audio focus on the LS9.
-   Exercise disconnect and timeout cleanup with a simulated adapter first.
-   Never forward the stock adapter, log pairing traffic or store a bond.
-3. Before a phone trial, verify the original services, controller tunnel
-   and volume. Confirm the new name and matching comparison numbers on both
-   devices. Check the codec actually chosen, stereo playback at low volume,
-   pause, resume, volume and disconnect. Verify focus release, original
-   controls and adapter cleanup on normal exit and transport loss.
+**Next test with the existing hardware.** Observe a normal Bluetooth
+session on the stock receiver and a switch to an already configured
+network source. Compare the same boot, handler PID, HCI worker, BLE
+peer, controller listener and adapter flags before, during and after.
+Use the [read-only control checks](LS9_BT_ROLLBACK.md#rehearse-without-changing-the-speaker).
+The service checker reports worker and BLE state. Record `--flags`
+separately. No pairing or service restart
+is required for this comparison. A loss of the control tunnel or BLE
+peer is a failure, even if the radio becomes available.
 
-That trial would test the receiver and physical playback while leaving
-Marvell startup, built-in handover and the extra transport delay as
-separate questions. Keep the existing iPhone pairing intact.
+Before any phone test on the built-in adapter, verify a reversible
+release and reacquisition by the stock service while both controls
+stay healthy. First test without pairing. The phone could replace its
+stored bond for the same adapter even if the receiver saves nothing.
+Keep the current pairing until that risk is explicitly accepted.
 
 #### SBC receiver pipeline
 
@@ -1257,7 +1260,7 @@ descriptor points to a deleted file, so recovery must hold it open
 **before** the original process exits.
 
 The [one-shot helper](../tools/ls9_hci_trial.c) now permits only
-`--check PID` outside its disposable test fixture. The remaining details
+`--flags` and `--check PID` outside its disposable test fixture. The remaining details
 describe the historical experiment. **The service restart lost the
 controller tunnel and was followed by an [unexpected reboot](#restart-without-claiming-bluetooth).**
 Stopping the shared service also interrupts Bluetooth.
@@ -1536,9 +1539,8 @@ rollback before trying that startup path on hardware.
 
 #### Next steps for Bluetooth
 
-1. Prepare the [separate-radio trial](#ram-only-iphone-trial-on-p3957)
-   with an isolated controller. Check event ordering, pairing prompts, AVRCP,
-   startup timing and cleanup without risking an existing bond.
+1. Observe the [built-in controller across a source change](#ram-only-iphone-trial-on-p3957).
+   Check stock ownership and shared controls without disturbing the phone bond.
 2. Verify independent rollback before the [exclusive startup trial](#exclusive-bluetooth-startup).
    Confirm that the controller tunnel survives cold startup without
    the stock [BLE peer](#instrumented-restart-and-ble-control-channel-2026-12-31).

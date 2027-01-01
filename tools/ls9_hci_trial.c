@@ -225,6 +225,17 @@ static int restore(int original) {
 }
 
 int main(int argc, char **argv) {
+    // Independent of the selected source, handler and pairing database.
+    // Query only the kernel list. Never bind a controller or send commands.
+    if (argc == 2 && !strcmp(argv[1], "--flags")) {
+        int f = flags();
+        if (f < 0) {
+            fputs("Cannot verify a single controller at hci0.\n", stderr);
+            return 2;
+        }
+        printf("hci0 flags=0x%x up=%d running=%d\n", (unsigned)f, !!(f & 1), !!(f & 4));
+        return 0;
+    }
 #ifdef RESTART_ONLY
     const char *action = "--restart-only";
 #else

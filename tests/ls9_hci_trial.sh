@@ -34,6 +34,7 @@ export ANDROID_PROPERTY_WORKSPACE=9,32768
 ./MessageBoxHandler 9<properties &
 pid=$!
 sleep 1
+test "$(/tmp/trial --flags)" = "hci0 flags=0x5 up=1 running=1"
 /tmp/trial --check "$pid"
 echo 'active' >pcm
 rc=0

@@ -143,7 +143,8 @@ The [RAM-only iPhone investigation](LS9_SOURCES.md#ram-only-iphone-trial-on-p395
 found only one controller. The offline firmware replay distinguishes
 playback control, GATT cleanup and the persistent switch. None supplied
 a verified live radio handover. The historical restart tool now refuses
-live restart actions. A separate radio would require a new transport.
+live restart actions. The normal source-switch callback disconnects the
+A2DP profile. Verify the adapter state separately during a source change.
 
 ## Next steps
 
