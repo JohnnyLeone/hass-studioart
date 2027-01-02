@@ -95,3 +95,27 @@ def test_scan_filters_other_clients_traffic(cli, capsys):
     assert "background frames from other clients" in out
     # group-2 chatter must never be attributed to a group-3 probe
     assert "group=2" not in out
+
+
+def test_scan_skips_documented_sets_without_inference(cli, monkeypatch):
+    """A sweep that starts past the get cannot infer the set."""
+    probed = []
+    monkeypatch.setattr(
+        cli, "probe", lambda host, g, cmd, timeout: probed.append(cmd) or []
+    )
+    # 0x2F stores a preset and answers with the list (0x31), so neither
+    # inference nor the N-1 check would stop it.
+    cli.scan("test", 2, 0x2F, 0x2F, delay=0)
+    for cmd in (0x30, 0x33, 0x36, 0x39, 0x3C, 0x3F, 0x58):
+        cli.scan("test", 3, cmd, cmd, delay=0)
+    assert probed == []
+
+
+def test_request_ignores_same_reply_cmd_from_other_group(cli, monkeypatch):
+    client, speaker = socket.socketpair()
+    monkeypatch.setattr(cli.socket, "create_connection", lambda *a, **k: client)
+    with speaker:
+        speaker.sendall(
+            cli.build_frame(2, 0x57, b"\x05") + cli.build_frame(3, 0x57, b"\x01")
+        )
+        assert cli.request("test", 3, 0x56, 0x57) == 1
