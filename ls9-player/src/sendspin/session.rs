@@ -808,10 +808,11 @@ impl Session {
         }
         let int = |k: &str| player.get(k).and_then(Value::as_i64).unwrap_or(0);
         let codec = player.get("codec").and_then(Value::as_str).unwrap_or("");
+        // Out-of-range values become 0, which is never offered.
         let format = PcmFormat {
-            sample_rate: int("sample_rate") as u32,
-            channels: int("channels") as u16,
-            bit_depth: int("bit_depth") as u16,
+            sample_rate: u32::try_from(int("sample_rate")).unwrap_or(0),
+            channels: u16::try_from(int("channels")).unwrap_or(0),
+            bit_depth: u16::try_from(int("bit_depth")).unwrap_or(0),
         };
         let offered = codec == "pcm"
             && format.sample_rate == 48_000

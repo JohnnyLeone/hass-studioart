@@ -1045,3 +1045,17 @@ fn a_hold_during_a_pause_without_playback_is_reported_when_playback_returns() {
         Some(900)
     );
 }
+
+#[test]
+fn a_format_that_only_matches_after_truncation_is_refused() {
+    for (field, wrong) in [
+        ("\"sample_rate\":48000", "\"sample_rate\":4295015296"),
+        ("\"channels\":2", "\"channels\":65538"),
+        ("\"bit_depth\":16", "\"bit_depth\":65552"),
+    ] {
+        let (mut s, _) = Server::connect();
+        s.activate_and_sync();
+        let start = START_16.replace(field, wrong);
+        assert!(s.send_raw(0, start.as_bytes(), 0).is_err(), "{wrong}");
+    }
+}

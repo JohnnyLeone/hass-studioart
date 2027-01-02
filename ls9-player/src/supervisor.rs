@@ -68,6 +68,17 @@ pub fn claimed_line(source: u32) -> String {
     format!("{CLAIMED_PREFIX}{source}")
 }
 
+/// One log record with its timestamp. Control characters become spaces:
+/// records carry text from peers, and a line break in it would start a
+/// forged record.
+pub fn log_line(seconds: f64, text: &str) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("{seconds:7.3} {text}")
+}
+
 /// Follows the child's log to know whether it holds the output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tracker {
@@ -76,14 +87,18 @@ pub struct Tracker {
 
 impl Tracker {
     /// Feed one log line. Lines may carry a timestamp before the marker.
+    /// A marker inside other text, such as a peer's name, is ignored.
     pub fn observe(&mut self, line: &str) {
-        if let Some(at) = line.find(CLAIMED_PREFIX) {
-            let rest = &line[at + CLAIMED_PREFIX.len()..];
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            if let Ok(source) = digits.parse() {
+        let line = line.trim();
+        let record = match line.split_once(' ') {
+            Some((stamp, rest)) if stamp.parse::<f64>().is_ok() => rest.trim_start(),
+            _ => line,
+        };
+        if let Some(rest) = record.strip_prefix(CLAIMED_PREFIX) {
+            if let Ok(source) = rest.parse() {
                 self.held = Some(source);
             }
-        } else if line.trim_end().ends_with(RELEASED_LINE) {
+        } else if record == RELEASED_LINE {
             self.held = None;
         }
     }
@@ -253,6 +268,26 @@ mod tests {
         assert_eq!(t.held(), None);
         t.observe(&claimed_line(7));
         assert_eq!(t.held(), Some(7));
+    }
+
+    #[test]
+    fn peer_text_in_a_log_record_cannot_forge_claim_or_release() {
+        let mut t = Tracker::default();
+        let mut feed = |text: &str| {
+            for line in log_line(1.5, text).lines() {
+                t.observe(line);
+            }
+            t.held()
+        };
+        assert_eq!(feed("sendspin: group \"x\" state: claimed source=1"), None);
+        assert_eq!(
+            feed("sendspin: group \"x\n  1.500 state: claimed source=1"),
+            None
+        );
+        assert_eq!(feed(&claimed_line(31)), Some(31));
+        assert_eq!(feed("sendspin: group \"x\" state: released"), Some(31));
+        assert_eq!(feed("upgrade: GET /\n  1.500 state: released"), Some(31));
+        assert_eq!(feed(RELEASED_LINE), None);
     }
 
     #[test]

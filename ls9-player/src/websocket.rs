@@ -188,7 +188,8 @@ impl<R: Read> Reader<R> {
                 return Err(invalid("bad control frame"));
             }
             let have = self.partial.as_ref().map_or(0, |(_, d)| d.len());
-            if len as usize > MAX_MESSAGE || have + len as usize > MAX_MESSAGE {
+            // Compare in 64 bits: `usize` has 32 on the LS9.
+            if len > (MAX_MESSAGE - have) as u64 {
                 return Err(invalid("message too large"));
             }
             let mut mask = [0u8; 4];
@@ -427,5 +428,15 @@ mod tests {
         let mut out = Vec::new();
         write_text(&mut out, b"hi").unwrap();
         assert_eq!(out, [0x81, 2, b'h', b'i']);
+    }
+
+    #[test]
+    fn a_64_bit_length_is_checked_before_it_is_narrowed() {
+        // On 32-bit targets this length used to narrow to 1.
+        let mut frame = vec![0x82, 0x80 | 127];
+        frame.extend_from_slice(&((1u64 << 32) + 1).to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0, b'x']);
+        let error = Reader::new(&frame[..]).read_event().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

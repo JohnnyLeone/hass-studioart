@@ -187,7 +187,11 @@ mod ls9 {
     /// dead supervisor must not abort the player while it holds the output.
     fn log(text: &str) {
         let t = START.get_or_init(Instant::now).elapsed().as_secs_f64();
-        let _ = writeln!(std::io::stdout(), "{t:7.3} {text}");
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            ls9_player::supervisor::log_line(t, text)
+        );
     }
 
     // Its address names our listener object to the kernel, as ssclient's
