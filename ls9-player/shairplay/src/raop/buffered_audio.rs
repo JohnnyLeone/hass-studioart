@@ -173,6 +173,8 @@ enum TimedEvent {
     Format {
         sample_rate: u32,
         channels: u8,
+        /// Source sample rate, the unit of RTP timestamps.
+        rtp_rate: u32,
     },
     Frame {
         rtp: u32,
@@ -193,7 +195,7 @@ enum FrameSink {
 }
 
 impl FrameSink {
-    fn format(&self, sample_rate: u32, channels: u8) {
+    fn format(&self, sample_rate: u32, channels: u8, rtp_rate: u32) {
         match self {
             Self::Paced(state) => {
                 let (lock, cvar) = &**state;
@@ -207,6 +209,7 @@ impl FrameSink {
                 let _ = tx.send(TimedEvent::Format {
                     sample_rate,
                     channels,
+                    rtp_rate,
                 });
             }
         }
@@ -413,9 +416,6 @@ impl BufferedAudioProcessor {
         let handler2 = handler.clone();
         std::thread::spawn(move || timed_delivery_loop(event_rx, handler2, default_sr));
 
-        // RTP rate = source sample rate; the receiver learns it from the SSRC.
-        let rtp_rate = Arc::new(std::sync::atomic::AtomicU32::new(44100));
-        let rtp_rate2 = rtp_rate.clone();
         let events_for_receiver = event_tx.clone();
         let receiver = tokio::spawn(async move {
             let (stream, addr) = match self.listener.accept().await {
@@ -433,13 +433,12 @@ impl BufferedAudioProcessor {
             {
                 return;
             }
-            receive_loop_with_rate(
+            receive_loop(
                 stream,
                 &shk,
                 output_config,
                 FrameSink::Timed(events_for_receiver),
                 &handler,
-                Some(rtp_rate),
             )
             .await;
         });
@@ -453,10 +452,11 @@ impl BufferedAudioProcessor {
                         anchor_rtp,
                         anchor_time_ns,
                         rate,
-                    } => TimedEvent::Anchor((rate & 1 != 0).then(|| crate::raop::Anchor {
+                    } => TimedEvent::Anchor((rate & 1 != 0).then_some(crate::raop::Anchor {
                         rtp: anchor_rtp,
                         master_ns: anchor_time_ns,
-                        rtp_rate: rtp_rate2.load(std::sync::atomic::Ordering::Relaxed),
+                        // Filled in by the delivery loop, in order with the format.
+                        rtp_rate: 0,
                     })),
                     PlayoutCommand::Flush {
                         from_seq,
@@ -498,6 +498,9 @@ fn timed_delivery_loop(
         sample_rate: default_sample_rate,
     };
     let mut format_changed = true;
+    // The source sample rate. An anchor often precedes the first packet,
+    // so its rate is applied here, once the format is known.
+    let mut source_rate = 44100;
     // Latest anchor, replayed to a session created after it arrived.
     let mut anchor: Option<crate::raop::Anchor> = None;
     let mut active = Some(Arc::new(()));
@@ -512,7 +515,15 @@ fn timed_delivery_loop(
             TimedEvent::Format {
                 sample_rate,
                 channels,
+                rtp_rate,
             } => {
+                if rtp_rate != source_rate {
+                    source_rate = rtp_rate;
+                    anchor = anchor.map(|a| crate::raop::Anchor { rtp_rate, ..a });
+                    if let (Some(sess), Some(_)) = (session.as_mut(), anchor) {
+                        sess.audio_anchor(anchor);
+                    }
+                }
                 if sample_rate != format.sample_rate || channels != format.channels {
                     format.sample_rate = sample_rate;
                     format.channels = channels;
@@ -545,6 +556,10 @@ fn timed_delivery_loop(
                 if new.is_none() {
                     active = None;
                 }
+                let new = new.map(|a| crate::raop::Anchor {
+                    rtp_rate: source_rate,
+                    ..a
+                });
                 anchor = new;
                 if let Some(sess) = session.as_mut() {
                     sess.audio_anchor(new);
@@ -564,23 +579,11 @@ fn timed_delivery_loop(
 
 /// TCP receive loop: reads length-prefixed packets, decrypts, decodes, buffers.
 async fn receive_loop(
-    stream: TcpStream,
-    shk: &[u8; 32],
-    output_config: OutputConfig,
-    sink: FrameSink,
-    handler: &Arc<dyn AudioHandler>,
-) {
-    receive_loop_with_rate(stream, shk, output_config, sink, handler, None).await;
-}
-
-/// Receive loop; `rtp_rate` (if given) is updated with the source sample rate.
-async fn receive_loop_with_rate(
     mut stream: TcpStream,
     shk: &[u8; 32],
     output_config: OutputConfig,
     sink: FrameSink,
     handler: &Arc<dyn AudioHandler>,
-    rtp_rate: Option<Arc<std::sync::atomic::AtomicU32>>,
 ) {
     use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 
@@ -609,6 +612,13 @@ async fn receive_loop_with_rate(
         if packet.len() <= RTP_HEADER_LEN + NONCE_TRAIL_LEN {
             continue;
         }
+
+        // Decrypt the ChaCha20-Poly1305 RTP frame first: the SSRC that
+        // selects the codec is authenticated with it.
+        let Some(plaintext) = decrypt_rtp_chacha(&cipher, &packet) else {
+            debug!("Audio decrypt failed");
+            continue;
+        };
 
         // Buffered packets carry a 24-bit sequence number in bytes 1..4.
         let sequence = u32::from_be_bytes([0, packet[1], packet[2], packet[3]]);
@@ -657,19 +667,9 @@ async fn receive_loop_with_rate(
 
             source_channels = src_ch;
             output_channels = target_ch;
-            if let Some(rate) = &rtp_rate {
-                rate.store(src_sr, std::sync::atomic::Ordering::Relaxed);
-            }
-
             // Signal format change to the delivery side.
-            sink.format(target_sr, target_ch);
+            sink.format(target_sr, target_ch, src_sr);
         }
-
-        // Decrypt the ChaCha20-Poly1305 RTP frame.
-        let Some(plaintext) = decrypt_rtp_chacha(&cipher, &packet) else {
-            debug!("Audio decrypt failed");
-            continue;
-        };
 
         // Decode
         let pcm = decoder.as_mut().and_then(|dec| dec.decode(&plaintext));
@@ -766,12 +766,18 @@ mod timed_tests {
         inits: Vec<AudioFormat>,
         events: Vec<String>,
         preparation: Option<std::sync::Weak<()>>,
+        rates: Vec<u32>,
+        inputs: Vec<u32>,
     }
 
     struct Handler(Arc<Mutex<Log>>);
     struct Session(Arc<Mutex<Log>>);
 
     impl AudioHandler for Handler {
+        fn on_input_format(&self, _: &str, _: &str, rate: u32, _: u8) {
+            self.0.lock().unwrap().inputs.push(rate);
+        }
+
         fn on_buffered_connect(&self, active: std::sync::Weak<()>) {
             assert!(active.upgrade().is_some());
             self.0.lock().unwrap().preparation = Some(active);
@@ -795,6 +801,9 @@ mod timed_tests {
             ));
         }
         fn audio_anchor(&mut self, a: Option<Anchor>) {
+            if let Some(a) = a {
+                self.0.lock().unwrap().rates.push(a.rtp_rate);
+            }
             self.0
                 .lock()
                 .unwrap()
@@ -842,6 +851,7 @@ mod timed_tests {
         tx.send(TimedEvent::Format {
             sample_rate: 48_000,
             channels: 2,
+            rtp_rate: 44_100,
         })
         .unwrap();
         tx.send(TimedEvent::Frame {
@@ -917,6 +927,7 @@ mod timed_tests {
             tx.send(TimedEvent::Format {
                 sample_rate: sr,
                 channels: 2,
+                rtp_rate: sr,
             })
             .unwrap();
             tx.send(TimedEvent::Frame {
@@ -931,5 +942,83 @@ mod timed_tests {
         let log = log.lock().unwrap();
         assert_eq!(log.inits.len(), 2);
         assert_eq!(log.events.len(), 3);
+    }
+
+    const KEY: [u8; 32] = [5; 32];
+
+    async fn connect(
+        alac: Option<AlacSetup>,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<PlayoutCommand>,
+        TcpStream,
+        Arc<Mutex<Log>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = Arc::new(Mutex::new(Log::default()));
+        let config = OutputConfig {
+            sample_rate: None,
+            max_channels: Some(2),
+            alac,
+        };
+        let processor = BufferedAudioProcessor {
+            listener,
+            control_peer: addr.ip(),
+        };
+        let cmd = processor.start(KEY, config, Arc::new(Handler(log.clone())), true);
+        (cmd, TcpStream::connect(addr).await.unwrap(), log)
+    }
+
+    async fn send(stream: &mut TcpStream, packet: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let len = (packet.len() + 2) as u16;
+        stream.write_all(&len.to_be_bytes()).await.unwrap();
+        stream.write_all(packet).await.unwrap();
+    }
+
+    async fn wait_for_frame(log: &Mutex<Log>) {
+        for _ in 0..400 {
+            if log
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .any(|e| e.starts_with("frame"))
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("no frame delivered");
+    }
+
+    #[tokio::test]
+    async fn an_anchor_before_the_first_packet_takes_the_stream_rate() {
+        use crate::raop::audio_pipeline::{test_alac, test_packet};
+        let (cmd, mut stream, log) = connect(None).await;
+        cmd.send(PlayoutCommand::SetRate {
+            anchor_rtp: 0,
+            anchor_time_ns: 1,
+            rate: 1,
+        })
+        .unwrap();
+        // Let the command task handle the anchor first.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let ssrc = AudioSsrc::Alac48000S24Stereo as u32;
+        send(&mut stream, &test_packet(&KEY, 0, ssrc, &test_alac(600))).await;
+        wait_for_frame(&log).await;
+        assert_eq!(log.lock().unwrap().rates, [48_000]);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_packets_do_not_choose_the_codec() {
+        use crate::raop::audio_pipeline::{test_alac, test_packet};
+        let (_cmd, mut stream, log) = connect(None).await;
+        let forged = test_packet(&[9; 32], 0, AudioSsrc::Aac48000F24Stereo as u32, &[0; 16]);
+        send(&mut stream, &forged).await;
+        let ssrc = AudioSsrc::Alac44100S16Stereo as u32;
+        send(&mut stream, &test_packet(&KEY, 0, ssrc, &test_alac(352))).await;
+        wait_for_frame(&log).await;
+        assert_eq!(log.lock().unwrap().inputs, [44_100]);
     }
 }

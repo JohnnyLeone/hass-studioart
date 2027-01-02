@@ -39,6 +39,8 @@ pub(crate) struct RaopConnection {
     pub(crate) realtime_cmd:
         Option<tokio::sync::mpsc::UnboundedSender<crate::raop::buffered_audio::PlayoutCommand>>,
     pub(crate) event_sender: Option<crate::raop::event_channel::EventSender>,
+    /// Event and remote-control listeners, closed with this connection.
+    pub(crate) side_tasks: crate::raop::event_channel::SideTasks,
 }
 
 /// Returns the connection's local IP address.

@@ -35,6 +35,38 @@ pub fn decrypt_rtp_chacha(cipher: &ChaCha20Poly1305, packet: &[u8]) -> Option<Ve
         .ok()
 }
 
+/// An encrypted AP2 RTP packet, for receiver tests.
+#[cfg(test)]
+pub(crate) fn test_packet(key: &[u8; 32], rtp: u32, ssrc: u32, payload: &[u8]) -> Vec<u8> {
+    use chacha20poly1305::KeyInit;
+    let mut packet = vec![0x80, 0x60, 0, 1];
+    packet.extend_from_slice(&rtp.to_be_bytes());
+    packet.extend_from_slice(&ssrc.to_be_bytes());
+    let mut nonce = [0u8; 12];
+    nonce[4..8].copy_from_slice(&rtp.to_be_bytes());
+    let sealed = ChaCha20Poly1305::new(key.into())
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: payload,
+                aad: &packet[4..12],
+            },
+        )
+        .unwrap();
+    packet.extend_from_slice(&sealed);
+    packet.extend_from_slice(&nonce[4..]);
+    packet
+}
+
+/// An uncompressed stereo ALAC frame of `samples` silent 16-bit frames.
+#[cfg(test)]
+pub(crate) fn test_alac(samples: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; 8 + samples * 4];
+    frame[0] = 0x20; // stereo element
+    frame[2] = 0x02; // not compressed
+    frame
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

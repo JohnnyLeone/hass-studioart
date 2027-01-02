@@ -218,10 +218,18 @@ fn parse_subframe_header(
 
     if has_size != 0 {
         *output_samples = reader.readbits(32) as usize;
-        *output_size = *output_samples * bytes_per_sample;
+        *output_size = output_samples.saturating_mul(bytes_per_sample);
     }
 
     (uncompressed_bytes, is_not_compressed)
+}
+
+impl PredictorHeader {
+    /// Whether the adaptive predictor can run on `samples` samples: it
+    /// needs one warm-up sample per coefficient and a quantization shift.
+    fn fits(&self, samples: usize) -> bool {
+        matches!(self.pred_num, 0 | 0x1f) || (self.pred_num < samples && self.pred_quant > 0)
+    }
 }
 
 /// Read one channel's predictor header (type/quant/rice-modifier/coefficients).
@@ -568,6 +576,7 @@ impl AlacDecoder {
 
         match channels {
             0 => self.decode_mono(&mut reader, output, &mut output_samples, &mut output_size),
+            1 if self.num_channels < 2 => output_size = 0,
             1 => self.decode_stereo(&mut reader, output, &mut output_samples, &mut output_size),
             _ => {}
         }
@@ -670,7 +679,12 @@ impl AlacDecoder {
             output_size,
             self.bytes_per_sample as usize,
         );
-        if *output_samples == 0 {
+        // The player aborts on panic, so malformed headers are refused here.
+        if *output_samples == 0
+            || *output_samples > self.max_samples_per_frame as usize
+            || *output_size > output.len()
+            || uncompressed_bytes * 8 >= u32::from(self.sample_size_config)
+        {
             *output_size = 0;
             return;
         }
@@ -682,6 +696,10 @@ impl AlacDecoder {
             reader.readbits(8);
             reader.readbits(8);
             let hdr = read_predictor_header(reader);
+            if !hdr.fits(*output_samples) {
+                *output_size = 0;
+                return;
+            }
 
             if uncompressed_bytes > 0 {
                 self.uncompressed_bytes_buffer_a[..*output_samples]
@@ -747,7 +765,12 @@ impl AlacDecoder {
             output_size,
             self.bytes_per_sample as usize,
         );
-        if *output_samples == 0 {
+        // The player aborts on panic, so malformed headers are refused here.
+        if *output_samples == 0
+            || *output_samples > self.max_samples_per_frame as usize
+            || *output_size > output.len()
+            || uncompressed_bytes * 8 >= u32::from(self.sample_size_config)
+        {
             *output_size = 0;
             return;
         }
@@ -763,6 +786,13 @@ impl AlacDecoder {
             // Both predictor headers are read before either channel is decoded.
             let hdr_a = read_predictor_header(reader);
             let hdr_b = read_predictor_header(reader);
+            if interlacing_shift >= 32
+                || !hdr_a.fits(*output_samples)
+                || !hdr_b.fits(*output_samples)
+            {
+                *output_size = 0;
+                return;
+            }
 
             if uncompressed_bytes > 0 {
                 for i in 0..*output_samples {
@@ -1128,5 +1158,65 @@ mod decode_tests {
     #[test]
     fn golden_mono_352_matches_encoder() {
         check_golden(include_bytes!("../../tests/data/alac/mono352.alac"));
+    }
+
+    fn airplay_decoder(bits: u8, samples: u32) -> AlacDecoder {
+        let mut dec = AlacDecoder::new(i32::from(bits), 2);
+        dec.set_info(&crate::raop::realtime_audio::alac_info(
+            samples, bits, 2, 44_100,
+        ));
+        dec
+    }
+
+    /// Header of a subframe with an explicit sample count.
+    fn header(element: u32, extra: u32, raw: u32, samples: u32) -> BitWriter {
+        let mut w = BitWriter::new();
+        w.put(element, 3);
+        w.put(0, 16);
+        w.put(1, 1);
+        w.put(extra, 2);
+        w.put(raw, 1);
+        w.put(samples, 32);
+        w
+    }
+
+    fn compressed(shift: u32, quant: u32, coefs: u32, samples: u32) -> Vec<u8> {
+        let mut w = header(1, 0, 0, samples);
+        w.put(shift, 8);
+        w.put(2, 8);
+        for _ in 0..2 {
+            w.put(0, 4);
+            w.put(quant, 4);
+            w.put(4, 3);
+            w.put(coefs, 5);
+            for _ in 0..coefs {
+                w.put(100, 16);
+            }
+        }
+        w.bytes.extend([0x55; 2000]);
+        w.bytes
+    }
+
+    // The player is built with panic=abort, where `catch_unwind` in
+    // `decode_frame_f32` cannot help: `decode_frame` itself must not panic.
+    #[test]
+    fn malformed_frames_are_rejected_without_panicking() {
+        let mut out = vec![0u8; 352 * 4];
+        let mut dec = airplay_decoder(16, 352);
+        for (what, frame) in [
+            ("too many samples", header(1, 0, 1, 353).bytes),
+            ("huge sample count", header(0, 0, 1, u32::MAX).bytes),
+            ("no bits left", header(0, 2, 0, 352).bytes),
+            ("negative bit count", header(1, 3, 0, 352).bytes),
+            ("more coefficients than samples", compressed(2, 9, 8, 4)),
+            ("zero quantization", compressed(2, 0, 4, 352)),
+            ("oversized mix shift", compressed(40, 9, 4, 352)),
+        ] {
+            assert_eq!(dec.decode_frame(&frame, &mut out), 0, "{what}");
+        }
+        assert_eq!(
+            dec.decode_frame(&compressed(2, 9, 4, 352), &mut out),
+            352 * 4
+        );
     }
 }

@@ -52,6 +52,12 @@ Added:
   stopping a buffered stream also ends its accept and receive task; with
   timed delivery, AirPlay 1 ANNOUNCE and SETUP are refused (406), as that
   path cannot deliver timed audio.
+- Hardening (2027-01-02): event and remote-control listeners close with
+  their control connection, and an event channel ends on undecryptable
+  data; audio packets are authenticated before they open a session or
+  select a codec; an anchor received before the first buffered packet
+  takes the stream's sample rate; implausible `spf` and `sr` values and
+  malformed ALAC headers are refused.
 
 Removed, to keep one platform (Linux) and AirPlay 2 audio:
 
