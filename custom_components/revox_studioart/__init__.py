@@ -63,9 +63,8 @@ _TIMER_SCHEMA = vol.Schema(
     }
 )
 
-# Unpair a Kleernet partner. `serial` is optional: with a single speaker bound
+# Unpair a Kleernet partner. `serial` is optional: with a single partner bound
 # (the normal case) it is looked up from the device, so nothing is hardcoded.
-# A B100 is only unpaired when its serial is given.
 _UNPAIR_SCHEMA = vol.Schema(
     {
         vol.Required("entry_id"): cv.string,
@@ -109,19 +108,14 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
         serial = (call.data.get("serial") or "").strip().upper()
         if not serial:
-            # Default to the bound speaker, but only when it is unambiguous.
-            # A paired B100 is never the default and does not make the
-            # speaker partner ambiguous.
-            partner = state.unpair_speaker_target if state else None
+            # Default to the bound partner, but only when it is unambiguous.
+            # A paired B100 does not make the speaker partner ambiguous.
+            partner = (
+                (state.kleernet_partner or state.unpair_speaker_target)
+                if state
+                else None
+            )
             if partner is None:
-                if bound and all(
-                    p.get("type") == "B100" for p in state.kleernet_partners
-                ):
-                    raise ServiceValidationError(
-                        translation_domain=DOMAIN,
-                        translation_key="unpair_b100_needs_serial",
-                        translation_placeholders={"paired": ", ".join(bound)},
-                    )
                 if bound:
                     raise ServiceValidationError(
                         translation_domain=DOMAIN,

@@ -686,7 +686,7 @@ is distinct from `0x52`, which can initiate an update and is never polled.
 | `button` Pair speaker | group 3 / `0x01` (enter Kleernet pairing mode) | **Verified on a live speaker** |
 | `button` Unpair speaker | group 3 / `0x05` + partner serial (read from `paired[]` at press time — never configured) | **Verified on a live speaker** |
 | `button` Unpair B100, `sensor` Paired B100 | group 3 / `0x05` + the B100's serial; the A100 firmware matches the serial against the stored B100 and sends its clear-pairing message. Added once a single B100 appears in `paired[]` | Firmware-derived (`0x39F9C`). The speaker button now ignores a paired B100 |
-| `revox_studioart.unpair_speaker` service | same, with an optional explicit `serial`. Without one it targets the single paired speaker; a B100 always needs its `serial` | **Verified on a live speaker** |
+| `revox_studioart.unpair_speaker` service | same, with an optional explicit `serial` | **Verified on a live speaker** |
 | `switch` Aux-In trigger high sensitivity | binary get `0x41` / set `0x43` | **Verified on a live speaker** |
 | `switch` Loudness | binary get `0x34` / set `0x36` | **Verified on a live speaker** |
 | `switch` Switch L/R channel | binary set `0x62`, state = `LRreverse` | **Confirmed on the wire** |

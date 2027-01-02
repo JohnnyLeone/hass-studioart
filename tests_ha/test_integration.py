@@ -1009,28 +1009,3 @@ async def test_quick_unmute_before_readback_still_restores(hass, client, entry):
     await _mute(hass, player, True)
     await _mute(hass, player, False)
     assert [c.args[0] for c in client.set_volume.await_args_list] == [0, 30]
-
-
-@pytest.mark.parametrize("serials", [["TESTSUB01"], ["TESTSUB01", "TESTSUB02"]])
-async def test_unpair_service_needs_a_serial_for_a_b100(hass, client, entry, serials):
-    subs = [{"type": "B100", "ID": serial} for serial in serials]
-    client.async_get_state.return_value = make_state(paired=subs)
-    await _setup(hass, entry)
-    for data in ({}, {"serial": " "}):
-        with pytest.raises(ServiceValidationError, match="TESTSUB01") as err:
-            await hass.services.async_call(
-                DOMAIN,
-                "unpair_speaker",
-                {"entry_id": entry.entry_id, **data},
-                blocking=True,
-            )
-        assert err.value.translation_key == "unpair_b100_needs_serial"
-    client.kleernet_unpair.assert_not_awaited()
-
-    await hass.services.async_call(
-        DOMAIN,
-        "unpair_speaker",
-        {"entry_id": entry.entry_id, "serial": "TESTSUB01"},
-        blocking=True,
-    )
-    client.kleernet_unpair.assert_awaited_once_with("TESTSUB01")

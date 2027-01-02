@@ -233,9 +233,7 @@ the speaker passes the skip on to the playing app.
   **Bass boost** setting, Home Assistant marks the saved value as assumed.
 - **Paired B100.** Gain and Phase appear under Configuration when the
   main speaker reports a single B100. The *Paired B100* sensor (serial,
-  version) and the **Unpair B100** button appear alongside them. The
-  `revox_studioart.unpair_speaker` action unpairs a B100 only when you pass
-  its `serial`, even if it is the only paired device. The existing Bass boost switch
+  version) and the **Unpair B100** button appear alongside them. The existing Bass boost switch
   changes its crossover. All three controls work through the main speaker
   while the subwoofer stays paired. [B100 test results](docs/HARDWARE.md#paired-b100-controls)
 - **B100 crossover** is disabled by default. On A100 V44, enable this
