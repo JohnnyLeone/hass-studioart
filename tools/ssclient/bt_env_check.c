@@ -112,8 +112,12 @@ static int supervise(void)
     pid_t pid = fork();
     if (pid < 0)
         return 1;
-    if (pid == 0)
+    if (pid == 0) {
+        /* Only the supervisor reports to the shell. A stuck Binder reader
+         * must not keep the command substitution's output pipe open. */
+        close(STDOUT_FILENO);
         _exit(probe());
+    }
 
     int status, result = 1, reaped = 0;
     int64_t now, probe_ms = -1;

@@ -5,6 +5,7 @@ import select
 import shutil
 import struct
 import subprocess
+import zlib
 from pathlib import Path
 
 import pytest
@@ -444,6 +445,72 @@ def test_local_bt_mode_getters(env_items, code, value):
     assert get_mode(env_items, code, value) == value
 
 
+@pytest.mark.parametrize("failure", [None, "load", "parse", "register"])
+def test_libre_env_readiness(failure):
+    """Can the local service announce itself before its getters work?"""
+    h = Replay(
+        "../bin/LibreEnv",
+        "acfdfadce8bcc8d0eae15e655b81f4e2826ecbe69622fc8dd8c9864de8da8642",
+        0x7DE0,
+        0x97C0,
+        0xA804,
+    )
+    manager, table, obj, value, out = range(0x10000, 0x15000, 0x1000)
+    h.put(manager, table)
+    h.put(table + 0x18, 0x15001)
+    h.put(obj + 4, table)
+    h.put(0xDFC0, 0x44)  # expose the first 68 entries of the original name table
+    h.put(0xABF4 + 0x44 * 0x34 + 12, value)
+    h.m.mem_write(value, b"3\0")
+    calls = []
+
+    def register(service, name, binder):
+        assert service == manager and h.word(binder) == obj + 4
+        calls.append(h.string(h.word(name)))
+        return -1 if failure == "register" else 0
+
+    def copy(dst, src, _):
+        h.m.mem_write(dst, h.string(src) + b"\0")
+        return dst
+
+    h.stubs.update(
+        {
+            0x2478: lambda *_: 0,  # signal
+            0x2484: lambda *_: 0,  # logging
+            0x3F78: lambda *_: -1 if failure == "load" else 0,
+            0x4854: lambda *_: -1 if failure == "parse" else 0,
+            0x2568: lambda *_: 0,  # free
+            0x24CC: lambda dst, *_: h.put(dst, manager),
+            0x24D8: lambda dst, name, _: h.put(dst, name),  # stand-in String16
+            0x24E4: lambda *_: obj,
+            0x49B0: lambda *_: obj,
+            0x24F0: lambda *_: 0,
+            0x15000: register,
+            0x24A8: lambda *_: 0,
+            0x24FC: lambda *_: 0,
+            0x2490: lambda *_: 0,
+            0x249C: lambda *_: calls.append("start pool"),
+            0x24B4: lambda *_: 0,
+            0x2538: lambda a, b, _: int(h.string(a) != h.string(b)),
+            0x25F8: lambda *_: 0,  # lock
+            0x2604: lambda *_: 0,  # unlock
+            0x255C: copy,
+        }
+    )
+    h.call(0x2B51, stop=0x24C0)  # stop at joinThreadPool
+    assert calls == [b"libre.EnvItems", "start pool"]
+    # Call the local implementations directly, even if publication failed.
+    ready = failure not in ("load", "parse")
+    assert h.word(0xABE4) == int(ready)
+    name = h.word(0xA014 + 0x43 * 8 + 4)
+    assert h.string(name) == b"BT_CONTROLLER"
+    for entry, key in [(0x4A21, name), (0x4A4B, 0x44)]:
+        h.put(out, out + 4)
+        h.put(out + 4, 0)
+        assert h.call(entry, obj, key, out) == (0 if ready else 0xFFFFFFFF)
+        assert h.string(out + 4) == (b"3" if ready else b"")
+
+
 def set_stock(h, saved, commit):
     """Stop at a synthetic store. No Binder driver, device or flash access."""
     service, table, value, request, response = range(0x10000, 0x15000, 0x1000)
@@ -604,6 +671,7 @@ def supervise_store(binary, read):
         env={"SIMULATED_READS": "@@"},
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # reader requests and supervisor report
         bufsize=0,
     ) as proc:
         codes = []
@@ -648,13 +716,31 @@ def test_boot_check_readiness(boot_checker):
             assert 2000 <= elapsed < 2500
 
 
-@pytest.mark.parametrize("code", [0, 1, 10, 124, 42, None])
-def test_bt_startup_rehearsal(tmp_path, code):
+@pytest.mark.parametrize(
+    "code,report,expected",
+    [
+        (0, "stock", 0),
+        (0, "stock probe_ms=1001 elapsed_ms=2000\nrehearsal check=disabled", 1),
+        (0, "disabled", 1),
+        (0, "", 1),  # ash can treat an empty executable as a successful script
+        (1, "stock", 1),
+        (10, "disabled", 10),
+        (124, "timeout", 124),
+        (42, "unknown", 1),
+        (None, "", 1),
+    ],
+)
+def test_bt_startup_rehearsal(tmp_path, code, report, expected):
     source = Path(__file__).parents[1] / "tools/ssclient/bt_startup_rehearsal.sh"
     script = shutil.copy(source, tmp_path)
     if code is not None:
         check = tmp_path / "check"
-        check.write_text(f'#!/bin/sh\n[ "$1" = --supervise ] || exit 2\nexit {code}\n')
+        body = (
+            '#!/bin/sh\n[ "$1" = --supervise ] || exit 2\n'
+            f'echo "rehearsal check={report} probe_ms=1001 elapsed_ms=2000"\n'
+            f"exit {code}\n"
+        )
+        check.write_text(body if report else "")
         check.chmod(0o700)
     sleep = tmp_path / "sleep"
     sleep.write_text('#!/bin/sh\necho "sleep $1"\n')
@@ -666,11 +752,13 @@ def test_bt_startup_rehearsal(tmp_path, code):
         text=True,
         timeout=5,
     )
-    assert run.returncode == (code if code in (0, 10, 124) else 1)
-    assert ("stock verified" in run.stdout) == (code == 0)
+    assert run.returncode == expected
+    assert ("stock verified" in run.stdout) == (expected == 0)
     lines = run.stdout.splitlines()
     assert "LibreEnv" in lines[0] and lines[1] == "sleep 3"
-    assert "luci_service" in lines[2] and len(lines) == 4
+    assert "luci_service" in lines[2]
+    if report:
+        assert f"check={report}" in run.stdout
 
 
 def test_stock_boot_watchdog_inputs():
@@ -770,6 +858,59 @@ def test_saved_ls9_boot_targets():
     assert len(archives[0]) == 53 and b"init.sh" in archives[0]
     assert not {b"init", b"./init", b"linuxrc", b"sbin/init"}.intersection(archives[0])
     assert (LIB.parents[1] / "sbin/init").readlink() == Path("../init")
+
+
+def test_ls9_stock_image_coverage():
+    """Compare complete private backups with only the declared p3957 regions."""
+    fw = Path(__file__).parents[1] / "fw"
+    first = fw / "a100-mtd-20261219"
+    second = fw / "a100-recovery-20261231"
+    update = fw / "83_IMAGE_NETWORK"
+    if not all(
+        p.is_file() for p in (update, first / "SHA256SUMS", second / "SHA256SUMS")
+    ):
+        pytest.skip("local LS9 update or backups unavailable")
+
+    def saved(folder, name):
+        manifest = (folder / "SHA256SUMS").read_text().splitlines()
+        hashes = {path: digest for digest, path in (line.split() for line in manifest)}
+        data = (folder / name).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == hashes[name]
+        return data
+
+    layout = saved(second, "proc_mtd.txt")
+    assert layout.splitlines()[8:11] == [
+        b'mtd7: 00a00000 00020000 "bootimgs"',
+        b'mtd8: 00a00000 00020000 "bootimgs_B"',
+        b'mtd9: 02800000 00020000 "rootfs"',
+    ]
+    slot_a = saved(first, "mtd7_bootimgs.bin")
+    slot_b = saved(second, "mtd8_bootimgs_B.bin")
+    assert len(slot_a) == len(slot_b) == 10 * 1024**2 and slot_a != slot_b
+    root = saved(second, "mtd9_rootfs.bin")
+    assert len(root) == 40 * 1024**2 and root.startswith(b"hsqs")
+    with update.open("rb") as stream:
+        header = stream.read(192)
+        assert header[:4] == bytes.fromhex("f1a3add2") and header[28] == 2
+        assert struct.unpack_from("<I", header, 8)[0] == 3957
+        for offset, label, start, backup in [
+            (64, b"bootimgs", 129, slot_a),
+            (128, b"rootfs", 289, root),
+        ]:
+            assert header[offset : offset + 16].rstrip(b"\0") == label
+            size, crc = struct.unpack_from("<I4xI", header, offset + 16)
+            block, count = struct.unpack_from("<H2xH", header, offset + 40)
+            assert block == start and count * 0x20000 == len(backup)
+            assert 0 < size <= len(backup)
+            payload = stream.read(size)
+            assert zlib.crc32(payload) == crc and payload == backup[:size]
+            if label == b"bootimgs":
+                assert size == 0x840200 and payload != slot_b[:size]
+                tail = backup[size:]
+                assert len(tail) - tail.count(b"\xff") == 1532
+            else:
+                assert size == 0x17F3000
+                assert backup.count(b"\xff", size) == len(backup) - size
 
 
 @pytest.fixture
@@ -984,20 +1125,23 @@ def test_ls9_boot_no_restore_without_disabled_mode(boot_plan, status):
 
 
 @pytest.mark.parametrize(
-    "fault,outcome,final",
+    "fault,outcome,final,no_luci",
     [
-        ("none", "acknowledged", 0),
-        ("lost reply", "unconfirmed", 0),
-        ("lost request", "unconfirmed", 10),
-        ("ignored", "acknowledged", 10),
-        ("changed", "acknowledged", 1),
-        ("readback mismatch", "acknowledged", 1),
-        ("readback timeout", "acknowledged", 124),
-        ("store error", "rejected", 10),
+        ("none", "acknowledged", 0, False),
+        ("lost reply", "unconfirmed", 0, False),
+        ("lost request", "unconfirmed", 10, False),
+        ("ignored", "acknowledged", 10, False),
+        ("changed", "acknowledged", 1, False),
+        ("readback mismatch", "acknowledged", 1, False),
+        ("readback timeout", "acknowledged", 124, False),
+        ("store error", "rejected", 10, False),
+        ("none", "acknowledged", 0, True),
+        ("lost reply", "unconfirmed", 0, True),
+        ("ignored", "acknowledged", 10, True),
     ],
 )
 def test_ls9_boot_restore(
-    boot_plan, boot_checker, env_items, app, fault, outcome, final
+    boot_plan, boot_checker, env_items, app, fault, outcome, final, no_luci
 ):
     """Run both checks, the firmware setter and the handler on one simulated NV item."""
     items = {0x44: b"3", 0x10: b"0", 0xB8: b"1"}
@@ -1043,8 +1187,13 @@ def test_ls9_boot_restore(
 
     trial = StockRestore(items[0x44], lambda: (read(1), read(2)), write)
     items[0x44] = b"0"
-    trace = timeline(*boot_plan, gate, handler, restore=trial)
+    # A missing asynchronous LUCI binary must not prevent a local decision.
+    missing = ("/system/bin/luci_service",) if no_luci else ()
+    trace = timeline(*boot_plan, gate, handler, restore=trial, missing=missing)
     events = [name for _, name in trace]
+    assert "sshd" not in events
+    assert ("absent luci_service" in events) == no_luci
+    assert ("luci_service" in events) != no_luci
     assert not trial.pending
     assert writes == ([] if fault == "lost request" else [(0x44, b"3")])
     assert reads[:6] == [(1, b"0"), (2, b"0")] * 3
@@ -1075,7 +1224,7 @@ def test_ls9_boot_restore(
     # Replay the launch plan with the simulated setting retained or reverted.
     if fault == "lost reply":
         items[0x44] = b"0"
-    again = timeline(*boot_plan, gate, restore=trial, stale=True)
+    again = timeline(*boot_plan, gate, restore=trial, stale=True, missing=missing)
     launched = [name for _, name in again]
     assert launched.count("MessageBoxHandler") == (fault == "none")
     assert launched.count("airplay_v2") == (fault == "none")
@@ -1101,6 +1250,85 @@ def test_init_check_startup(boot_init, prop_fd, signal_fd):
     else:
         assert h.call(0x42F5) == 0
         assert removed == [b"/dev/.booting"]
+
+
+def init_exec_args(h, command, args):
+    """Intercept child setup and stop at execve without executing the target."""
+    for stub in (
+        0x1D64,
+        0x1D40,
+        0x1EFC,
+        0x86B4,
+        0x3190,
+        0x1C98,
+        0x1CC8,
+        0x1EB4,
+        0x1ECC,
+        0x3944,
+        0x4344,
+        0x1EC0,
+    ):
+        h.stubs[stub] = lambda *_: 0
+    h.call(command, 2, args, stop=0x1D7C)
+    argv = h.m.reg_read(h.arm.UC_ARM_REG_R1)
+    assert h.word(argv) == h.m.reg_read(h.arm.UC_ARM_REG_R0)
+    assert h.word(argv + 8) == 0
+    return h.word(argv), h.word(argv + 4)
+
+
+@pytest.mark.parametrize("status", [None, 0, 10 << 8, 127 << 8, 9])
+def test_init_startup_lifecycle(boot_init, boot_plan, status):
+    """Check the parsed p3957 launch target or reap a simulated shell exit."""
+    h = boot_init
+    _, _, (services, _, commands) = boot_plan
+    assert commands.count(("start", "startup_ls6")) == 1
+    assert ("start", "sshd") not in commands
+    assert services["startup_ls6"] == ("/bin/sh", "/system/bin/startup.sh")
+
+    states, signals = [], []
+    children = iter([101, 0])
+
+    def waitpid(pid, dest, flags):
+        assert (pid, flags) == (0xFFFFFFFF, 1)
+        h.put(dest, status)
+        return next(children)
+
+    # Restore the real 'start' built-in intercepted by dispatch().
+    start = h.word(0xF480)
+    del h.stubs[start & ~1]
+    h.stubs.update(
+        {
+            0x1E90: lambda _, path, buf: 0 if h.string(path) == b"/bin/sh" else -1,
+            0x1D04: lambda *_: 0 if status is None else 101,  # fork
+            0x5F8C: lambda *_: 23,  # clock
+            0x59F0: lambda *_: 0,  # omit initial property publication
+            0x3140: lambda name, state, _: states.append(
+                (h.string(name), h.string(state))
+            ),
+            0x201C: lambda *_: 1,  # signal notification
+            0x1D10: waitpid,
+            0x1F38: lambda group, sig, _: signals.append((group, sig)),
+            0x6F10: lambda *_: 0,  # omit diagnostic path formatting
+        }
+    )
+    args = 0x1800000
+    h.put(args + 4, args + 8)
+    h.m.mem_write(args + 8, b"startup_ls6\0")
+    if status is None:
+        binary, script = init_exec_args(h, start, args)
+        assert (h.string(binary), h.string(script)) == (
+            b"/bin/sh",
+            b"/system/bin/startup.sh",
+        )
+        return
+    h.call(start, 2, args)
+    svc = h.call(0x7F51, 101)  # real service lookup by pid
+    assert svc and h.word(svc + 0x10) == 0x86  # running | oneshot, high bit retained
+    h.call(0x6AF9)  # child-exit handler
+    assert not signals
+    assert h.word(svc + 0x14) == 0
+    assert h.word(svc + 0x10) == 0x83  # disabled | oneshot, no restart
+    assert states == [(b"startup_ls6", b"stopped")]
 
 
 @pytest.mark.parametrize(
@@ -1230,25 +1458,7 @@ def test_init_oneshot_start(boot_init, case):
     )
     command = h.word(0xF2E8 if case == "disabled" else 0xF480)
     if case == "child":
-        for stub in (
-            0x1D64,
-            0x1D40,
-            0x1EFC,
-            0x86B4,
-            0x3190,
-            0x1C98,
-            0x1CC8,
-            0x1EB4,
-            0x1ECC,
-            0x3944,
-            0x4344,
-            0x1EC0,
-        ):
-            h.stubs[stub] = lambda *_: 0
-        h.call(command, 2, args, stop=0x1D7C)  # stop at execve
-        argv = h.m.reg_read(h.arm.UC_ARM_REG_R1)
-        assert h.string(h.m.reg_read(h.arm.UC_ARM_REG_R0)) == h.string(binary)
-        assert [h.word(argv + i) for i in (0, 4, 8)] == [binary, option, 0]
+        assert init_exec_args(h, command, args) == (binary, option)
         return
     h.call(command, 2, args)
     if case in ("disabled", "absent"):

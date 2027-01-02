@@ -180,6 +180,56 @@ record actual service start times, prove that launch waits for the
 decision, and check shared control health on failure. Keep the
 persistent trial on hold until independent recovery is demonstrated.
 
+### What survives a launcher failure
+
+**Keep the decision in the foreground of the launcher that starts
+MessageBoxHandler.** A controlled test image could use local Binder
+there even if LUCI failed to launch and SSH never started. Finish
+verification or handle failure before returning to init.
+
+* **Live observation.** The post-reset baseline matched twice. The hashes
+  of `/init`, `/init.rc`, `/system/bin/ash`, `LibreEnv` and `startup.sh`
+  matched the extracted image. Root was read-only SquashFS and `/tmp` was tmpfs.
+  The launcher reported `stopped`. The service manager, LibreEnv, LUCI,
+  MessageBoxHandler and AirPlay shared a process group with parent PID 1.
+  The SSH daemon started later in a separate group.
+* **Firmware replay.** The normal init queue requests `startup_ls6`
+  once and never explicitly starts `sshd`. The child reached `execve`
+  with `/bin/sh /system/bin/startup.sh`. With synthetic wait statuses
+  for exit 0, 10, 127 and SIGKILL, the child-exit handler at `0x6af8`
+  cleared the PID and changed flags from `0x86` to `0x83` (disabled,
+  one-shot). It reported `stopped` without requesting a group kill or
+  restart. Repeating the entire script risks duplicating earlier services.
+* **Readiness.** LibreEnv startup at `0x2b50` still attempted to register
+  `libre.EnvItems` and start the Binder pool when either initialization
+  stage returned an error. Both getters (`0x4a20` and `0x4a4a`) failed
+  with the ready flag clear, even with synthetic mode 3 in memory.
+  A registration error also reached pool startup. Require actual reads.
+* **Simulated LUCI outage.** With LUCI absent and no SSH launch, normal
+  restoration and a lost reply both resumed startup after verification.
+  An ignored write held the launcher. These tests cover launch requests,
+  leaving subsequent service health unverified.
+
+The extracted p3957 shell returned success for a zero-byte executable.
+The [shell rehearsal](../tools/ssclient/bt_startup_rehearsal.sh) now
+requires exit 0 and a single stock report in the expected timing window.
+The reader closes its copy of stdout so it cannot hold the shell's report
+pipe open after a timeout.
+
+On the running A100, missing and empty checkers both returned 1. A
+simulated hang returned 124 after 2,506 ms and simulated mode 0 returned
+10. The real local reader verified mode 3 in 1,006–1,007 ms and returned after
+2,000 ms. The same boot, handler and HCI worker count remained afterward.
+SSH launched these checks in private tmpfs. The temporary files were
+removed. No service was stopped, setting changed or boot attempted.
+
+The [stock launch paths](HARDWARE.md#starting-a-custom-program-at-boot)
+still provide no verified way to insert this check at boot. First prove
+unattended startup with mode 3 unchanged on a recoverable test image.
+Record the decision and handler timing locally. A missing checker must
+not strand an ordinary stock boot. During an armed trial, an unknown
+mode must block Bluetooth startup.
+
 ### Offline LS9 boot replay
 
 The [replay](../tests/ls9_boot_replay.py) covers the ordinary p3957

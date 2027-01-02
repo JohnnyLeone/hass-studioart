@@ -187,6 +187,22 @@ Six failure cases held startup. Both native and ARMv7 supervisors passed.
 A second simulated boot never repeated the write. Independent launch
 and durable recovery on hardware remain open.
 
+The [launcher failure tests](LS9_BT_ROLLBACK.md#what-survives-a-launcher-failure)
+showed that p3957 init leaves the one-shot launcher stopped after both
+success and failure. Local verification and simulated restoration
+worked with LUCI absent and no SSH launch. The shell rehearsal now
+rejects an empty checker even when the LS9 shell returns zero.
+Five RAM-only checks passed on the running A100 via SSH.
+
+The [diskless ARM boot rehearsal](LS9_USERSPACE.md#diskless-arm-boot-and-recovery-rehearsal)
+passed eight cases. An external QEMU monitor booted a minimal recovery
+image after all seven failures, including a panic after the success
+message. The virtual board has no speaker storage. On the A100, the
+live partition map and read-only checksums of both boot slots, the
+shared root and firmware status matched the backups. The updater
+contains only a prefix of slot A and no separate slot B payload.
+There is no verified independent monitor on the speaker.
+
 ## Review (2027-01-01)
 
 All Rust builds (default, AirPlay, Bluetooth, none, all features) passed
@@ -228,6 +244,9 @@ running-unit results.
 - The live kernel command line and initrd size differ from the stored
   ones, so the plain initrd and header are unlikely to be a usable hook.
 - `airplay_v2` opens ALSA directly; Spotify uses `AudioTrack`.
+- `revox_cli.py` now requires `--force` for known reset, update, network
+  and access commands and for more critical NV items
+  ([CLI](PROTOCOL.md#the-cli--poke-the-speaker-without-home-assistant)).
 
 ## Next steps
 

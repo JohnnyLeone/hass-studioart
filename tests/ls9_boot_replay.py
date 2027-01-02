@@ -266,7 +266,7 @@ def timeline(
         if image.is_symlink() and image.readlink().is_absolute():
             image = root / str(image.readlink()).lstrip("/")
         label = Path(path).name
-        if not image.is_file():
+        if path in missing or not image.is_file():
             event(t, f"absent {label}")
             return
         event(t, label)

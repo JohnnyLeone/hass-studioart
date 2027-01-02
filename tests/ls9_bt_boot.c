@@ -114,8 +114,8 @@ int binder_call(struct binder_state *bs, struct binder_io *msg, struct binder_io
                !memcmp(msg->data0, "\104\0\0\0", 4));
     if (*script == '@') {
         /* Offline replay only. Ask the parent for a fresh emulated getter. */
-        printf("read %u\n", code);
-        fflush(stdout);
+        fprintf(stderr, "read %u\n", code);
+        fflush(stderr);
         int value = getchar();
         if (value == EOF)
             return -1;
