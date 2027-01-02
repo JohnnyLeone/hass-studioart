@@ -47,6 +47,8 @@ see docs/PROTOCOL.md.
     python3 revox_cli.py - nvlist ddms                     # offline name search
 Secrets (PSK, tokens, URLs, UUIDs) are masked by default so output is safe to
 paste into an issue. Network/boot-critical items need --force to write.
+The same applies to known reset, update, network, access and charging
+commands sent with cmd, raw, bin, get, event-op or fw-update.
 
 LUCI ops recovered from the LS9 firmware (firmware-derived — verify on your
 speaker; see docs/PROTOCOL.md). These act on the real device:
@@ -57,11 +59,12 @@ speaker; see docs/PROTOCOL.md). These act on the real device:
     python3 revox_cli.py 192.168.42.163 standby-status    # 0x18
     python3 revox_cli.py 192.168.42.163 wifi-scan         # 0x48 (results push on 0x49)
     python3 revox_cli.py 192.168.42.163 reboot-luci       # 0x72 RebootRequest
-    python3 revox_cli.py 192.168.42.163 fw-update         # 0xEC SPEAKER_FW_UPDATE
+    python3 revox_cli.py 192.168.42.163 fw-update --force # 0xEC SPEAKER_FW_UPDATE
     python3 revox_cli.py 192.168.42.163 event-op 0x97     # generic: <op-hex> [payload]
 """
 
 import json
+import re
 import socket
 import struct
 import sys
@@ -1022,6 +1025,69 @@ NV_DANGEROUS = frozenset(
         "xmodem_pkt_size",
         "I2S_Master",
         "ExternalDAC",
+        # link to the controller
+        "hostpresent",
+        "CRCenable",
+        "LSHOST",
+        "HostUiEnabled",
+        "MCULatency",
+        "LUCIBLE",
+        "RebootSource",
+        # shell and control access
+        "telnet",
+        "LuciTcpConnectionLimit",
+        # firmware updates and the versions they compare
+        "fwdownload_xml",
+        "fwupdate_link",
+        "otaupdate_link",
+        "fwupdate_success",
+        "ScheduledUpdateTime",
+        "HTTPHost",
+        "FwVersion",
+        "Firmware_version",
+        "MCUVersion",
+        "CUSTVersion",
+        "SPKFWVersion",
+        "GCASTVersion",
+        "cast_version",
+        "ProductReleaseTrack",
+        # network setup
+        "activeinterface",
+        "IPADDR",
+        "wifiband",
+        "Country",
+        "FactoryCountry",
+        "WACMode",
+        "WAC_SSID",
+        "AutoWac",
+        "WEPKeyIndex",
+        "HN_SSID_0",
+        "HN_PASSPHRASE_0",
+        "MultipleSSIDEnabled",
+        "concurrent_SSID",
+        "OOH_SSID",
+        "DDMSOOHmode",
+        "ddms_SSID",
+        "ddms_password",
+        "ddms_BAND",
+        "p2p_state",
+        "3gbridging",
+        # device identity and board configuration
+        "CustomerId",
+        "eastechcust",
+        "Serial_num",
+        "Model",
+        "Model_num",
+        "Manufacturer",
+        "Brand",
+        "Hardware_version",
+        "HardwarePlatform",
+        "SingleSpeaker",
+        "ACPpresent",
+        "AcpToLS",
+        "spdif",
+        "outputfs",
+        "RoonOutputType",
     }
 )
 
@@ -1085,26 +1151,27 @@ def nvdump(host: str, names, show_secrets: bool = False, only_set: bool = False)
     print(f"\n# {populated} populated / {shown} shown / {len(tuple(names))} queried")
 
 
-def nvwrite(host: str, name: str, value: str, force: bool = False) -> None:
+def nvwrite(host: str, name: str, value: str, force: bool = False) -> bool:
     """WRITE_<name>,<value> on op 0xD0, then show the read-back.
 
     The firmware splits the payload on the FIRST comma, so values may contain
     commas. Some items only take effect after a service or speaker restart, so a
-    successful read-back is not proof the change is live.
+    successful read-back is not proof the change is live. Returns False when
+    nothing was sent.
     """
     if not nv_valid(name):
         print(f"unknown NV item {name!r}")
         alts = nv_suggest(name)
         if alts:
             print("did you mean:", ", ".join(alts))
-        return
+        return False
     if name in NV_DANGEROUS and not force:
         print(
             f"refusing to write {name!r}: this can disable services, disrupt\n"
             f"networking or wipe the speaker. Re-run with --force if you\n"
             f"really mean it."
         )
-        return
+        return False
     with event_connect(host) as s:
         before = _nv_read_one(s, name)
         print(f"before: {name} = {nv_mask(name, before) if before else '(empty)'}")
@@ -1128,6 +1195,7 @@ def nvwrite(host: str, name: str, value: str, force: bool = False) -> None:
         print(f"after : {name} = {nv_mask(name, after) if after else '(empty)'}")
         if after == before:
             print("note: value unchanged — may need a restart, or is read-only")
+    return True
 
 
 def event_op(host: str, op: int, payload: bytes = b"", listen: float = 2.5) -> None:
@@ -1227,11 +1295,131 @@ def watch(host: str) -> None:
             print(_fmt_event(*frame))
 
 
+# -- guards for risky commands -------------------------------------------------
+# Known V44 `cmd` words that reset, update, reconfigure networking or access,
+# change the radio role or drive the battery charge pin.
+CMD_DANGEROUS = (
+    "factoryreset",
+    "update",
+    "otamode",
+    "usetesturl",
+    "batpin",
+    "setwlan",
+    "libre_wac",
+    "libre_wifi",
+    "libre_lan",
+    "telnet",
+    "opentelnet",
+    "closetelnet",
+    "d83master",
+    "d83slave",
+    "rfpower",
+)
+# Key codes the touch panel produces, without power-off (0x14). Other codes
+# include the ones behind D83master/D83slave and Libre_WAC/WIFI/LAN.
+KEYS_SAFE = {0x01, 0x03, 0x05, 0x07, 0x1A, 0x1C, 0x1D, 0x1E, 0x1F, 0x21, 0x22}
+BIN_DANGEROUS = {
+    (2, 0x46): "automatic firmware update setting",
+    (2, 0x52): "firmware update trigger",
+}
+EVENT_DANGEROUS = {
+    0x09: "host presence",
+    0x14: "deep sleep",
+    0x25: "shutdown",
+    0x41: "firmware upgrade",
+    0x42: "firmware upgrade progress",
+    0x44: "controller firmware upgrade",
+    0x45: "firmware upgrade request",
+    0x51: "I2C access",
+    0x65: "out-of-home network mode",
+    0x66: "out-of-home network mode",
+    0x6F: "control tunnel setup",
+    0x70: "raw control tunnel data",
+    0x73: "reboot",
+    0x7D: "network configuration",
+    0x7F: "forget network",
+    0x86: "network link change",
+    0x8D: "WPS setup",
+    0x8E: "Wi-Fi setup mode",
+    0x96: "factory reset",
+    0xD3: "firmware upgrade start",
+    0xDE: "Cast update",
+    0xDF: "firmware upgrade",
+    0xEB: "update check",
+    0xEC: "firmware update",
+    0xEE: "forced firmware update",
+    0xFA: "log upload or ADB",
+    0xFE: "log upload",
+}
+BT_SAFE = ("GETLOCALBTADDR", "GETREMOTENAME", "GETREMOTERSSI", "GETFWVERSION")
+
+
+def cmd_risk(text: str):
+    """Name the risk in one `cmd` line, or return None."""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+        return "more than one command line"
+    word, _, arg = text.strip().lower().partition(" ")
+    for risky in CMD_DANGEROUS:
+        if word.startswith(risky):
+            return f"cmd {risky}"
+    if word.startswith("keyvalue"):
+        number = re.match(r"\s*([0-9]{1,3})\s*$", arg)
+        if not number or int(number[1]) not in KEYS_SAFE:
+            return "cmd keyvalue outside the touch panel keys"
+    return None
+
+
+def raw_risk(text: str):
+    text = text.lstrip()
+    if text[:3].lower() == "cmd":
+        text = text[3:]
+    return cmd_risk(text)
+
+
+def bin_risk(group: int, cmd: int, value=None):
+    if (group, cmd) == (2, 0x4D) and value not in (0, 2):
+        return "power-off or unknown power action"
+    return BIN_DANGEROUS.get((group, cmd))
+
+
+def event_risk(op: int, payload: str):
+    if op == 0xD0 and not payload.startswith("READ_"):
+        return "NV write (use nvwrite)"
+    if op == 0xD1 and payload not in BT_SAFE:
+        return "Bluetooth command"
+    return EVENT_DANGEROUS.get(op)
+
+
+def command_risk(verb: str, rest: list):
+    """Risk of a command line that needs --force, or None."""
+    if verb == "fw-update":
+        return EVENT_DANGEROUS[0xEC]
+    if not rest:
+        return None
+    if verb in ("cmd", "source", "url"):
+        return cmd_risk(rest[0] if verb == "cmd" else f"{verb} {rest[0]}")
+    if verb == "raw":
+        return raw_risk(rest[0])
+    if verb == "event-op":
+        return event_risk(int(rest[0], 0), rest[1] if len(rest) > 1 else "")
+    if verb == "get" and len(rest) > 1:
+        return bin_risk(int(rest[0], 0), int(rest[1], 0))
+    if verb == "bin" and len(rest) > 2:
+        return bin_risk(int(rest[0], 0), int(rest[1], 0), int(rest[2], 0))
+    return None
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print(__doc__)
         return 1
     host, verb, *rest = sys.argv[1:]
+    force = "--force" in rest
+    rest = [a for a in rest if a != "--force"]
+    risk = command_risk(verb, rest)
+    if risk and not force:
+        print(f"refusing to send {risk}. Re-run with --force if you really mean it.")
+        return 1
 
     if verb == "status":
         print(json.dumps(get_status(host), indent=2, ensure_ascii=False))
@@ -1308,6 +1496,9 @@ def main() -> int:
     elif verb == "bin":
         send_bin(host, int(rest[0], 0), int(rest[1], 0), int(rest[2], 0))
     elif verb == "readq":
+        if not rest[0].startswith("READ_"):
+            print("readq only sends READ_<name>. Use nvwrite to change an item.")
+            return 1
         event_query(host, rest[0])
     elif verb == "nv":
         # READ_<name>, e.g. `nv FwVersion`
@@ -1320,7 +1511,8 @@ def main() -> int:
             return 1
         event_query(host, "READ_" + name)
     elif verb == "nvwrite":
-        nvwrite(host, rest[0], rest[1], force="--force" in rest)
+        if not nvwrite(host, rest[0], rest[1], force=force):
+            return 1
     elif verb == "nvdump":
         show = "--show-secrets" in rest
         only_set = "--set" in rest

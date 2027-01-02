@@ -244,6 +244,9 @@ running-unit results.
 - The live kernel command line and initrd size differ from the stored
   ones, so the plain initrd and header are unlikely to be a usable hook.
 - `airplay_v2` opens ALSA directly; Spotify uses `AudioTrack`.
+- `revox_cli.py` now requires `--force` for known reset, update, network
+  and access commands and for more critical NV items
+  ([CLI](PROTOCOL.md#the-cli--poke-the-speaker-without-home-assistant)).
 
 ## Next steps
 

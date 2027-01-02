@@ -532,8 +532,10 @@ revox_cli.py - nvlist ddms              # offline name/UID search
 Values that are secrets or personally identifying (Wi-Fi PSK, tokens, UUIDs,
 URLs, GPS) are **masked by default** so `nvdump` output is safe to paste into an
 issue; `--show-secrets` opts back in. Writing network- or boot-critical items
-(`ssid`, `passphrase`, `netif`, `staticip`, `factory_reset`, `BT_CONTROLLER`, …) requires
-`--force`. Some items only take effect after a service or speaker restart, so a
+(`ssid`, `passphrase`, `netif`, `staticip`, `factory_reset`, `BT_CONTROLLER`, …)
+and items for the controller link, shell access, firmware updates and device
+identity (`hostpresent`, `CRCenable`, `telnet`, `fwdownload_xml`, …) requires
+`--force`. `readq` accepts only `READ_` queries. Some items only take effect after a service or speaker restart, so a
 successful read-back is not proof the change is live.
 
 **Where the values live, and how the name table was verified.** Defaults come
@@ -752,6 +754,14 @@ python3 tools/revox_cli.py 192.168.42.163 bin 2 0x36 1
 `watch` is the best tool for mapping the remaining unknowns: it decodes the
 mirror pushes, so flip things in the StudioART app and read off the
 `group/cmd/value` that each UI element sends.
+
+The CLI refuses known risky commands and exits with status 1 unless
+`--force` is given. This covers factory reset, firmware updates, network
+setup, telnet, radio role and battery pin commands sent through `cmd`,
+`raw`, `bin`, `get`, `event-op` or `fw-update`, more than one command per
+line, and `keyvalue` codes the touch panel does not produce. `restart`
+and standby stay available. The list comes from A100 V44 and LS9 p3957,
+so unknown commands, including other S100 commands, still pass.
 
 ### Watching track keys
 
