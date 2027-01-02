@@ -42,6 +42,25 @@ impl EventSender {
     }
 }
 
+/// Tasks that belong to one control connection and end with it.
+#[derive(Default)]
+pub(crate) struct SideTasks(Vec<tokio::task::AbortHandle>);
+
+impl SideTasks {
+    pub(crate) fn spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) {
+        self.0.retain(|t| !t.is_finished());
+        self.0.push(tokio::spawn(task).abort_handle());
+    }
+}
+
+impl Drop for SideTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// Async event channel that accepts one encrypted TCP connection.
 pub(crate) struct EventChannel;
 
@@ -77,13 +96,22 @@ impl EventChannel {
                                         debug!(len = plain.len(), "Event channel message received");
                                     }
                                 }
-                                Err(e) => { warn!("Event channel decrypt error: {e}"); }
+                                Err(e) => {
+                                    // The stream cannot resynchronize; keeping
+                                    // the bytes would grow without bound.
+                                    warn!("Event channel decrypt error: {e}");
+                                    break;
+                                }
                             }
                         }
                         Err(e) => { warn!("Event channel read error: {e}"); break; }
                     }
                 }
-                Some(data) = cmd_rx.recv() => {
+                data = cmd_rx.recv() => {
+                    let Some(data) = data else {
+                        debug!("Event channel's control connection is gone");
+                        break;
+                    };
                     debug!(len = data.len(), "Sending on event channel");
                     let encrypted = match channel.encrypt_ctx.encrypt(&data) {
                         Ok(e) => e,
@@ -95,5 +123,47 @@ impl EventChannel {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn open() -> (
+        TcpStream,
+        mpsc::UnboundedSender<Vec<u8>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let channel = EncryptedChannel::events(&[1; 32]).unwrap();
+        let task = tokio::spawn(EventChannel::handle_stream(server, channel, rx));
+        (client, tx, task)
+    }
+
+    #[tokio::test]
+    async fn ends_with_its_control_connection() {
+        let (_client, tx, task) = open().await;
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("event channel outlived its connection")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ends_on_undecryptable_data() {
+        let (mut client, _tx, task) = open().await;
+        client.write_all(&[0; 64]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("event channel kept undecryptable data")
+            .unwrap();
     }
 }

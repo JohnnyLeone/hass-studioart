@@ -67,6 +67,12 @@ const LAST_PLAYBACK_FILE: &str = "last_playback_server";
 const PROVISIONAL_TIMEOUT_US: i64 = 30_000_000;
 /// Open sockets at most (admitted plus provisional plus probes).
 const MAX_CONNECTIONS: usize = 4;
+/// The whole upgrade request must arrive within this time.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most audio queued: 60 s, nearly four times what the default
+/// `buffer_capacity` holds at 16 bit. A server that ignores the capacity
+/// cannot exhaust the LS9's memory.
+const MAX_QUEUED_FRAMES: usize = 60 * 48_000;
 
 /// Microseconds on the local monotonic clock since the first call.
 pub fn now_us() -> i64 {
@@ -705,7 +711,11 @@ where
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(100))
             }
-            Err(e) => log(&format!("sendspin: accept failed: {e}")),
+            Err(e) => {
+                log(&format!("sendspin: accept failed: {e}"));
+                // Out of descriptors the error repeats at once.
+                thread::sleep(Duration::from_millis(100));
+            }
         }
         threads.retain(|(_, t)| !t.is_finished());
     }
@@ -823,12 +833,57 @@ fn flush(
     Ok(open)
 }
 
-fn connection(mut stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> Result<(), String> {
+/// The socket while the upgrade request is read. The read timeout alone
+/// restarts with every byte, so a slow peer could hold a connection slot
+/// and delay shutdown indefinitely. The caller sets a short read timeout.
+struct Upgrade<'a> {
+    stream: &'a TcpStream,
+    conn: &'a Conn,
+    deadline: Instant,
+}
+
+impl io::Read for Upgrade<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if Instant::now() >= self.deadline || self.conn.stop.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upgrade request not completed",
+                ));
+            }
+            match self.stream.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Write for Upgrade<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn connection(stream: TcpStream, shared: &Arc<Shared>, conn: &Arc<Conn>) -> Result<(), String> {
     stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .and_then(|()| stream.set_write_timeout(Some(WRITE_TIMEOUT)))
         .map_err(|e| e.to_string())?;
-    websocket::accept(&mut stream, &shared.options.path).map_err(|e| format!("upgrade: {e}"))?;
+    let mut upgrade = Upgrade {
+        stream: &stream,
+        conn,
+        deadline: Instant::now() + UPGRADE_TIMEOUT,
+    };
+    websocket::accept(&mut upgrade, &shared.options.path).map_err(|e| format!("upgrade: {e}"))?;
     // Provisional until its first server/activate wins admission: the
     // admitted connection plays on undisturbed meanwhile.
     if let Err(e) = tune_socket(&stream) {
@@ -1116,6 +1171,7 @@ fn audio_thread<F, O, C, M>(
     let mut player: Option<Player<F, O>> = None;
     let mut playout = Playout::default();
     let mut streaming = false;
+    let mut overflowing = false;
     let mut buf = Vec::with_capacity(BLOCK_FRAMES * 8);
     let mut last_stats = Instant::now();
     let mut delay_us = i64::from(initial_delay) * 1000;
@@ -1213,7 +1269,15 @@ fn audio_thread<F, O, C, M>(
                         {
                             t.chunk(at, timestamp, &filter.lock().expect("filter"), delay_us);
                         }
-                        playout.push(timestamp, format, &data);
+                        if playout.queued_frames() >= MAX_QUEUED_FRAMES {
+                            if !overflowing {
+                                log("audio: buffer full; dropping audio beyond 60 s");
+                            }
+                            overflowing = true;
+                        } else {
+                            overflowing = false;
+                            playout.push(timestamp, format, &data);
+                        }
                     }
                 }
                 ToAudio::Event(Audio::Clear { from }, received) => {
@@ -1681,6 +1745,72 @@ mod tests {
         );
         stop.join().unwrap();
         assert!(SIGNAL.take());
+    }
+
+    #[test]
+    fn a_stalled_upgrade_ends_at_its_deadline_or_on_stop() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        peer.write_all(b"GET /sendspin").unwrap();
+        let conn = Conn::default();
+        for stop in [false, true] {
+            conn.stop.store(stop, Ordering::SeqCst);
+            let start = Instant::now();
+            let wait = Duration::from_millis(if stop { 60_000 } else { 200 });
+            let mut upgrade = Upgrade {
+                stream: &stream,
+                conn: &conn,
+                deadline: start + wait,
+            };
+            assert!(websocket::accept(&mut upgrade, "/sendspin").is_err());
+            assert!(start.elapsed() < Duration::from_secs(2), "stop={stop}");
+        }
+    }
+
+    #[test]
+    fn audio_far_beyond_the_offered_capacity_is_dropped() {
+        thread_local! {
+            static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        // The default capacity holds 15.6 s of 16-bit audio.
+        for (seconds, full) in [(20, false), (70, true)] {
+            let log = fake::log();
+            let (send, rx) = mpsc::channel();
+            let (tx, _) = mpsc::channel();
+            let (control, _) = mpsc::channel();
+            let conn = Arc::<Conn>::default();
+            conn.claim_after.store(i64::MAX, Ordering::SeqCst);
+            send.send(ToAudio::Admit(Arc::default(), tx, conn)).unwrap();
+            send.send(ToAudio::Event(Audio::Start(PCM), None)).unwrap();
+            for second in 0..seconds {
+                let event = Audio::Chunk {
+                    timestamp: second * 1_000_000,
+                    format: PCM,
+                    data: vec![0; 48_000 * 4],
+                };
+                send.send(ToAudio::Event(event, None)).unwrap();
+            }
+            send.send(ToAudio::Shutdown).unwrap();
+            audio_thread(
+                rx,
+                control,
+                || -> Result<BinderFocus<FakeBinder>, Error> { panic!("premature focus claim") },
+                || FakeOutput::new(&log),
+                DEFAULT_SOURCE,
+                0,
+                Duration::ZERO,
+                |line| {
+                    if line.contains("buffer full") {
+                        FULL.set(true);
+                    }
+                },
+            );
+            assert_eq!(FULL.take(), full, "{seconds} s");
+        }
     }
 
     #[test]

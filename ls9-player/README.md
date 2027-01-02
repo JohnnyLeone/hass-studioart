@@ -274,7 +274,8 @@ ssclient does. The fake kernel enforces this, and a test replays the failure.
   rejected one. A newer connection of the same server takes over without
   a goodbye, because Music Assistant (aiosendspin) never redials a client
   that said `another_server`. A connection without an activation is
-  dropped after 30 s, and at most 4 sockets are open. Before this, any
+  dropped after 30 s, and at most 4 sockets are open. The WebSocket
+  upgrade has 30 s in total. Audio beyond 60 s in the buffer is dropped. Before this, any
   WebSocket upgrade, even a port probe, displaced the live session with
   `another_server` and left Music Assistant unable to reconnect
 - **Clock per connection**: every connection syncs its own time filter,
@@ -709,6 +710,9 @@ FairPlay, which iPhones require) with timed delivery
   detected when its audio has drained and nothing arrived for 10 s; the
   output is then released. AirPlay 1 requests are refused: this receiver
   plays AirPlay 2 only.
+- After an output or focus service failure the same stream is ignored
+  until the sender pauses or starts again. A speaker name too long for
+  the suffix is shortened.
 - It advertises model `RevoxA100` and manufacturer `Revox`. The receiver
   checks the A100's MFi coprocessor on startup.
 

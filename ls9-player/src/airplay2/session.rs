@@ -40,6 +40,8 @@ pub enum ToAudio {
     Paused,
     /// The sender dropped buffered audio (seek, skip).
     Flushed,
+    /// A newer stream took over before the previous one ended.
+    Replaced,
     /// The stream ended (teardown or a newer stream took over).
     Ended,
     /// Sender volume in dB (0 max, -30 lowest, -144 mute).
@@ -54,6 +56,9 @@ const TOLERANCE_US: f64 = 4_000.0;
 /// Start over from the RTP time after a jump (lost packets, seek).
 const RESYNC_US: f64 = 20_000.0;
 
+/// Marks in [`Handler::current`] that the newest session has ended.
+const ENDED: u64 = 1 << 63;
+
 /// Creates a [`Session`] per stream and forwards the sender's volume.
 pub struct Handler {
     pub tx: Sender<ToAudio>,
@@ -64,6 +69,7 @@ pub struct Handler {
     pub log: fn(&str),
     /// The newest session's number. An older session ending (a format
     /// change, a replaced connection) must not release the output.
+    /// [`ENDED`] is set once that session ended.
     pub current: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -90,10 +96,14 @@ impl AudioHandler for Handler {
             "airplay2: stream {} Hz, {} channel(s)",
             format.sample_rate, format.channels
         ));
-        let id = self
-            .current
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+        use std::sync::atomic::Ordering::SeqCst;
+        let next = |c: u64| (c & !ENDED) + 1;
+        let before = self.current.try_update(SeqCst, SeqCst, |c| Some(next(c)));
+        let before = before.unwrap_or_else(|c| c);
+        let id = next(before);
+        if before != 0 && before & ENDED == 0 {
+            let _ = self.tx.send(ToAudio::Replaced);
+        }
         Box::new(Session {
             id,
             current: Arc::clone(&self.current),
@@ -300,7 +310,12 @@ impl AudioSession for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.current.load(std::sync::atomic::Ordering::SeqCst) == self.id {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self
+            .current
+            .compare_exchange(self.id, self.id | ENDED, SeqCst, SeqCst)
+            .is_ok()
+        {
             let _ = self.tx.send(ToAudio::Ended);
         }
     }
@@ -358,6 +373,35 @@ mod tests {
         let (newest, rx) = session(None);
         drop(newest);
         assert_eq!(rx.try_recv(), Ok(ToAudio::Ended));
+    }
+
+    #[test]
+    fn a_session_replacing_a_live_one_says_so() {
+        let (tx, rx) = mpsc::channel();
+        let handler = Handler {
+            tx,
+            clock: Arc::default(),
+            dacp: mpsc::channel().0,
+            log: |_| {},
+            current: Arc::default(),
+        };
+        let format = AudioFormat {
+            codec: shairplay::AudioCodec::Pcm,
+            bits: 32,
+            channels: 2,
+            sample_rate: 48_000,
+        };
+        drop(handler.audio_init(format));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [ToAudio::Ended]);
+        let old = handler.audio_init(format);
+        assert!(rx.try_recv().is_err(), "the previous session had ended");
+        let new = handler.audio_init(format);
+        drop(old);
+        drop(new);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [ToAudio::Replaced, ToAudio::Ended]
+        );
     }
 
     /// A clock whose master time equals local time plus `offset` ns.

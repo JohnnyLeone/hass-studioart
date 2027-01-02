@@ -127,6 +127,9 @@ impl Playout {
     /// Queue stereo frames (full-scale i32) whose first frame plays at
     /// `timestamp` on the playout's timeline.
     pub fn push_frames(&mut self, timestamp: i64, frames: Vec<[i32; 2]>) {
+        if frames.is_empty() {
+            return;
+        }
         let chunk = Chunk { timestamp, frames };
         if self
             .cursor
@@ -620,5 +623,12 @@ mod tests {
         p.push(us(10.0), S16, &ramp(11, 10));
         p.discard_before(us(12.0));
         assert_eq!(p.queued_frames(), 10);
+    }
+
+    #[test]
+    fn empty_chunks_are_not_queued() {
+        let mut p = Playout::default();
+        p.push(1_000_000, S16, &[]);
+        assert_eq!(p.buffered_until(), None);
     }
 }

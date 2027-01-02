@@ -576,6 +576,123 @@ mod rtsp_tests {
         );
     }
 
+    fn setup(
+        conn: &mut crate::raop::handlers_ap1::RaopConnection,
+        body: plist::Dictionary,
+    ) -> Option<plist::Dictionary> {
+        let mut bytes = Vec::new();
+        plist::to_writer_binary(&mut bytes, &body).unwrap();
+        let response = crate::raop::rtsp::dispatch(conn, &message("SETUP rtsp://a/1", &bytes));
+        let wire = response.get_data();
+        let start = wire.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+        plist::from_bytes(&wire[start..]).ok()
+    }
+
+    fn stream_setup(fields: Vec<(&str, plist::Value)>) -> plist::Dictionary {
+        let stream: plist::Dictionary = fields
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let mut body = plist::Dictionary::new();
+        body.insert("streams".into(), plist::Value::Array(vec![stream.into()]));
+        body
+    }
+
+    fn port(dict: &plist::Dictionary, key: &str) -> u16 {
+        let dict = match dict.get("streams") {
+            Some(streams) => streams.as_array().unwrap()[0].as_dictionary().unwrap(),
+            None => dict,
+        };
+        dict[key].as_unsigned_integer().unwrap() as u16
+    }
+
+    fn paired(server: &RaopServer) -> crate::raop::handlers_ap1::RaopConnection {
+        let addr = "127.0.0.1:7100".parse().unwrap();
+        let mut conn =
+            crate::raop::connection::new_raop_connection(server.shared.clone(), addr, addr);
+        conn.is_ap2 = true;
+        conn.ap2_shared_secret = Some(vec![3; 32]);
+        conn
+    }
+
+    #[tokio::test]
+    async fn unaccepted_side_listeners_close_with_their_connection() {
+        let server = receiver(None);
+        let mut rc_only = plist::Dictionary::new();
+        rc_only.insert("isRemoteControlOnly".into(), true.into());
+        let rc_stream = stream_setup(vec![("type", 130i64.into()), ("seed", 1i64.into())]);
+        for (body, key) in [
+            (
+                plist::Dictionary::from_iter([(
+                    "timingProtocol".to_string(),
+                    plist::Value::from("PTP"),
+                )]),
+                "eventPort",
+            ),
+            (rc_only, "eventPort"),
+            (rc_stream, "dataPort"),
+        ] {
+            let mut conn = paired(&server);
+            let port = port(&setup(&mut conn, body).unwrap(), key);
+            assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+            drop(conn);
+            let mut closed = false;
+            for _ in 0..200 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    closed = true;
+                    break;
+                }
+            }
+            assert!(closed, "{key} listener outlived its connection");
+        }
+    }
+
+    #[tokio::test]
+    async fn implausible_alac_parameters_are_refused() {
+        let server = RaopServer::builder()
+            .timed_delivery(true)
+            .output_sample_rate(48_000)
+            .build(Arc::new(Sink))
+            .unwrap();
+        let mut conn = paired(&server);
+        let key = || ("shk", plist::Value::Data(vec![1; 32]));
+        for (kind, field, value) in [
+            (96i64, "spf", 0x7fff_ffffi64),
+            (96, "spf", 0),
+            (96, "sr", 0),
+            (96, "sr", 1),
+            (103, "spf", 0x7fff_ffff),
+        ] {
+            let mut fields = vec![("type", kind.into()), key(), (field, value.into())];
+            if kind == 103 {
+                fields.push(("audioFormat", 0x0004_0000i64.into()));
+            }
+            assert!(
+                setup(&mut conn, stream_setup(fields)).is_none(),
+                "{kind} {field}={value}"
+            );
+        }
+        // What senders use: 352 frames, and 4096 for buffered ALAC.
+        for (kind, spf) in [(96i64, 352i64), (103, 352), (103, 4096)] {
+            let fields = vec![
+                ("type", kind.into()),
+                key(),
+                ("spf", spf.into()),
+                ("audioFormat", 0x0004_0000i64.into()),
+            ];
+            assert!(setup(&mut conn, stream_setup(fields)).is_some());
+        }
+        // `spf` of a buffered AAC stream does not size an ALAC decoder.
+        let aac = vec![
+            ("type", 103i64.into()),
+            key(),
+            ("spf", 1024i64.into()),
+            ("audioFormat", 0x0040_0000i64.into()),
+        ];
+        assert!(setup(&mut conn, stream_setup(aac)).is_some());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_setup_returns_success_only_for_a_signed_response() {
         let path = "POST /auth-setup";

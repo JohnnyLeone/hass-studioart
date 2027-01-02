@@ -442,13 +442,13 @@ impl Receiver {
             self.stats.packet(seq);
             self.stats.maybe_log(self.reorder.as_ref());
         }
-        self.ensure_session();
-
+        // Authenticate first: a stray datagram must not open a session.
         let Some(alac_data) = decrypt_rtp_chacha(&self.cipher, packet) else {
             debug!("Realtime audio decrypt failed");
             self.stats.decrypt_failed += 1;
             return Vec::new();
         };
+        self.ensure_session();
         let Some(pcm) = self
             .decoder
             .as_mut()
@@ -954,5 +954,48 @@ mod tests {
         let r = rec.lock().unwrap();
         assert_eq!(r.anchors.len(), 2);
         assert_eq!(r.anchors[1], None);
+    }
+
+    #[test]
+    fn unauthenticated_packets_do_not_open_a_session() {
+        use crate::raop::audio_pipeline::{test_alac, test_packet};
+        struct Count(Arc<std::sync::atomic::AtomicUsize>);
+        impl AudioHandler for Count {
+            fn audio_init(&self, _: AudioFormat) -> Box<dyn AudioSession> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::new(Rec(Arc::default()))
+            }
+        }
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = [5u8; 32];
+        let mut rx = Receiver {
+            handler: Arc::new(Count(opened.clone())),
+            output_config: OutputConfig {
+                source_sample_rate: 44_100,
+                samples_per_frame: 352,
+                channels: 2,
+                bit_depth: 16,
+                sample_rate: None,
+                max_channels: None,
+            },
+            cipher: ChaCha20Poly1305::new((&key).into()),
+            decoder: None,
+            resampler: None,
+            src_ch: 2,
+            out_ch: 2,
+            delivery: Delivery {
+                session: None,
+                anchor: None,
+            },
+            reorder: None,
+            stats: RxStats::new(),
+            last_rtp: None,
+        };
+        let now = Instant::now();
+        rx.ingest(&test_packet(&[9; 32], 0, 0, &test_alac(352)), false, now);
+        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 0);
+        rx.ingest(&test_packet(&key, 0, 0, &test_alac(352)), false, now);
+        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rx.last_rtp, Some(0));
     }
 }

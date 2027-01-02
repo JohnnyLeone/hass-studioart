@@ -94,6 +94,7 @@ pub(super) fn new_raop_connection(
         playout_cmd: None,
         realtime_cmd: None,
         event_sender: None,
+        side_tasks: crate::raop::event_channel::SideTasks::default(),
         shared,
     }
 }

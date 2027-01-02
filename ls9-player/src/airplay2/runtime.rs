@@ -22,8 +22,6 @@ use crate::time::unix_us;
 const BLOCK_FRAMES: usize = 1024;
 /// How long a sender's pause keeps the output claimed, as Sendspin's hold.
 pub const HOLD_AFTER_PAUSE: Duration = Duration::from_secs(240);
-/// Wake the speaker this long before claiming the output (measured for
-/// Sendspin's starts: the controller needs it to unmute in time).
 /// A stream whose audio has drained and that sent nothing for this long
 /// is treated as ended (the sender left without a teardown).
 const STREAM_IDLE: Duration = if cfg!(test) {
@@ -31,6 +29,8 @@ const STREAM_IDLE: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+/// Wake the speaker this long before claiming the output (measured for
+/// Sendspin's starts: the controller needs it to unmute in time).
 const WAKE_SETTLE: Duration = Duration::from_millis(400);
 
 pub struct Options {
@@ -96,6 +96,16 @@ fn speaker_name(updates: &Receiver<Update>, wait: Duration) -> Option<String> {
     }
 }
 
+/// Longest receiver name: the 13-byte RAOP prefix and the name share one
+/// 63-byte DNS label.
+const MAX_NAME: usize = 50;
+
+/// The speaker's name plus `suffix`, the name shortened to fit.
+fn suffixed_name(name: &str, suffix: &str) -> String {
+    let room = MAX_NAME.saturating_sub(suffix.len());
+    format!("{}{suffix}", &name[..name.floor_char_boundary(room)])
+}
+
 fn mdns_service(
     instance: &str,
     service: &str,
@@ -141,12 +151,12 @@ where
         (Some(name), _) => name.clone(),
         (None, Some(_)) => speaker_name(&updates, Duration::from_secs(3)).map_or_else(
             || "LS9 AirPlay".into(),
-            |n| format!("{n}{}", options.name_suffix),
+            |n| suffixed_name(&n, &options.name_suffix),
         ),
         (None, None) => "LS9 AirPlay".into(),
     };
     drop(updates);
-    if name.is_empty() || name.len() > 50 {
+    if name.is_empty() || name.len() > MAX_NAME {
         return Err(format!("name must be 1-50 bytes: {name:?}"));
     }
 
@@ -615,6 +625,18 @@ fn audio_loop<F, O, C, M>(
                 ToAudio::Flushed => {
                     timing.finish(&mut playout, "flushed", log);
                 }
+                ToAudio::Replaced => {
+                    // Keep the output, but start the new stream afresh.
+                    timing.finish(&mut playout, "stream replaced", log);
+                    yielded = false;
+                    if priming.is_none() {
+                        pending = None;
+                    }
+                    // A playing output stays up for the new frames; without
+                    // them the idle watchdog releases it.
+                    streaming = player.as_ref().is_some_and(|p| p.state() == State::Playing);
+                    last_frames = Instant::now();
+                }
                 ToAudio::Ended => {
                     priming = None;
                     timing.finish(&mut playout, "stream ends", log);
@@ -778,6 +800,14 @@ fn audio_loop<F, O, C, M>(
         if p.state() == State::Idle {
             priming = None;
             log(&format!("airplay2: playback ended ({:?})", p.last_end()));
+            if streaming {
+                // The output or the focus service failed. Every other end
+                // has cleared `streaming`; reclaiming on the next frames
+                // would repeat the failure for each of them.
+                yielded = true;
+                streaming = false;
+                timing.finish(&mut playout, "output failed", log);
+            }
             player = None;
             paused_since = None;
             paused_by_speaker = false;
@@ -1320,5 +1350,67 @@ mod tests {
                 assert!(RELEASED.load(Ordering::SeqCst));
             },
         );
+    }
+
+    #[test]
+    fn a_long_speaker_name_is_shortened_to_fit() {
+        let suffix = " (ls9-player)";
+        assert_eq!(suffixed_name("Kitchen", suffix), "Kitchen (ls9-player)");
+        let name = suffixed_name(&"ü".repeat(30), suffix);
+        assert!(name.len() <= 50, "{} bytes", name.len());
+        assert!(name.starts_with("üü") && name.ends_with(suffix));
+    }
+
+    #[test]
+    fn a_failed_output_does_not_reclaim_for_the_same_stream() {
+        use crate::fake::Call;
+        static STOP_FAIL: AtomicBool = AtomicBool::new(false);
+        let log = fake::log();
+        let (tx, rx) = mpsc::channel();
+        let (remote, _commands) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            stream(&tx, 600);
+            STOP_FAIL.store(true, Ordering::SeqCst);
+        });
+        audio_loop(
+            &rx,
+            &|| Ok(Serving(FakeFocus::granting(&log))),
+            None,
+            &|| {
+                let mut output = FakeOutput::new(&log);
+                output.fail_write = true;
+                output
+            },
+            None,
+            &remote,
+            DEFAULT_SOURCE,
+            HOLD_AFTER_PAUSE,
+            || STOP_FAIL.load(Ordering::SeqCst),
+            quiet,
+        );
+        sender.join().unwrap();
+        let calls = log.borrow();
+        let claims = calls.iter().filter(|c| matches!(c, Call::Request(_)));
+        assert_eq!(claims.count(), 1, "{calls:?}");
+    }
+
+    #[test]
+    fn a_replacing_stream_does_not_inherit_a_takeover() {
+        use crate::fake::Call;
+        static STOP_REPLACED: AtomicBool = AtomicBool::new(false);
+        let calls = scripted(
+            &STOP_REPLACED,
+            || STOP_REPLACED.load(Ordering::SeqCst),
+            quiet,
+            |tx, events| {
+                stream(tx, 300);
+                events.lock().unwrap().push(Event::FocusLost);
+                stream(tx, 200);
+                tx.send(ToAudio::Replaced).unwrap();
+                stream(tx, 300);
+            },
+        );
+        let claims = calls.iter().filter(|c| matches!(c, Call::Request(_)));
+        assert_eq!(claims.count(), 2, "{calls:?}");
     }
 }

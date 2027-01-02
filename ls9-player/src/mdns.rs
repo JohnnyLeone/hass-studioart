@@ -52,7 +52,7 @@ pub struct Service {
 
 impl Service {
     fn instance_name(&self) -> String {
-        format!("{}.{}", self.instance, self.service)
+        format!("{}.{}", label(&self.instance), self.service)
     }
 }
 
@@ -73,11 +73,16 @@ fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
+/// A label as sent: at most 63 bytes, cut between characters.
+fn label(text: &str) -> &str {
+    &text[..text.floor_char_boundary(63)]
+}
+
 /// Encode a name. The first label of an instance name may contain dots
 /// or spaces, so the caller passes the labels split where it wants.
 fn put_labels(out: &mut Vec<u8>, labels: &[&str]) {
     for label in labels {
-        let bytes = &label.as_bytes()[..label.len().min(63)];
+        let bytes = self::label(label).as_bytes();
         out.push(bytes.len() as u8);
         out.extend_from_slice(bytes);
     }
@@ -197,6 +202,7 @@ fn read_name(packet: &[u8], mut at: usize) -> Option<(String, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut end = None;
     let mut jumps = 0;
+    let mut size = 0;
     loop {
         let len = *packet.get(at)? as usize;
         if len & 0xC0 == 0xC0 {
@@ -215,6 +221,12 @@ fn read_name(packet: &[u8], mut at: usize) -> Option<(String, usize)> {
         if len == 0 {
             let after = end.unwrap_or(at + 1);
             return Some((labels.join(".").to_lowercase(), after));
+        }
+        // DNS names have at most 255 bytes. Without the limit every
+        // compressed question could expand into the whole packet.
+        size += len + 1;
+        if size > 255 {
+            return None;
         }
         let label = packet.get(at + 1..at + 1 + len)?;
         labels.push(String::from_utf8_lossy(label).into_owned());
@@ -568,5 +580,36 @@ mod tests {
         let mut cut = query("x.local", TYPE_A, CLASS_IN);
         cut.truncate(cut.len() - 2);
         assert!(questions(&cut).is_none());
+    }
+
+    #[test]
+    fn names_longer_than_dns_allows_are_rejected() {
+        // One long chain of labels, then many questions pointing at it:
+        // each 6-byte question would expand into the whole chain.
+        let mut q = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for _ in 0..100 {
+            q.push(63);
+            q.extend([b'a'; 63]);
+        }
+        q.extend([0, 0, 1, 0, 1]);
+        assert!(questions(&q).is_none());
+        // A 63-byte instance plus its service is still a valid name.
+        let longest = format!("{}._sendspin._tcp.local", "n".repeat(63));
+        assert!(questions(&query(&longest, TYPE_SRV, CLASS_IN)).is_some());
+    }
+
+    #[test]
+    fn a_long_instance_name_is_cut_between_characters() {
+        let mut s = service();
+        s.instance = format!("{}ü", "n".repeat(62));
+        let r = response(&s, false);
+        let (_, after) = read_name(&r, 12).unwrap();
+        let (advertised, _) = read_name(&r, after + 10).unwrap();
+        assert_eq!(
+            advertised,
+            format!("{}._sendspin._tcp.local", "n".repeat(62))
+        );
+        let q = questions(&query(&advertised, TYPE_SRV, CLASS_IN)).unwrap();
+        assert!(concerns(&s, &q[0]));
     }
 }

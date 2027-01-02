@@ -27,9 +27,9 @@ impl RaopConnection {
         event_channel_cipher: crate::crypto::chacha_transport::EncryptedChannel,
         rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     ) {
-        tokio::spawn(async move {
+        self.side_tasks.spawn(async move {
             if let Ok((stream, addr)) = event_listener.accept().await {
-                tracing::info!(%addr, "RC event channel client connected");
+                tracing::info!(%addr, "Event channel client connected");
                 crate::raop::event_channel::EventChannel::handle_stream(
                     stream,
                     event_channel_cipher,
@@ -493,17 +493,7 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
             }
 
             let sender = crate::raop::event_channel::EventSender::from_tx(tx);
-            tokio::spawn(async move {
-                if let Ok((stream, addr)) = event_listener.accept().await {
-                    tracing::info!(%addr, "Event channel client connected");
-                    crate::raop::event_channel::EventChannel::handle_stream(
-                        stream,
-                        event_channel_cipher,
-                        rx,
-                    )
-                    .await;
-                }
-            });
+            conn.spawn_event_channel(event_listener, event_channel_cipher, rx);
             sender
         };
         conn.event_sender = Some(event_sender);
@@ -533,6 +523,19 @@ fn setup_initial(conn: &mut RaopConnection, dict: &plist::Dictionary) -> Option<
     Some(resp_dict)
 }
 
+/// Largest ALAC frame accepted from SETUP `spf`. Senders use 352 or 4096;
+/// the decoder allocates six buffers of this many samples.
+const MAX_ALAC_FRAME: u64 = 16_384;
+
+/// Report and refuse peer-supplied stream parameters.
+fn refuse_stream(conn: &RaopConnection, why: String) -> Option<()> {
+    tracing::warn!("{why}");
+    conn.shared
+        .handler
+        .on_error(&ShairplayError::Protocol(ProtocolError::InvalidRtsp(why)));
+    None
+}
+
 /// Stream type 96 — realtime ALAC (ChaCha20 per-packet), or legacy AES-CBC ALAC under `video`.
 fn setup_stream_realtime(
     conn: &mut RaopConnection,
@@ -559,6 +562,15 @@ fn setup_stream_realtime(
     let shk = stream0.get("shk").and_then(|v| v.as_data()).unwrap_or(&[]);
 
     if shk.len() == 32 {
+        // `sr` and `spf` come from the peer and size the decoder and resampler.
+        if !(1..=MAX_ALAC_FRAME).contains(&spf)
+            || !(8_000..=192_000).contains(&alac_format.sample_rate)
+        {
+            return refuse_stream(
+                conn,
+                format!("realtime (type 96) SETUP: unsupported sr {sr} or spf {spf}"),
+            );
+        }
         // AP2 realtime ALAC — ChaCha20-Poly1305 per-packet encryption.
         tracing::info!(
             stream_type = 96,
@@ -670,6 +682,17 @@ fn setup_stream_buffered(
     let mut shk_arr = [0u8; 32];
     shk_arr.copy_from_slice(shk);
 
+    let format = AlacFormat::from_audio_format(audio_format as u32);
+    if format.is_some()
+        && let Some(spf) = stream0.get("spf").and_then(|v| v.as_unsigned_integer())
+        && !(1..=MAX_ALAC_FRAME).contains(&spf)
+    {
+        return refuse_stream(
+            conn,
+            format!("buffered (type 103) SETUP: unsupported spf {spf}"),
+        );
+    }
+
     let listener = bind_tcp(bind_addr_for(conn))?;
     let audio_port = listener.local_addr().ok()?.port();
     tracing::info!(audio_port, "Buffered audio TCP port opened");
@@ -680,13 +703,11 @@ fn setup_stream_buffered(
         .get("spf")
         .and_then(|v| v.as_unsigned_integer())
         .unwrap_or(352) as u32;
-    let alac = AlacFormat::from_audio_format(audio_format as u32).map(|f| {
-        crate::raop::buffered_audio::AlacSetup {
-            sample_rate: f.sample_rate,
-            bit_depth: f.bit_depth,
-            channels: f.channels,
-            samples_per_frame: spf,
-        }
+    let alac = format.map(|f| crate::raop::buffered_audio::AlacSetup {
+        sample_rate: f.sample_rate,
+        bit_depth: f.bit_depth,
+        channels: f.channels,
+        samples_per_frame: spf,
     });
     let output_config = crate::raop::buffered_audio::OutputConfig {
         sample_rate: conn.shared.output_sample_rate,
@@ -727,7 +748,7 @@ fn setup_stream_rc(
         let data_port = data_listener.local_addr().ok()?.port();
         tracing::debug!(data_port, "RC data channel opened");
 
-        tokio::spawn(async move {
+        conn.side_tasks.spawn(async move {
             if let Ok((_, addr)) = data_listener.accept().await {
                 tracing::info!(%addr, "RC data channel client connected");
             }
