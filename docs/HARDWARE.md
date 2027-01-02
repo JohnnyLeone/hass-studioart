@@ -2685,9 +2685,11 @@ payload  back to back; on the A100 directly after the table (byte 192),
          on the Invoke image from byte 640
 ```
 
-With that layout, both A100 regions pass their CRC32, and the image's
-`bootimgs` matches the live `mtd7` byte for byte. The A100 image writes only
-two regions.
+Both declared A100 payloads pass CRC32 and match the corresponding
+prefixes of the saved partitions. The sizes below are partition capacities.
+The `bootimgs` payload ends at `0x840200` within `mtd7`. The remaining
+bytes include 1,532 bytes other than `0xff` on this unit. Keep the
+[complete per-device backups](LS9_USERSPACE.md#backup-inventory).
 
 | Region | NAND block | Offset | Size |
 |---|---:|---:|---:|

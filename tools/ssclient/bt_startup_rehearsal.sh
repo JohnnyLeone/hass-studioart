@@ -18,11 +18,15 @@ mark "simulated LibreEnv"
 sleep 3 || exit 1
 mark "simulated luci_service"
 status=0
-"${0%/*}/check" --supervise || status=$?
-case "$status" in
-    0) mark "stock verified before simulated MessageBoxHandler" ;;
-    10) mark "restore required" ;;
-    124) mark "checker timed out" ;;
+report=$("${0%/*}/check" --supervise) || status=$?
+printf '%s\n' "$report"
+# p3957 ash returns zero for an empty executable. Require the supervisor's
+# matching report as well as a successful exit before proceeding.
+case "$status:$report" in
+    "0:rehearsal check=stock probe_ms="[12][0-9][0-9][0-9]" elapsed_ms="2[0-4][0-9][0-9])
+        mark "stock verified before simulated MessageBoxHandler" ;;
+    "10:rehearsal check=disabled "*) mark "restore required" ;;
+    "124:rehearsal check=timeout "*) mark "checker timed out" ;;
     *) mark "unknown result ($status)"; exit 1 ;;
 esac
 exit "$status"

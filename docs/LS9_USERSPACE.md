@@ -164,6 +164,74 @@ automatic rootfs rollback. The [stock updater](HARDWARE.md#stock-update-path-bsl
 in `mtd11` only installs files staged beforehand. The [network update](HARDWARE.md#shared-firmware-container)
 contains boot and rootfs regions and cannot restore a whole speaker.
 
+The [coverage check](../tests/test_ls9_bt_lifecycle.py) compares both
+declared p3957 update payloads against the saved partitions. The
+`0x840200` bytes of `bootimgs` match the beginning of A. The remainder
+of A contains 1,532 bytes other than erased fill. Their purpose is
+unknown. B differs and has no separate region in this update. The
+`0x17f3000` bytes of `rootfs` match the beginning of `mtd9` and the
+remaining bytes there are all `0xff`. A fresh check through the A100's
+read-only nodes matched the saved map and all four full data areas
+(`mtd7`, `mtd8`, `mtd9`, `mtd12`). These checks establish backup
+identity only. The updater's treatment of padding remains unknown.
+
+## Diskless ARM boot and recovery rehearsal
+
+The [QEMU test](../tests/ls9_ramboot.sh) builds two independent
+initramfs archives for the ARM `virt` machine. They share an Alpine
+ARMv7 kernel and static BusyBox. Neither archive contains speaker
+firmware. **Do not install these images on an A100.**
+
+The trial runs the [supervisor rehearsal](LS9_BT_ROLLBACK.md#startup-supervisor-rehearsal)
+from PID 1 with synthetic Binder and no disk, SSH, LUCI or network.
+The external test harness gives it one boot and a 12-second deadline.
+Only the exact successful decision sequence and clean guest power-down
+count as success. QEMU can return zero after a guest panic. The monitor
+starts a separate guest on failure. Its minimal recovery image proves
+that a separate PID 1 can start and power off without the trial files.
+It performs no settings or firmware restore.
+
+| Guest fault | Expected result |
+|---|---|
+| Stock mode 3 | Decision 0 and clean shutdown, no recovery |
+| Disabled mode, stuck reader or missing checker | Decision 10, 124 or 1, then recovery |
+| Missing init or panic after a success message | Recovery even if QEMU exits zero |
+| Hang before or after a successful check | External timeout and recovery |
+
+To reproduce, use a fresh staging directory and an empty output
+directory. Build the guest files in an ephemeral ARM container.
+
+```sh
+STAGE=$(mktemp -d)
+OUT=$(mktemp -d)
+cp tests/ls9_ramboot.sh tools/ssclient/bt_startup_rehearsal.sh "$STAGE/"
+docker run --rm --platform linux/arm/v7 -v "$STAGE:/out" \
+  -v "$PWD/tools/ssclient:/src/tools/ssclient:ro" \
+  -v "$PWD/tests/ls9_bt_boot.c:/src/tests/ls9_bt_boot.c:ro" alpine:3.25 sh -ec '
+  apk add --no-cache --no-scripts linux-virt busybox-static build-base linux-headers
+  cp /boot/vmlinuz-virt /out/vmlinuz
+  cp /bin/busybox.static /out/busybox
+  gcc -std=c11 -static -O2 -Wall -Wextra -Werror /src/tests/ls9_bt_boot.c -o /out/check'
+```
+
+Use an existing Linux image with QEMU system emulation for ARM,
+BusyBox shell tools, cpio and gzip. The local run used QEMU 10.0.0,
+Linux 7.3.11-0-virt and a Cortex-A15 virtual CPU.
+
+```sh
+docker run --rm --network none --read-only --tmpfs /tmp:size=48m \
+  --cap-drop=ALL -v "$STAGE:/test:ro" -v "$OUT:/out" -w /test \
+  --entrypoint /bin/sh owrt-qemu:latest /test/ls9_ramboot.sh
+(cd "$OUT/qemu-virt" && shasum -a 256 -c SHA256SUMS)
+```
+
+The monitor runs **outside** the guest. The A100 has no demonstrated
+equivalent that can select a known-good environment if Linux or PID 1
+fails. Both stock slots reference the same root filesystem. Preserve
+both slots and that filesystem. Before any hardware trial, demonstrate
+an independent, supported RAM boot on matching hardware that can read
+the original partitions with the installed userspace unavailable.
+
 ## Closed-speaker recovery checks
 
 The [local settings reader](LS9_BT_ROLLBACK.md#local-recovery-without-luci)
