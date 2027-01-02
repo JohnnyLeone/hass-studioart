@@ -212,7 +212,7 @@
     },
     "unpair_speaker": {
       "name": "Unpair partner speaker",
-      "description": "Unpair a Kleernet partner speaker. Leave the serial empty to unpair the speaker that is currently paired.",
+      "description": "Unpair a Kleernet partner speaker. Leave the serial empty to unpair the speaker that is currently paired. A B100 subwoofer is only unpaired when you give its serial.",
       "fields": {
         "entry_id": {
           "name": "Device",
@@ -220,7 +220,7 @@
         },
         "serial": {
           "name": "Serial number",
-          "description": "Serial of the partner to unpair. Only needed if several partners are paired; otherwise it is read from the speaker."
+          "description": "Serial of the partner to unpair. Needed for a B100 subwoofer or if several speakers are paired; otherwise it is read from the speaker."
         }
       }
     }
@@ -246,6 +246,9 @@
     },
     "unpair_several_partners": {
       "message": "Several partner speakers are paired ({paired}). Pass a serial number to choose one."
+    },
+    "unpair_b100_needs_serial": {
+      "message": "No partner speaker is paired. To unpair the B100 subwoofer ({paired}), pass its serial number."
     },
     "unpair_no_partner": {
       "message": "No partner speaker is paired to this speaker."
