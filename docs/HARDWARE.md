@@ -1997,9 +1997,10 @@ either message.
 ### Source handover
 
 The LS9 has one ALSA output (`hw:0,0`, 48 kHz, S32_LE, 2 channels, one
-substream). The renderers (`airplay_v2`, `spotifySingleSpk`, `LibreDmr`,
-Cast) play through `AudioTrack`; the PCM is open only while one plays
-(later live checks found it closed while idle, see
+substream). `airplay_v2` opens the ALSA `default` device itself with
+`snd_pcm_open`. `spotifySingleSpk` uses `AudioTrack` and `LibreDmr` uses
+`MediaPlayer`, both served by `mediaserver`. The PCM is open only while
+one plays (later live checks found it closed while idle, see
 [LS9_SOURCES](LS9_SOURCES.md)). The
 controller decides the handover:
 
@@ -2076,8 +2077,9 @@ that every renderer uses: `airplay_v2`, both Spotify builds, `LibreDmr`,
 | | 2 | `DisconnectMySource(listener)` |
 | | 3 | `NotifyPlaybackStopped()` |
 | | 4 | `UpdatePlayerState(listener, state)`, state 0/1/2 as in `Play Status` |
-| | 5, 6 | Two calls taking two integers (`UpdatePlayerState(sourcetype, state)` and `DDMSVolumeChangeFromClient`, order not confirmed) |
-| `ISourceSwitchListener` (implemented by the renderer) | 1 | No argument. Probably "stop, you lost the output" |
+| | 5 | `UpdatePlayerState(sourcetype, state)` |
+| | 6 | `DDMSVolumeChangeFromClient(int, int)` |
+| `ISourceSwitchListener` (implemented by the renderer) | 1 | `OnSourceSwitchEvent()`, no argument: stop, you lost the output |
 | | 2 | `OnPlayControlEvent(text)`: play, pause, next, previous from the keys or app |
 | | 3 | `OnVolumeChangeEvent(text)` |
 | | 5 | Two strings, not yet named |
@@ -2087,8 +2089,8 @@ Unlike stock Android interfaces, neither interface uses an interface token.
 
 `PlayMySource` leads to the `isAllowed` path in `mediaserver`, which sends
 `IsAllowedRequest` to the controller and stops the current source before it
-returns. The renderers play through Android's `AudioTrack` (AudioFlinger in
-`mediaserver`, with `libtinyalsa` below it). `/dev/binder` is world-writable
+returns. Spotify plays through Android's `AudioTrack` (AudioFlinger in
+`mediaserver`, with `libtinyalsa` below it). `airplay_v2` uses ALSA directly. `/dev/binder` is world-writable
 on the LS9.
 
 **What this means for a Sendspin player.** A small program on the LS9 would:
@@ -2172,7 +2174,7 @@ Behind the two container regions, each file carries a tail:
 - `FENV.bin`,
 - a ZIP of the web pages,
 - a **`SPLT` trailer** that indexes them as pairs of offset and size: host
-  image, `FENV`, an unused slot, web ZIP.
+  image, `FENV`, BSL (empty in all three images), web ZIP.
 
 | Model | Controller image | Load address | Initial SP | Reset |
 |---|---|---|---|---|
@@ -2699,8 +2701,8 @@ Invoke image to an A100.**
 
 ### Shared boot signing
 
-Marvell boot objects start with `01000000 37c2xx13`, a size word and a 32-byte
-field. That field stays fixed while the code after it changes between builds,
+Marvell boot objects start with `01000000 37c2xx13`, a word that is constant
+per object type (`1` or `0xb033`, so not a size) and a 32-byte field. That field stays fixed while the code after it changes between builds,
 so it is probably a key identifier.
 
 | A100 location | Same 44-byte header as | 32-byte field starts |
@@ -2728,8 +2730,9 @@ and a search for known formats (zImage, uImage, gzip, Android boot, FDT).
 | First stage (`bcm_erom`, key `6eafe7a1…`) | `mtd1` | uniform after its first 4 KiB | A boot descriptor table at `0x200` lists offset and size of each following stage (`0x3400`/`0x6C00`, `0xA000`/`0x6800`, …). Two descriptor blocks at `0x400` and `0x800` each hold a 32-byte digest |
 | Loader stage (`9d8cfdf8…`, 16 copies) | `mtd1` | chi-square 256 | header only |
 | `drm_erom` (`1abbb0b9…`) | `mtd1` | chi-square 269 | header only |
-| Post-bootloader (U-Boot, `683db813…`) | `mtd2` | uniform up to its fill bytes (256 KiB) | header only |
+| Post-bootloader (U-Boot, `683db813…`) | `mtd2` | uniform up to about `0x3C44C`, then zeros and 14 KiB of further uniform data | header only |
 | Kernel (`683db813…`) | `mtd7` at `0x20000` | chi-square **255** over 4.85 MB, neighbour correlation −0.0009 | header only |
+| Trusted components | `mtd5` | chi-square 262 over 1.1 MiB | a different header (`dec00204`) |
 | Initrd | `mtd7` at `0x4E0000` | plain gzip (chi-square 111 413) | **no signed-object header** |
 | Image table | `mtd7` at `0x0` | — | Kernel load address `0x02008000`, object and initrd sizes, initrd load address and the command line including `root=/dev/mtdblock9 rootfstype=squashfs rw root_part_name=rootfs init=/sbin/init` |
 
@@ -2739,8 +2742,8 @@ The [offline boot replay](LS9_BT_ROLLBACK.md#offline-ls9-boot-replay)
 checks the three initrd inventories and the root filesystem's
 `/sbin/init` symlink.
 
-Every code stage, U-Boot and the kernel included, is encrypted, and each
-carries the signed-object header with its key identifier. A self-built kernel
+Every code stage, U-Boot and the kernel included, appears encrypted, and each
+carries the same object header with its presumed key identifier. A self-built kernel
 the stock chain accepts would need the encryption key (inside the SoC) and the
 signing key (Marvell or Libre). U-Boot cannot be analysed statically either,
 because it is encrypted. Its behaviour, including whether its RAM boot
@@ -2751,8 +2754,46 @@ the running speaker's RAM.
 The initrd and the image table sit outside the signed kernel object and are
 not encrypted. The table holds no digest. Whether the encrypted kernel object
 carries a hash of them is unknown, and testing it would mean writing `mtd7`,
-which needs proven USB recovery first. They would control early userspace and
-kernel parameters, not the kernel itself.
+which needs proven USB recovery first.
+
+Neither is likely to control early userspace. The stored initrd looks like
+a leftover Marvell upgrade environment with a 2.6.35 module and no `/init`.
+The running kernel's command line differs from the stored one: it adds
+`console=ttyUSB0`, replaces the `mtdparts` layout (stored: 1 MiB `fw_stat`
+and no environment partitions) and names an initrd of `0x13a9d4` bytes at
+`0x2a00000`. The stored gzip stream is `0x345348` bytes and the header
+words after that size are `0x400000` and `0x1c08000`. Something before
+Linux, presumably the bootloader, rewrites or replaces these values. The
+plain partition table inside `mtd1` at `0x1F000` has the same older layout
+as the header.
+
+The kit's RAM-boot kernel `81_IMAGE` is an ordinary unencrypted uImage
+(`Linux-3.8.13-mrvl`). That supports unsigned RAM boot on the comparison
+platform only.
+
+### Stock update path (BSL)
+
+`mtd11` (`bsl`) is a plain SquashFS dated 2020-12-09. It holds the stock
+offline updater, which was not exercised here.
+
+1. `library_fw_update.so` checks each container region's CRC32, copies the
+   regions to `/lsync/images/` and marks `fw_stat` (`mtd12`) as update
+   required. Its RSA check (`ShaRSAVerify`) is called only from the Cast
+   package verification.
+2. When `bsl` boots, `/etc/init.d/rcS` mounts `mtdblock16` and
+   `mtdblock10` and starts `/bin/bsl`. It writes each listed file to the
+   named partition without any signature or checksum check of its own.
+3. On success `bsl` sets the post-update word at `fw_stat` offset `0x18`
+   and reboots. `firstboot` then runs `copy_firmware`. If staged data
+   exists in `/system/chrome/app_rwdata`, it removes `/lsync/FENV.bin`,
+   `/lsync/web` and other directories before copying the new ones.
+4. On failure `bsl` records the error in `fw_stat` and exits without
+   rebooting. Its `inittab` keeps a shell on the console.
+
+The saved `fw_stat` lists `bootimgs` and `rootfs`. No userspace file names
+`bootimgs_B`, and `mtd3` and `mtd6` are erased. How the bootloader selects
+`bsl` is hidden in its encrypted code. `bsl` is an installer for staged
+files. It has no stored fallback image and no known external trigger.
 
 ### What this means for recovery
 
@@ -2891,7 +2932,12 @@ obstructed by the service plug. Do not use it as an LS9 boot button.
   single local subscriber, and two more passed after the controlled
   reproduction on the same Linux boot.
 
-This sequence is consistent with the [delayed V44 factory reset](A100_BOOT.md#recovery-paths).
+An earlier press on 2026-12-23, held for ten seconds while power was
+connected, ended differently. The controller's name and Loudness setting
+returned to defaults, but the LS9 rejoined Wi-Fi with its old name. The
+cause of that difference is unknown.
+
+The 2026-12-31 sequence is consistent with the [delayed V44 factory reset](A100_BOOT.md#recovery-paths).
 The cable gap hid the initial reset cause. Neither the factory command
 nor a boot-ROM USB device was captured. A normal handshake does not
 establish that settings survived. No boot image was transferred.
@@ -2907,7 +2953,10 @@ body = repeated [item id][value bytes]\0
 
 Its CRC verifies. It holds factory values for 254 `LibreEnv` items, with the
 same IDs as the live store (`0x10` `hostpresent`, `0x61` `HOST_BAUDRATE` and
-so on). The raw `fenv` partition on this unit is erased.
+so on). The raw `fenv` partition on this unit is erased. The file matches
+the template in the A100 update image. If it cannot be opened, `LibreEnv`
+falls back to `/caldata/FENV.bin` in the root filesystem, which sets
+`hostpresent` to 0 and would disable the controller link.
 
 ### GPL and kernel source
 
@@ -2934,9 +2983,8 @@ Two limits remain. The kernel in the A100's `bootimgs` carries the same
 signed-object header as the post-bootloader, so the boot chain probably checks
 it. A self-built kernel would then only run if U-Boot boots unsigned images
 from RAM, as the Invoke kit's `79_IMAGE` script does with `bootm`. And the
-LS9's userland (`luci_service`, AirPlay, Cast) is closed. For an open speaker,
-replacing the controller while keeping the LS9 firmware stays the shorter
-route.
+LS9's userland (`luci_service`, AirPlay, Cast) is closed. The current plan
+keeps both and adds [software on stock LS9 Linux](LS9_USERSPACE.md).
 
 ## Open firmware options
 
@@ -3025,7 +3073,7 @@ run next to the stock renderers. Checked on 2026-12-20:
 | Official armv7 build of `sendspin-cli` 1.0.1 | Does not run on the LS9. It needs glibc 2.38 and `GLIBCXX_3.4.32` and links Avahi, PortAudio, PulseAudio and PipeWire. The LS9 has glibc 2.27, LLVM `libc++` for the framework and kernel 3.8.13 |
 | Custom build | Possible. `sendspin-cpp-cli` can be built ALSA-only (`SENDSPIN_CLI_WITH_PORTAUDIO/PULSE/PIPEWIRE=OFF`), mDNS is optional and `-s host` connects out without it. A fully static musl build avoids the library mismatch. Kernel 3.8 has no `getrandom`, so its crypto needs a `/dev/urandom` fallback |
 | Hardware | Cortex-A7 with NEON, hard-float, about 117 MB free RAM, 32 MB `/tmp`, about 47 MB free on `/lsync` |
-| Audio output | One PCM (`hw:0,0`, 48 kHz S32_LE stereo, one substream). The stock renderers play through `AudioTrack`; the PCM is closed while idle |
+| Audio output | One PCM (`hw:0,0`, 48 kHz S32_LE stereo, one substream). `airplay_v2` opens ALSA directly and Spotify uses `AudioTrack`; the PCM is closed while idle |
 | Output focus | The `libre.sourceswitch` Binder service ([Source handover](#source-handover)). A network client cannot request it (status 3) |
 | Volume and partner | The controller sets the volume; the LS9's ALSA level is fixed. A Kleernet partner follows automatically because all audio passes through the controller's DSP |
 | Start at boot | No unconditional boot hook on a writable partition (see below). Start it after each boot, or through Cast's process list when Cast is enabled |
@@ -3098,7 +3146,7 @@ mounted read-write as yaffs2:
 
 | Mount | MTD | Size | Contents | Links into it |
 |---|---|---|---|---|
-| `/factory_setting` | `mtdblock4` | 5 MB | Serial, client certificate, PlayReady store | `/factory` |
+| `/factory_setting` | `mtdblock4` | 5 MB | Scripts expect a serial, client certificate and PlayReady store. The saved copy holds only two MAC address files | `/factory` |
 | `/system/chrome` | `mtdblock10` ("app") | 125 MB, 53 MB free | Google Cast: `cast_cli`, `cast_shell`, `process_manager`, `process.json` | `/chrome` |
 | `/lsync` | `mtdblock16` ("localstorage") | 49 MB, 47 MB free | Libre settings and data | `/data` → `/lsync/data1`, `/config`, `/marvell` |
 

@@ -135,10 +135,20 @@ saved file's checksum.
 
 | Local evidence | Contents |
 |---|---|
-| Checksums verified | `mtd0–3` (block 0 and bootloaders), `mtd5–6` (trusted components), `mtd7` (boot image), `mtd11` (BSL) and a separate `lsync_FENV.bin` |
+| Checksums verified | `mtd0–3` (block 0 and bootloaders), `mtd5–6` (trusted components), `mtd7` (boot image), `mtd11` ([BSL updater](HARDWARE.md#stock-update-path-bsl)) and a separate `lsync_FENV.bin` |
 | New copies verified | `mtd8` bootimgs_B (10 MiB), `mtd9` rootfs (40 MiB), `mtd12` fw_stat (128 KiB) |
-| Earlier files outside both manifests | `mtd4` (factory settings), `mtd13–15` (environment) |
+| Earlier files outside both manifests | `mtd4` (factory settings), `mtd13–15` (environment), read on 2026-08-04 |
 | Missing live partition copies | `mtd10` app and `mtd16` localstorage, both mounted read-write as YAFFS2 |
+
+All 13 manifest entries still verified on 2027-01-02. The copies of
+`mtd3`, `mtd6`, `mtd13` and `mtd14` are entirely erased. The environment
+copies predate the [factory reset of 2026-12-31](HARDWARE.md#a100-rear-button),
+whose handler erases `cenv` and `senv`, so treat them as stale. A
+`mtd10` copy read in August 2026 is no longer present.
+
+Raw copies of the three YAFFS2 partitions omit the spare bytes, where
+YAFFS2 normally keeps its tags on 2 KiB pages. Keep a file-level archive
+of `/lsync`, `/system/chrome` and `/factory_setting` as well.
 
 All 25,110,927 bytes of the SquashFS 4 filesystem matched the private
 `83_IMAGE_NETWORK` at offset `0x8402C0`. The comparison excludes partition
@@ -150,7 +160,8 @@ counters were unavailable. No NAND restore or alternate slot boot was tested.
 
 The 256 MiB `mtd17` device overlaps the partitions. The partition map
 shows two boot image slots and one 40 MiB root filesystem. There is no verified
-automatic rootfs rollback. The [network update](HARDWARE.md#shared-firmware-container)
+automatic rootfs rollback. The [stock updater](HARDWARE.md#stock-update-path-bsl)
+in `mtd11` only installs files staged beforehand. The [network update](HARDWARE.md#shared-firmware-container)
 contains boot and rootfs regions and cannot restore a whole speaker.
 
 ## Closed-speaker recovery checks

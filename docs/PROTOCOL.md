@@ -496,6 +496,9 @@ against `LibreEnv`, the on-device property store:
 - `WRITE_<name>,<value>` → sets the item (via `SetEnvItemByName`), then replies
   with the read-back `<name>:<value>`. The payload is split on the **first
   comma**. On failure either verb replies with **status byte `2`** (error).
+  Writing the value already stored also gives status `2`, because `LibreEnv`
+  returns 1 for an unchanged value. The read-back comes from `LibreEnv`'s RAM
+  copy and does not prove the flash write succeeded.
 
 The property namespace is **255 named items** (the full `LibreEnv` name table).
 That turns `0xD0` into a broad, low-effort monitoring surface over the channel
@@ -532,8 +535,9 @@ issue; `--show-secrets` opts back in. Writing network- or boot-critical items
 `--force`. Some items only take effect after a service or speaker restart, so a
 successful read-back is not proof the change is live.
 
-**Where the values live, and how the name table was verified.** The store is the
-`fenv` / `cenv` / `senv` MTD partitions — note these do *not* appear in the
+**Where the values live, and how the name table was verified.** Defaults come
+from `/lsync/FENV.bin`. Overrides live in the `cenv` / `senv` MTD partitions —
+note these and `fenv` do *not* appear in the
 firmware's own `mtdparts`; a real A100 has 18 partitions, not 14. Each is a
 sequence of **2048-byte slots**:
 
