@@ -893,3 +893,119 @@ async def test_plain_media_and_unclear_matches_play_here(hass, client, entry):
     hass.states.async_set(renamed, "playing")
     calls = await _play_media(hass, player, announce=True)
     assert [c["entity_id"] for c in calls] == [ma]
+
+
+# -- state after errors and restarts -----------------------------------------
+
+
+async def _mute(hass, entity_id, muted):
+    await hass.services.async_call(
+        "media_player",
+        "volume_mute",
+        {"entity_id": entity_id, "is_volume_muted": muted},
+        blocking=True,
+    )
+
+
+async def test_mute_and_unmute_restore_the_volume(hass, client, entry):
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    client.async_get_state.return_value = make_state(volume=0)
+    await _mute(hass, player, True)
+    client.set_volume.assert_awaited_once_with(0)
+    assert hass.states.get(player).attributes["is_volume_muted"] is True
+    await _mute(hass, player, False)
+    client.set_volume.assert_awaited_with(30)
+
+
+async def test_unmute_leaves_an_unmuted_speaker_alone(hass, client, entry):
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    await _mute(hass, player, False)
+    client.set_volume.assert_not_awaited()
+
+
+async def test_bass_boost_fallback_keeps_the_last_readback(hass, client, entry):
+    client.async_get_state.return_value = make_state(bass_boost=True)
+    await _setup(hass, entry)
+    switch = _entity_id(hass, "switch", "bassboost")
+    client.async_get_state.return_value = make_state(bass_boost=None)
+    await entry.runtime_data.async_refresh()
+    state = hass.states.get(switch)
+    assert state.state == "on"
+    assert state.attributes["assumed_state"] is True
+
+
+async def test_battery_level_survives_a_restart_without_reading(hass, client, entry):
+    await _setup(hass, entry)
+    battery = _entity_id(hass, "sensor", "paired_battery")
+    client.async_get_state.return_value = make_state(paired=[])
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(battery).state == STATE_UNAVAILABLE
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    client.async_get_state.return_value = make_state(
+        paired=[{**PARTNER, "battery": 254}]
+    )
+    await entry.runtime_data.async_refresh()
+    state = hass.states.get(battery)
+    assert state.state == "80"
+    assert state.attributes["soc_is_last_known"] is True
+
+
+async def test_push_does_not_hide_a_failed_poll(hass, client, entry):
+    """The event port can stay up while the control port is gone."""
+    await _setup(hass, entry)
+    coordinator = entry.runtime_data
+    battery = _entity_id(hass, "sensor", "battery")
+    push = client.start_events.call_args.args[0]
+    client.async_get_state.side_effect = RevoxError("down")
+    await coordinator.async_refresh()
+    assert hass.states.get(battery).state == STATE_UNAVAILABLE
+
+    push({"wifi_signal_dbm": -67})
+    assert not coordinator.last_update_success
+    assert hass.states.get(battery).state == STATE_UNAVAILABLE
+
+    client.async_get_state.side_effect = None
+    await coordinator.async_refresh()
+    assert hass.states.get(battery).state == "64"
+
+
+async def test_push_updates_state_and_confirms_with_a_poll(hass, client, entry):
+    await _setup(hass, entry)
+    push = client.start_events.call_args.args[0]
+    client.async_get_state.return_value = make_state(volume=40, source=25)
+    push({"volume": 40, "_activity": True})
+    player = _entity_id(hass, "media_player", "media_player")
+    assert hass.states.get(player).attributes["volume_level"] == 0.4
+    await hass.async_block_till_done()
+    assert hass.states.get(player).attributes["source"] == "Analog IN"
+
+
+async def test_failed_play_restores_the_real_state(hass, client, entry):
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    client.play.side_effect = RevoxError("down")
+    with pytest.raises(HomeAssistantError):
+        await _media_player_call(hass, player, "media_play")
+    assert hass.states.get(player).state == "idle"
+
+
+async def test_diagnostics_redact_identity(hass, client, entry):
+    client.async_get_state.return_value = make_state(
+        raw={"device": {"Name": "Buero1", "IP": HOST, "SN": SERIAL, "SSID": "mynet"}}
+    )
+    await _setup(hass, entry)
+    text = str(await async_get_config_entry_diagnostics(hass, entry))
+    for private in ("Buero", HOST, SERIAL, PARTNER["ID"], "mynet", "AA:BB"):
+        assert private not in text
+
+
+async def test_quick_unmute_before_readback_still_restores(hass, client, entry):
+    await _setup(hass, entry)
+    player = _entity_id(hass, "media_player", "media_player")
+    await entry.runtime_data.async_request_refresh()  # next refresh is deferred
+    await _mute(hass, player, True)
+    await _mute(hass, player, False)
+    assert [c.args[0] for c in client.set_volume.await_args_list] == [0, 30]

@@ -962,3 +962,141 @@ def test_speaker_partner_is_found_by_type_next_to_a_b100(api):
     two = api.RevoxState(paired=[speaker, {**speaker, "ID": "STEST0002"}, sub])
     assert two.paired_speaker is speaker
     assert two.unpair_speaker_target is None
+
+
+# -- connection failures and malformed replies -------------------------------
+
+
+class _FakeSpeaker:
+    """Answers control-port gets from a table; ``None`` closes the connection."""
+
+    def __init__(self, api, replies):
+        self.api = api
+        self.replies = replies
+        self.reader = asyncio.StreamReader()
+
+    def write(self, data):
+        group, cmd = int.from_bytes(data[2:4], "big"), data[4]
+        reply = self.replies.get((group, cmd), b"")
+        if reply is None:
+            self.reader.feed_eof()
+        elif isinstance(reply, Exception):
+            self.reader.set_exception(reply)
+        else:
+            self.reader.feed_data(self.api._build_frame(group, cmd + 1, reply))
+
+    async def drain(self):
+        pass
+
+
+def _speaker_client(api, **over):
+    replies = {
+        (2, 0x37): json.dumps(DEV).encode(),
+        (2, 0x3C): json.dumps(PLAY).encode(),
+        (3, 0x03): json.dumps(MULTI).encode(),
+        (3, 0x56): json.dumps(KLEER).encode(),
+        (2, 0x8D): json.dumps(TIMER).encode(),
+    }
+    keys = {"dev": (2, 0x37), "play": (2, 0x3C), "multi": (3, 0x03)}
+    replies.update({keys[k]: v for k, v in over.items()})
+    speaker = _FakeSpeaker(api, replies)
+    client = _client(api)
+    client._open = AsyncMock(return_value=(speaker.reader, speaker))
+    client._close = AsyncMock()
+    return client
+
+
+def test_full_poll_against_fake_speaker(api):
+    async def run():
+        return await _speaker_client(api).async_get_state()
+
+    assert asyncio.run(run()).serial == DEV["SN"]
+
+
+@pytest.mark.parametrize("failure", [None, ConnectionResetError("reset")])
+@pytest.mark.parametrize("which", ["dev", "play"])
+def test_connection_lost_during_poll_is_a_revox_error(api, which, failure):
+    async def run():
+        client = _speaker_client(api, **{which: failure})
+        with pytest.raises(api.RevoxError):
+            await client.async_get_state()
+        client._close.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reply", [b"", b'{"Name":"trunc', b"[]"])
+def test_unreadable_device_status_fails_the_poll(api, reply):
+    """An empty first poll would key every entity on the host, not the serial."""
+
+    async def run():
+        with pytest.raises(api.RevoxError):
+            await _speaker_client(api, dev=reply).async_get_state()
+
+    asyncio.run(run())
+
+
+def test_non_object_optional_reply_is_ignored(api):
+    async def run():
+        return await _speaker_client(api, multi=b"[]").async_get_state()
+
+    state = asyncio.run(run())
+    assert state.paired == [] and state.serial == DEV["SN"]
+
+
+def test_reset_while_awaiting_ack_is_not_an_error(api):
+    async def run():
+        reader = asyncio.StreamReader()
+        reader.set_exception(ConnectionResetError("reset"))
+        client = _client(api)
+        client._open = AsyncMock(return_value=(reader, Mock(drain=AsyncMock())))
+        client._close = AsyncMock()
+        await client.restart()
+        client._close.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_failed_command_write_is_a_revox_error(api):
+    async def run():
+        client = _client(api)
+        writer = Mock(drain=AsyncMock(side_effect=ConnectionResetError("reset")))
+        client._open = AsyncMock(return_value=(asyncio.StreamReader(), writer))
+        client._close = AsyncMock()
+        with pytest.raises(api.RevoxError):
+            await client.play()
+        client._close.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_event_loop_survives_an_undecodable_push(api):
+    client = _client(api)
+    received = []
+    client._event_callback = received.append
+    client._close = AsyncMock()
+
+    async def run():
+        reader = asyncio.StreamReader()
+        reader.feed_data(_luci_frame(0x2A, b"[]"))
+        reader.feed_data(_luci_frame(0x2A, b'{"Window CONTENTS":{"PlayState":[]}}'))
+        reader.feed_data(_luci_frame(0x40, b"33"))
+        client._open = AsyncMock(return_value=(reader, Mock(drain=AsyncMock())))
+        task = asyncio.ensure_future(client._event_loop())
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if task.done() or any("volume" in p for p in received):
+                break
+        alive = not task.done()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return alive
+
+    assert asyncio.run(run())
+    assert received[-1] == {"volume": 33, "_activity": True}
+
+
+def test_speaker_inactive_does_not_select_the_old_source(api):
+    """SPEAKER_INACTIVE,4 names the source being left (docs/HARDWARE.md)."""
+    client = _client(api)
+    assert client._parse_event(0x46, b"SPEAKER_INACTIVE,4") == {"_activity": True}

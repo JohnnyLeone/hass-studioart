@@ -97,6 +97,7 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
         super().__init__(coordinator, "media_player")
         self._last_source: str | None = None
         self._volume_before_mute: int | None = None
+        self._mute_pending_until = 0.0  # muted, readback not seen yet
         # optimistic state shown after a play/pause command until the device
         # confirms it (push or poll) or the deadline passes — streaming
         # sources can take a few seconds to actually transition
@@ -126,6 +127,8 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
         # change made elsewhere (e.g. pause in the app) shows immediately.
         if self._pending_state == self._actual_state():
             self._pending_state = None
+        if self.is_volume_muted:
+            self._mute_pending_until = 0.0
         super()._handle_coordinator_update()
 
     @property
@@ -239,12 +242,21 @@ class RevoxMediaPlayer(RevoxEntity, MediaPlayerEntity):
         if mute:
             if st and st.volume:
                 self._volume_before_mute = st.volume
-            await self.coordinator.async_command(self.coordinator.client.set_volume(0))
-        else:
+            self._mute_pending_until = time.monotonic() + PENDING_STATE_SECONDS
+            try:
+                await self.coordinator.async_command(
+                    self.coordinator.client.set_volume(0)
+                )
+            except HomeAssistantError:
+                self._mute_pending_until = 0.0
+                raise
+        elif not (st and st.volume) or time.monotonic() < self._mute_pending_until:
+            # Unmuting an audible speaker must leave its volume alone.
             restore = self._volume_before_mute or DEFAULT_UNMUTE_VOLUME
             await self.coordinator.async_command(
                 self.coordinator.client.set_volume(restore)
             )
+            self._mute_pending_until = 0.0
 
     async def async_select_source(self, source: str) -> None:
         client = self.coordinator.client
