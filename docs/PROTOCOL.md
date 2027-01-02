@@ -267,7 +267,8 @@ speaker -> client:  [00 00 VV][uint16 OP BE][ST][uint16 crc][uint16 len BE][payl
 
 `VV` is `0x02` for most ops (`0x01` for the legacy volume query `0x40`). The
 client sends zero checksum bytes. The integration checks nonzero incoming
-checksums and reconnects on a mismatch. All 3,079 complete speaker frames
+checksums, skips up to three mismatched frames in a row and reconnects on
+the fourth. All 3,079 complete speaker frames
 examined in the local TCP payloads matched the checksum below.
 
 Read both bytes at offsets 3–4 in speaker frames. All captured client requests
@@ -298,7 +299,7 @@ query, the empty ack of a `0x6A` send), `2` = error / not supported.
 | `0x0A` / `0x32` | s→c | source changed push — payload is the ASCII source id (e.g. `"19"`). `0x32` first sends a transient **`"0"`** at the start of a source switch or an AirPlay session, ~0.1–3 s before the real id; the playback JSON never reports `0`, so ignore it |
 | `0x2A` / `0x2D` | s→c | **"PlayView" push**: `{"CMD ID":3,"Title":"PlayView","Window CONTENTS":{…}}` with now-playing metadata — `TrackName`, `Artist`, `Album`, `Genre`, `CoverArtUrl`, `TotalTime` (ms), `Current_time` (`-1`), `PlayState`, `Current Source`, `Shuffle`, `Repeat`, `PlayUrl` (e.g. `spotify:track:…`), capability flags `Next`/`Prev`/`Seek`, and `BitDepth`/`SampleRate`/`BitRate`/`Mime`. Sent twice, once per op, in bursts of 2–3 on every play-state change |
 | `0x31` | s→c | playback position push in ms, ~1/second while playing |
-| `0x33` | s→c | play-state push — **ASCII `0` = playing/active, `2` = paused** (NB: a *different* enum than the playback JSON's `state`!). Fires for AirPlay/Spotify too, enabling instant state in HA. `1` appears once at the start of an AirPlay session (together with the source-`0` push, ~4 s before `0`) — a transitional "starting" value, not a state |
+| `0x33` | s→c | play-state push — **ASCII `0` = playing/active, `1` = stopped, `2` = paused** (NB: a *different* enum than the playback JSON's `state`!). Fires for AirPlay/Spotify too, enabling instant state in HA. Stock Spotify reports `1` when it stops a source, and standby produces it too. It can also precede a new session, so the integration ignores it |
 | `0x40` | c→s (`VV=0x01`) | volume query — reply payload is the ASCII volume; also pushed on volume changes. Volume changed on an **AirPlay sender** arrives *only* as these pushes (no mirrored `0x2A` set), in steps of ~6 during a ramp; the playback JSON trails by ~0.2–0.5 s |
 | `0x46` | s→c | `SPEAKER_ACTIVE,<source id>` push |
 | `0x67` | s→c | DDMS / channel status: `FREE,STEREO,<concurrent-SSID>` (DDMS state, channel). **Not a change event**: the speaker sends it ~0.1 s after *every* group 3 / `0x03` get from any client (161 of 161 times across the captures) and in answer to `SETSTEREO`/`SETLEFT`/`SETRIGHT`. Only a changed value carries information. Cause: while answering a multi-room read, the controller sends `SETSTEREO` to the LS9 over the UART, and the LS9 copies its `0x67` reply to all clients ([host link](HARDWARE.md#traffic-observed-on-the-link)) |
@@ -496,6 +497,9 @@ against `LibreEnv`, the on-device property store:
 - `WRITE_<name>,<value>` → sets the item (via `SetEnvItemByName`), then replies
   with the read-back `<name>:<value>`. The payload is split on the **first
   comma**. On failure either verb replies with **status byte `2`** (error).
+  Writing the value already stored also gives status `2`, because `LibreEnv`
+  returns 1 for an unchanged value. The read-back comes from `LibreEnv`'s RAM
+  copy and does not prove the flash write succeeded.
 
 The property namespace is **255 named items** (the full `LibreEnv` name table).
 That turns `0xD0` into a broad, low-effort monitoring surface over the channel
@@ -532,8 +536,9 @@ issue; `--show-secrets` opts back in. Writing network- or boot-critical items
 `--force`. Some items only take effect after a service or speaker restart, so a
 successful read-back is not proof the change is live.
 
-**Where the values live, and how the name table was verified.** The store is the
-`fenv` / `cenv` / `senv` MTD partitions — note these do *not* appear in the
+**Where the values live, and how the name table was verified.** Defaults come
+from `/lsync/FENV.bin`. Overrides live in the `cenv` / `senv` MTD partitions —
+note these and `fenv` do *not* appear in the
 firmware's own `mtdparts`; a real A100 has 18 partitions, not 14. Each is a
 sequence of **2048-byte slots**:
 
@@ -852,7 +857,7 @@ a sparse namespace — everything above `0x58` is silent. The full map:
 | `0x0C` / `0x0D` / `0x0E` | B100 phase code 0–100 |
 | `0x0F` | Check P100 (action, no reply) |
 | `0x10` / `0x11` / `0x12` | Bass Boost, read `0` or `1` |
-| `0x56` / `0x57` / `0x58` | Kleernet config (`D83Fre`, `DisAutoAux`) |
+| `0x56` / `0x57` | Kleernet config (`D83Fre`, `DisAutoAux`). V44 has no `0x58` handler; set these with group 2 `0x9B` and `0x9E` |
 
 `0x01` is also sent by the StudioART app (seen on the mirror) and never
 answers: it starts Kleernet pairing (the controller writes `C1 01 04` to the
@@ -892,9 +897,10 @@ poll replies interleaved with its own; only frames numbered `N` or `N+1` belong
 to the probe. The same is true for any client — don't assume a frame you read
 was a response to something you asked.
 
-- **Numeric source ids** beyond `19` (Bluetooth), `25` (Analog IN) and `1`
-  (AirPlay session): the ids behind the Presets, iRadio, Podcasts, Server,
-  Spotify, TIDAL and Deezer tiles are unknown. Tap tiles in the app while
+- **Numeric source ids** beyond `19` (Bluetooth), `25` (Analog IN), `1`
+  (AirPlay session), `4` (Spotify Connect) and `31` (URL stream): the ids
+  behind the Presets, iRadio, Podcasts, Server, TIDAL and Deezer tiles are
+  unknown. Tap tiles in the app while
   running `watch` (look for mirrored `group=2 cmd=0x03` sets) and report back.
 - Group 2 `0x30→0x31` returns `[]` on a speaker with no presets. Check it
   with populated presets.

@@ -410,6 +410,11 @@ the real speed of the bit-banged buses (the DSP download takes about 0.5 s
 here against 0.76 s on the speaker) and cycle-accurate timing (48,000
 instructions per emulated millisecond).
 
+The LS9 model sends `netstatus` once and never answers later polls, so
+V44's 60-second recovery timer would reset it in a longer run. It also
+ignores a PB07 reset pulse on its own, because it follows the `close POWER`
+and `Open POWER` console lines.
+
 ## Open before implementation
 
 1. A proven recovery path (SWD pads or bootloader protocol). This is the

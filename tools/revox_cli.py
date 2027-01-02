@@ -149,8 +149,9 @@ def request(host: str, group: int, req_cmd: int, reply_cmd: int):
             frame = read_frame(s)
             if not frame:
                 break
-            _g, c, payload = frame
-            if c == reply_cmd:
+            g, c, payload = frame
+            # Groups reuse cmd numbers, e.g. 0x57 in groups 2 and 3.
+            if (g, c) == (group, reply_cmd):
                 return _decode(payload)
     return None
 
@@ -166,6 +167,7 @@ SCAN_BLOCKLIST = {
         0x07,  # sets an internal byte (firmware V44)
         0x0D,  # set unnamed settings flag (firmware V44)
         0x2A,  # set volume
+        0x2F,  # store a radio preset (firmware V44)
         0x32,  # play a radio preset (firmware V44)
         0x33,  # wakes the controller (firmware V44)
         0x36,  # set loudness
@@ -192,6 +194,13 @@ SCAN_BLOCKLIST = {
         0x0E,  # set B100 phase
         0x0F,  # Check P100 — fire-and-forget action
         0x12,  # set Bass Boost
+        0x30,  # S100: set A100 gain
+        0x33,  # S100: set A100 distance
+        0x36,  # S100: set external sub distance
+        0x39,  # S100: set B100 distance
+        0x3C,  # S100: set B100 gain
+        0x3F,  # S100: set enable B100
+        0x58,  # presumed set of the Kleernet config triplet
     },
 }
 

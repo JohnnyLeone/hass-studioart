@@ -15,7 +15,7 @@ operation. Leave the persistent trial on hold.
 
 | What failed | What can still work | Remaining dependency |
 |---|---|---|
-| Network access to SSH and LUCI | V44 service USB previously read the setting over UART | Running LS9 LUCI service |
+| Network access to SSH and LUCI | V44 service USB previously read the setting over UART. Its `libre set` command can send a write the same way (emulated only) | Running LS9 LUCI service |
 | LUCI process or shared handler | A process already running on Linux can query `libre.EnvItems` locally | Binder, `servicemanager`, `LibreEnv` and a way to run the process |
 | Linux startup, Binder or `LibreEnv` | No verified closed-speaker restore | Independent service environment for this A100 revision |
 
@@ -274,6 +274,13 @@ normally. Reversion to `0` held startup without another write. The trial
 state and setting exist only in memory. This does not establish flash
 durability, unattended recovery on the A100 or physical radio readiness.
 
+Two simulated faults differ from the real `LibreEnv` store (below). Its
+setter has no path that acknowledges a write and keeps the old value, and
+its only positive result means the value was already set. The real failure
+is the opposite: a failed flash write is acknowledged and reads back as `3`
+until the next boot. The replay covers that only as a reversion on the
+second boot, which then holds startup.
+
 ### Firmware evidence and remaining work
 
 * The [offline replay](../tests/test_ls9_bt_lifecycle.py) runs the actual
@@ -289,6 +296,14 @@ durability, unattended recovery on the A100 or physical radio readiness.
   that integer. Never infer a successful restore from the caller's exit
   alone. Verify the mode again immediately and after a confirmed reboot.
   No live setter is included.
+* The real store in `LibreEnv` (`0x3748`) returns 1 only when the value is
+  unchanged and -1 for invalid input. Otherwise it replaces its RAM copy
+  (`0x3852–0x386a`), appends a record to flash (`0x38b8`), ignores that
+  result and returns 0. Getters read the RAM copy. In replay, a failed flash
+  write therefore returned success and read back as `3`. Only a read after
+  reboot, or a direct read of `cenv`/`senv`, shows what reached flash.
+  Each changed value uses one of 63 record slots of 2 KiB. A full sector
+  is compacted into the other partition.
 * `firstboot` at `0x1810` checks the firmware status word at offset
   `0x18`. The saved `fw_stat` selects ordinary startup. In replay, the
   post-update branch alone requested firmware copying and status updates.
@@ -296,8 +311,12 @@ durability, unattended recovery on the A100 or physical radio readiness.
   `boot_complete.sh` writes its marker after a two-second sleep without
   checking the control services. It cannot certify a healthy trial.
 * The [V44 factory reset](A100_BOOT.md#recovery-paths) sends a LUCI
-  request. The rear button risks losing setup and pairing. A power cycle
-  retains the stored mode. Neither is a reliable single-setting restore.
+  request `0x96`. `MessageBoxHandler` handles it at `0x12f16` and calls
+  `SetEnvToDefault`, which deletes `/data/*` and erases both `cenv` and
+  `senv` (`LibreEnv` `0x365c`). That would return this item to its factory
+  value 3 along with every other setting, but it needs the running handler
+  and `LibreEnv`. The rear button risks losing setup and pairing. A power
+  cycle retains the stored mode. Neither is a reliable single-setting restore.
 
 The next proof needed is an [independent startup path](HARDWARE.md#starting-a-custom-program-at-boot).
 On suitable test hardware, first demonstrate an unattended read-only
@@ -333,7 +352,8 @@ replies with valid checksums. It stores a device UUID digest, firmware,
 mode and schema locally with owner-only permissions. It refuses to overwrite
 a baseline or save a disabled device as stock. Keep the digest private.
 This identity comparison helps catch a wrong target. Verify the unit
-physically and use the pinned SSH host key too.
+physically. The pinned SSH host key ships in the firmware and does not
+identify one unit.
 
 | Reader exit | Meaning and next step |
 |---|---|
@@ -374,8 +394,12 @@ in effect throughout.
 | Stage | Stored mode | Required running state | Duration |
 |---|---|---|---|
 | `stock` | 3 | One stock HCI worker, one stable local BLE peer | Three samples ten seconds apart |
-| `disabled` | 0 | New boot, zero stock HCI workers and zero local BLE peers | 91 samples over at least 15 minutes |
+| `disabled` | 0 | New boot, zero stock HCI workers, one stable local BLE peer | 91 samples over at least 15 minutes |
 | `restored` | 3 | Third distinct boot, stock worker and stable local BLE peer back | 91 samples over at least 15 minutes |
+
+The local BLE peer is expected in every stage. Stock code connects it
+before reading the mode
+([details](LS9_SOURCES.md#keeping-shared-controls-available)).
 
 Each stage checks the speaker identity, firmware and mode twice before
 and twice after monitoring. Each sample checks the shared handler, LUCI,
@@ -475,6 +499,11 @@ process, the mirror may stay on. Keep output private and confirm the
 logging state before another attempt. The tool has no NV write, reset
 or firmware upload command.
 
+The same V44 handler accepts `libre set 208 WRITE_BT_CONTROLLER,3`. In
+emulation it reached the serializer as type 2, ID 208. This would be a
+restore route without the network. It still needs `luci_service` and
+`LibreEnv`, has never been sent to a speaker and is not part of the tool.
+
 **If the LUCI process itself is down**, the readback path is unavailable.
 An offline replay of the V44 `libre reset` branch at `0x2C324` cleared PB07,
 requested a 500 ms delay and set PB07 again with no LS9 traffic. This
@@ -541,7 +570,8 @@ the cable is out. See the [V44 reset branches](A100_BOOT.md#recovery-paths).
 2. If the reader exits with 10 (stored value 0), the candidate
    network restore is one LUCI `0xD0` request with payload
    `WRITE_BT_CONTROLLER,3`. The general CLI guards this item with
-   `--force`. The rehearsal tool has no write operation. Never use a
+   `--force`. Status 2 also answers a write of the value already stored.
+   The rehearsal tool has no write operation. Never use a
    generic default, erase the environment or copy a partition to restore
    this item.
 3. Treat a missing acknowledgement or client crash as an unknown outcome.
@@ -549,7 +579,8 @@ the cable is out. See the [V44 reset branches](A100_BOOT.md#recovery-paths).
    blindly. If the reads disagree, stay at 0, or fail, stop before a
    reboot and use the previously verified independent route. If LUCI is
    unreachable, use that route immediately.
-4. Only after two reads report 3, prepare for the approved reboot if the
+4. Only after two reads report 3 (from `LibreEnv`'s RAM copy, so not yet
+   proof of persistence), prepare for the approved reboot if the
    disabled configuration was applied. Immediately before reboot, record
    that boot's digest in a new private file on the development machine.
    Do this for each planned reboot, even if a prior boot was recorded.
@@ -580,7 +611,8 @@ The private backup's `lsync_FENV.bin` matched the speaker by SHA-256.
 The factory body passed CRC32 and contained ASCII 3 at ID `0x44`.
 A read-only check of all 64 slots each in `cenv` and `senv` found no
 record for that ID. This is consistent with the unit using its factory
-value. A future explicit write of 3 could leave an override even if the
+value. The setter compares only with the current value, so a restore
+after a write of 0 appends an override record of 3 even though the
 effective value matches. Byte-for-byte restoration has not been tested.
 
 The [mock store](../tests/test_ls9_bt_rollback.py) saw a single restore

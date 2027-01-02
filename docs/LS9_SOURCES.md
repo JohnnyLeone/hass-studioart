@@ -988,7 +988,9 @@ the running stock application remains unverified.
   descriptor at `0x19346` without waiting or reconnecting. Initial socket
   or connect failure reaches `exit(1)` at `0x192ba`. Keep the original
   socket alive. These observations concern the handler side and do not
-  establish the cause of the earlier LUCI memory growth.
+  establish the cause of the earlier LUCI memory growth. The matching
+  [LUCI-side loop](#instrumented-restart-and-ble-control-channel-2026-12-31)
+  explains it.
 * **Stock adapter.** In `bluetooth.default.so`, notifying the stack via
   table offset `0x80` reaches an immediate return. The actual disable and
   enable entries queue work at `0x89a68` and `0x89950`. Their return
@@ -1583,8 +1585,9 @@ for 10 bytes at `0x7aec`. When `recv` returns 0 (the local BLE peer
 closed), it branches back to `0x7a90` without `free` and loops while the
 descriptor stays positive. A closed peer therefore turns into a busy loop
 that leaks one small block per pass, matching the CPU ticks and memory
-growth below. Stock LUCI cannot survive its BLE peer closing; a plan must
-keep that socket open or ensure the peer never connects.
+growth below. Stock LUCI cannot survive its BLE peer closing, so a plan
+must keep that socket open. LUCI accepts only the first peer (`0x777a`),
+and the stock handler connects it in every mode.
 
 **Keep the stock handler running.** The repeat linked the rapid memory
 growth to the local BLE control connection. HCI ownership, phone pairing
@@ -1659,6 +1662,17 @@ full Linux boot.
 | `libbluetooth.so` at `0x110ea` and `0x10fa0` | With zero the enable check returns early and the singleton accessor returns null. This skips the separate Bluetooth listener, including `0xd1` at `0x11b68`. |
 | `MessageBoxHandler` at `0x10fca`, `0x144ec` and `0x15192` | Zero skips Bluetooth audio attachment and both source selection calls. Both runs reach the two AUX registrations at `0x11000` and `0x1101c`. |
 
+**The local BLE peer does not depend on the mode.** `instance()` runs the
+`BtSystemControl` constructor before `initialize()` reads `0x44`. That
+constructor builds `BtSocketHandler` (`0x11090`), which starts the
+`BleControllerSocket` thread at `0x17dac`. Its loop at `0x191e0` connects
+to `.ble_sys_ctrl` unconditionally, and a failed connection ends the whole
+handler with `exit(1)`. `luci_service` creates the server side at `0xb2d4`
+without reading `0x44`. Earlier replays stubbed the constructor and missed
+this. Expect one connected peer after a mode 0 boot. The second thread
+started there, `BleSocket`, stays idle while NV `CastSetup` (`0x1a`) is
+`false`, the A100 default. None of this has been observed on a mode 0 boot.
+
 This makes the stock disabled-Bluetooth startup path a candidate for
 retaining LUCI, volume and AUX while our player owns HCI. The player
 would still need to handle Bluetooth-specific commands and state.
@@ -1673,12 +1687,13 @@ rollback before trying that startup path on hardware.
    before an approved [exclusive startup trial](#exclusive-bluetooth-startup).
    Start with the stock Bluetooth host disabled from boot. Keep the shared
    handler alive. Disconnecting an existing local BLE peer has a known
-   failure path. Never starting that peer is a separate, unverified case.
+   failure path, and the peer connects in mode 0 too.
 2. Confirm mode zero independently. Monitor both controls and LUCI memory
    for at least 15 minutes using `ls9_control_check` with
    `--after-boot "$BOOT" --require-no-stock-bt --samples 91 --interval 10`.
-   This checks for zero stock HCI workers and zero connected local BLE
-   peers. It cannot certify radio availability. If healthy, run
+   This checks for zero stock HCI workers and one stable local BLE
+   peer. It cannot certify radio availability. Load `bt8xxx` with the
+   mode 3 parameters first, since mode 0 leaves it unloaded. If healthy, run
    `bluetooth-check`, then `bluetooth-probe`, then `bluetooth-cycle` with
    no phone connected. Stop on any failure, including a missing driver.
 3. Match stock playback and pause, including speaker controls and the

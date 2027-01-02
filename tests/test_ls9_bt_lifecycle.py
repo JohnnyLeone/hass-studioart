@@ -204,6 +204,41 @@ def test_mode_reads_before_driver_selection(app, mode):
     assert bluetooth_reads(app, mode) == expected
 
 
+def test_ble_peer_starts_before_mode_check(app):
+    """instance() runs both constructors, which start the BLE peer thread."""
+    h = app
+    for slot, target in {
+        0x238DC: 0x94F6F0,
+        0x238FC: 0x22A6C,
+        0x23900: 0x229F0,
+        0x23904: 0x22B50,
+        0x23908: 0x22B60,
+        0x2395C: 0x230E4,
+        0x23960: 0x2308C,
+        0x23964: 0x2314C,
+        0x23968: 0x230F4,
+        0x2396C: 0x2307C,
+        0x23970: 0x23024,
+    }.items():
+        h.put(slot, target)
+    heap = iter(range(0x2000000, 0x2010000, 0x1000))
+    threads = []
+    h.redirects.update({0xC3E8: 0x10FB9, 0xC454: 0x17CDD})
+    h.stubs.update(
+        {
+            0xC1D8: lambda *_: 0,
+            0xC3D0: lambda *_: next(heap),
+            0xC424: lambda *_: next(heap),
+            0xC448: lambda ptr, *_: ptr,  # audio control
+            0xCA3C: lambda obj, name, _: threads.append((obj, h.string(name))),
+            **dict.fromkeys((0xC400, 0xC40C, 0xC418, 0xC430, 0xC43C), lambda *_: 0),
+        }
+    )
+    h.call(0x10F75, stop=0xC3F4)  # initialize() reads the mode later
+    assert [name for _, name in threads] == [b"BleSocket", b"BleControllerSocket"]
+    assert h.word(threads[1][0]) == 0x23100  # vtable holding threadLoop 0x191e0
+
+
 def test_adapter_state_callback_reinitializes_audio_profiles(app):
     h = app
     control, table, profile = 0x2000000, 0x2001000, 0x2002000
@@ -441,6 +476,59 @@ def test_local_restore_dispatch_only(env_items, status):
     result, reply = set_stock(env_items, b"3", lambda *_: status)
     assert reply == status & 0xFFFFFFFF
     assert result == (0xFFFFFFFF if status < 0 else 0)
+
+
+def test_env_setter_hides_failed_flash_write():
+    """LibreEnv updates its RAM copy first and ignores the flash result."""
+    h = Replay(
+        "../bin/LibreEnv",
+        "acfdfadce8bcc8d0eae15e655b81f4e2826ecbe69622fc8dd8c9864de8da8642",
+        0x7DE0,
+        0x97C0,
+        0x9804,
+    )
+    item, old, new, out = 0xABF4 + 0x44 * 0x34, 0x10000, 0x11000, 0x12000
+    h.put(0xDFC0, 254)  # item count
+    h.put(0xABE4, 1)  # ready
+    h.put(0xABEC, 0x20000)  # base of the active sector
+    h.put(0xAB98, 1)  # sector header present
+    h.put(0xABA0, 0x1000)  # next free slot
+    h.put(item, 0x20800)
+    h.put(item + 0xC, old)
+    h.m.mem_write(old, b"0\0")
+    h.m.mem_write(new, b"3\0")
+    h.put(out, out + 0x100)
+    heap = iter(range(0x20000, 0x30000, 0x100))
+    writes = []
+
+    def copy(dst, src, _):
+        h.m.mem_write(dst, h.string(src) + b"\0")
+        return dst
+
+    def flash(offset, data, size):
+        writes.append((offset, bytes(h.m.mem_read(data, size))))
+        return -1
+
+    h.stubs.update(
+        {
+            0x2484: lambda *_: 0,  # log
+            0x2538: lambda a, b, _: int(h.string(a) != h.string(b)),
+            0x2544: lambda a, *_: len(h.string(a)),
+            0x2550: lambda *_: next(heap),
+            0x255C: copy,
+            0x2568: lambda *_: 0,
+            0x25F8: lambda *_: 0,
+            0x2604: lambda *_: 0,
+            0x2F28: flash,
+        }
+    )
+    assert h.call(0x4A53, 0, 0x44, new) == 0
+    assert writes == [(0x1000, b"\x44\xfe3\0"), (0x801, b"\xfc")]
+    assert h.call(0x4A4B, 0, 0x44, out) == 0
+    assert h.string(out + 0x100) == b"3"
+    # The only positive result means the value was already set.
+    assert h.call(0x4A53, 0, 0x44, new) == 1
+    assert len(writes) == 2
 
 
 @pytest.mark.parametrize("update", [False, True])
@@ -929,7 +1017,7 @@ def test_ls9_boot_restore(
     def commit(key, value):
         writes.append((key, value))
         if fault == "store error":
-            return 1  # firmware returns dispatch success and a nonzero reply
+            return 1  # dispatch succeeds; p3957 uses 1 for an unchanged value
         if fault != "ignored":
             items[key] = value
         return 0
