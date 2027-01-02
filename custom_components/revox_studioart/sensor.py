@@ -11,6 +11,7 @@ from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
+    SensorExtraStoredData,
     SensorStateClass,
 )
 from homeassistant.const import (
@@ -191,6 +192,11 @@ class RevoxBatteryBase(RevoxEntity, RestoreSensor):
         if data is not None and isinstance(data.native_value, (int, float)):
             self._last_soc = round(data.native_value)
         self._update_from_data()
+
+    @property
+    def extra_restore_state_data(self) -> SensorExtraStoredData:
+        # Keep the last known level even while none is shown.
+        return SensorExtraStoredData(self._last_soc, self.native_unit_of_measurement)
 
     def _reading(self, st: RevoxState) -> tuple[int | None, bool | None]:
         """Return the (SoC, charging) reading this sensor reports."""

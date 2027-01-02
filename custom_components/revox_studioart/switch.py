@@ -22,7 +22,7 @@ from typing import Any
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.const import STATE_ON, EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
@@ -139,6 +139,12 @@ class RevoxBassBoostSwitch(RevoxEntity, RestoreEntity, SwitchEntity):
         await super().async_added_to_hass()
         if (last := await self.async_get_last_state()) is not None:
             self._state = last.state == STATE_ON
+        self._state = self.is_on
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._state = self.is_on
+        super()._handle_coordinator_update()
 
     @property
     def assumed_state(self) -> bool:

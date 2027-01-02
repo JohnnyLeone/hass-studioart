@@ -167,7 +167,8 @@ class RevoxCoordinator(DataUpdateCoordinator[RevoxState]):
         channel tells us the new value of a setting the moment *any* client
         changes it; a debounced poll follows to pick up JSON-backed fields.
         """
-        if self.data is not None:
+        # While polls fail, a push must not mark the stale data available.
+        if self.data is not None and self.last_update_success:
             updated = merge_state(self.data, partial)
             if updated is not self.data:
                 self.async_set_updated_data(updated)

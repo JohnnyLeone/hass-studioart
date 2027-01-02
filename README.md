@@ -17,7 +17,7 @@ picked up by the app just as fast.
 **Media player**
 
 - Volume, mute, play/pause
-- Next / previous track while AirPlay or Spotify is playing (the same as a
+- Next / previous track while AirPlay or Spotify is the source (the same as a
   sideways swipe across the speaker's Play/Pause key)
 - Source selection: Presets 1–5, Bluetooth, Analog IN (AirPlay and Spotify
   show up automatically when a device connects)
@@ -51,7 +51,8 @@ picked up by the app just as fast.
 **Diagnostics**
 
 - Battery level and charging status (for the speaker and its paired partner)
-- Wi-Fi network, signal quality, measured signal strength in dBm and IP address
+- Wi-Fi network, signal quality and measured signal strength in dBm
+- Optional IP address and display brightness
 - LS9 firmware version and reported controller and Kleernet versions on the device card
 - Optional last reported audio sample rate, multi-room mode and automatic
   firmware update settings
@@ -97,7 +98,7 @@ entry, its entities and their history are kept.
 The media player works directly with Home Assistant's TTS and media browser:
 
 ```yaml
-service: tts.speak
+action: tts.speak
 target:
   entity_id: tts.google_translate
 data:
@@ -162,6 +163,8 @@ enable the ones you want.
 | Last reported audio sample rate | Shows the last output rate in Hz announced during this connection. It can remain unknown until a stream starts. |
 | Multi-room mode | Reads the controller's stored mode flag. Use **Partner speaker paired** for Kleernet pairing status. |
 | Automatic firmware updates | Reads the speaker's preference. This sensor never checks for or installs firmware. |
+| IP address | Shows the address the speaker reports. |
+| Display brightness | Shows the brightness value in the speaker's status. Read-only. |
 | Wake | Requests a wake-up while the speaker is reachable on the network. A powered-down network module cannot receive it. |
 | Standby now | Requests immediate standby. Use **Start standby timer** for a delayed action. |
 
@@ -197,7 +200,7 @@ change, the volume level.
 
 Double or triple taps do not skip tracks: taps closer than about 0.2 s count
 as one. The media player's **Next / Previous** buttons do the same as the
-swipe. They appear while AirPlay or Spotify is playing, the sources in which
+swipe. They appear while AirPlay or Spotify is the source, the sources in which
 the speaker passes the skip on to the playing app.
 
 ## Good to know
@@ -311,7 +314,7 @@ speaks the same protocol, useful for testing a speaker without Home Assistant
 and for mapping unknown commands:
 
 ```bash
-python3 tools/revox_cli.py 192.168.42.163 status
+python3 tools/revox_cli.py SPEAKER_IP status
 ```
 
 The `revox_studioart.send_command` service exposes the raw ASCII and binary

@@ -591,9 +591,10 @@ class RevoxStudioArtClient:
         req_cmd: int,
         reply_cmd: int,
     ) -> dict[str, Any]:
-        return _decode_json(
+        reply = _decode_json(
             await self._request(reader, writer, group, req_cmd, reply_cmd)
         )
+        return reply if isinstance(reply, dict) else {}
 
     async def _request_byte(
         self,
@@ -618,12 +619,18 @@ class RevoxStudioArtClient:
                 # replies can make two requests arrive back-to-back.
                 await self._maybe_poll_toggles(reader, writer)
                 dev = await self._request_json(reader, writer, *_CMD_DEVICE_STATUS)
+                if not dev or "_byte" in dev:
+                    # Without it the serial is unknown, and a first poll would
+                    # key every entity on the host instead.
+                    raise RevoxError("unreadable device status")
                 play = await self._request_json(reader, writer, *_CMD_PLAYBACK)
                 multi = await self._optional_json(reader, writer, _CMD_MULTIROOM)
                 kleer = await self._optional_json(reader, writer, _CMD_KLEERNET)
                 timer = await self._optional_json(reader, writer, _CMD_STANDBY_TIMER)
                 st = self._state_from_polls(dev, play, multi, kleer, timer)
                 await self._read_diagnostics(reader, writer, st, enabled)
+            except (OSError, asyncio.IncompleteReadError) as err:
+                raise RevoxError(f"connection to {self._host} lost: {err!r}") from err
             finally:
                 await self._close(writer)
 
@@ -849,13 +856,15 @@ class RevoxStudioArtClient:
                         return None
                 if read_ack_frame:
                     with contextlib.suppress(
-                        RevoxError, asyncio.TimeoutError, asyncio.IncompleteReadError
+                        RevoxError, OSError, asyncio.IncompleteReadError
                     ):
                         await asyncio.wait_for(self._read_frame(reader), timeout=1.5)
                 else:
                     # give the speaker a moment to act before dropping the socket
                     await asyncio.sleep(0.05)
                 return None
+            except OSError as err:
+                raise RevoxError(f"connection to {self._host} lost: {err!r}") from err
             finally:
                 await self._close(writer)
 
@@ -1193,7 +1202,16 @@ class RevoxStudioArtClient:
                             raise
                         continue
                     bad_frames = 0
-                    self._dispatch_event(op, status, payload)
+                    try:
+                        self._dispatch_event(op, status, payload)
+                    except Exception:
+                        # One odd push must not end live updates for good.
+                        _LOGGER.debug(
+                            "%s: skipped undecodable event 0x%02x",
+                            self._host,
+                            op,
+                            exc_info=True,
+                        )
             except asyncio.CancelledError:
                 raise
             except (OSError, asyncio.IncompleteReadError, RevoxError):
@@ -1293,9 +1311,9 @@ class RevoxStudioArtClient:
         if op in (_EV_SAMPLE_RATE, _EV_CAST_SETUP_START):
             return {"_activity": True}
         if op == _EV_SPEAKER_ACTIVE and "," in text:
-            # "SPEAKER_ACTIVE,25"
-            source = text.rsplit(",", 1)[-1]
-            if source.isdigit():
+            # "SPEAKER_ACTIVE,25"; "SPEAKER_INACTIVE,4" names the source left
+            verb, _, source = text.partition(",")
+            if verb == "SPEAKER_ACTIVE" and source.isdigit():
                 return {"source": int(source), "_activity": True}
             return {"_activity": True}
         if op == _EV_VOLUME and text.isdigit():
