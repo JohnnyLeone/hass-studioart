@@ -136,19 +136,29 @@ def playback(host):
     return f"source={data['source']} state={data['state']} volume={data['volume']}"
 
 
+# Fixed texts these tools raise as OSError without an errno.
+_FIXED_ERRORS = ("LUCI deadline expired", "incomplete USB command", "USB disconnected")
+
+
 def describe(error):
     """A fixed text for an error, without host names, addresses or paths.
 
     Subprocess errors repeat the whole SSH command line (with the speaker's
     address) and OSError the device path (a USB adapter's serial number).
     """
+    command = getattr(error, "cmd", None)
+    tool = "SSH"
+    if isinstance(command, list) and command[:1] in (["ioreg"], ["lsof"]):
+        tool = command[0]
     if isinstance(error, subprocess.TimeoutExpired):
-        return "SSH command timed out"
+        return f"{tool} command timed out"
     if isinstance(error, subprocess.CalledProcessError):
-        return f"SSH command failed (exit {error.returncode})"
+        return f"{tool} command failed (exit {error.returncode})"
     if isinstance(error, subprocess.SubprocessError):
         return "SSH command failed"
     if isinstance(error, OSError):
+        if error.args and error.args[0] in _FIXED_ERRORS:
+            return error.args[0]
         return error.strerror or type(error).__name__
     return str(error)
 
@@ -279,15 +289,12 @@ def watch(
             if require_stock and current.hci_threads != 1:
                 details.append("expected one stock HCI worker")
                 failed = True
-            if require_no_stock_bt:
-                # Cold boot with stock Bluetooth disabled must never start
-                # either worker. A missing socket table is inconclusive.
-                if current.hci_threads or re.findall(
-                    r"^BLE (\d+)$", status, re.MULTILINE
-                ) != ["0"]:
-                    details.append("cannot confirm absence of stock HCI and BLE peer")
-                    failed = True
-            elif require_stock or require_ble:
+            if require_no_stock_bt and current.hci_threads:
+                # Cold boot with stock Bluetooth disabled starts no HCI worker.
+                # The local BLE peer connects before the mode is read.
+                details.append("unexpected stock HCI worker")
+                failed = True
+            if require_stock or require_ble or require_no_stock_bt:
                 inodes = re.findall(r"^BLE_INODE ([1-9]\d*)$", status, re.MULTILINE)
                 counts = re.findall(r"^BLE (\d+)$", status, re.MULTILINE)
                 if len(inodes) != 1 or counts != ["1"]:
@@ -359,7 +366,7 @@ def main():
     bluetooth.add_argument(
         "--require-no-stock-bt",
         action="store_true",
-        help="check both controls with no stock HCI worker or local BLE peer",
+        help="require BLE continuity, both controls and no stock HCI worker",
     )
     parser.add_argument("--interval", type=int, default=10)
     boot = parser.add_mutually_exclusive_group()

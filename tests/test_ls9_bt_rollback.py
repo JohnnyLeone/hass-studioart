@@ -155,8 +155,8 @@ def trial(run, tmp_path, monkeypatch):
         return (
             f"CONTROL 00000000-0000-0000-0000-{state['boot']:012d} 50.0 10 30 {stock}\n"
             "LUCI 11 31 2900 11 20 120000 0\nLISTEN 1 1\n"
-            f"BLE {stock}\nANON {state['anon']}\n"
-        ) + ("BLE_INODE 2345\n" if stock else "")
+            f"ANON {state['anon']}\nBLE 1\nBLE_INODE 2345\n"
+        )
 
     monkeypatch.setattr(
         bt.cli, "event_connect", lambda _: Peer(transcript(state["mode"]))

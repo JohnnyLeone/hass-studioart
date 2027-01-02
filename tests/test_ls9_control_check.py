@@ -206,10 +206,17 @@ def test_ble_continuity_without_hci(check, monkeypatch, capsys, second, code):
 
 @pytest.mark.parametrize(
     ("workers", "peer", "code"),
-    [(0, "BLE 0", 0), (1, "BLE 0", 1), (0, "BLE 1", 1), (0, "", 1)],
+    [
+        (0, "BLE 1\nBLE_INODE 55", 0),
+        (1, "BLE 1\nBLE_INODE 55", 1),
+        (0, "BLE 1\nBLE_INODE 56", 1),
+        (0, "BLE 0", 1),
+        (0, "", 1),
+    ],
 )
 def test_cold_boot_without_stock_bluetooth(check, monkeypatch, workers, peer, code):
-    baseline = sample(hci=0) + "BLE 0\n"
+    # p3957 connects the local BLE peer before it reads BT_CONTROLLER.
+    baseline = sample(hci=0) + "BLE 1\nBLE_INODE 55\n"
     middle = sample(hci=workers) + peer + "\n"
     monkeypatch.setattr(
         check, "ssh_status", MagicMock(side_effect=[baseline, middle, baseline])
@@ -275,3 +282,16 @@ def test_describe_hides_addresses_and_device_paths():
     busy = OSError(16, "Resource busy", "/dev/cu.usbserial-SERIAL123")
     assert control.describe(busy) == "Resource busy"
     assert control.describe(ValueError("fixed text")) == "fixed text"
+
+
+def test_describe_keeps_fixed_messages_and_names_local_tools():
+    import subprocess
+
+    from tools import ls9_control_check as control
+
+    assert control.describe(OSError("USB disconnected")) == "USB disconnected"
+    assert control.describe(TimeoutError()) == "TimeoutError"
+    timeout = subprocess.TimeoutExpired(["ioreg", "-a"], 10)
+    assert control.describe(timeout) == "ioreg command timed out"
+    failed = subprocess.CalledProcessError(1, ["lsof", "/dev/cu.usbserial-X"])
+    assert control.describe(failed) == "lsof command failed (exit 1)"
